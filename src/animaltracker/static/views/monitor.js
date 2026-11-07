@@ -40,7 +40,7 @@ import { store } from '../core/store.js';
 import { router } from '../core/router.js';
 import { api } from '../core/api.js';
 import { toast } from '../core/toast.js';
-import { plural, joinMeta } from '../core/format.js';
+import { plural, joinMeta, shortAgo } from '../core/format.js';
 
 /* --- Tuning --------------------------------------------------------------- */
 
@@ -848,7 +848,8 @@ export const view = {
         create: function () {
           var dot = h('span.status__dot', { 'aria-hidden': 'true' });
           var label = h('span.status__label', { text: '' });
-          var status = h('span.status', dot, label);
+          var age = h('span.status__age', { text: '', hidden: true });
+          var status = h('span.status', dot, label, age);
           var name = h('h3.t-h4.truncate', { style: { margin: '0' }, text: '' });
           var sub = h('p.t-micro.t-3', { style: { margin: '0' }, text: '' });
           /* 20 segments at the meter's own pitch — the intrinsic width fits a
@@ -878,7 +879,7 @@ export const view = {
             h('div.btn-row', viewLog));
 
           li._parts = {
-            status: status, dot: dot, label: label,
+            status: status, dot: dot, label: label, age: age,
             name: name, sub: sub, meter: meter, meterSr: meterSr,
             buffer: rBuffer.value, event: rEvent.value, tracks: rTracks.value,
             species: rSpecies.value, conf: rConf.value, viewLog: viewLog
@@ -892,6 +893,14 @@ export const view = {
 
           p.status.className = 'status status--' + st[0];
           p.label.textContent = st[1];
+          /* How long since the last frame, once the stream is not live: a
+             stale camera's buffer stays full of the frames from before the
+             drop, so the meter alone cannot say it is down. */
+          var frameAge = num(cam.frame_age);
+          var down = st[0] !== 'live' && frameAge !== null;
+          p.age.hidden = !down;
+          p.age.textContent = down ? shortAgo(frameAge) : '';
+          p.status.title = down ? 'Last frame ' + shortAgo(frameAge) + ' ago' : '';
 
           p.name.textContent = cam.name ? String(cam.name) : String(cam.id);
           p.sub.textContent = joinMeta(cam.id, cam.location);
@@ -904,8 +913,9 @@ export const view = {
           p.meter.style.setProperty('--n', String(Math.round(fill * 20)));
           p.meter.style.setProperty('--of', '20');
           p.meter.className = 'meter meter--tall' +
-            (fill < 0.1 ? ' meter--stale' : ' meter--live');
-          p.meterSr.textContent = 'Buffer ' + Math.round(fill * 100) + '% full';
+            (fill < 0.1 || st[0] !== 'live' ? ' meter--stale' : ' meter--live');
+          p.meterSr.textContent = 'Buffer ' + Math.round(fill * 100) + '% full' +
+            (down ? ', last frame ' + shortAgo(frameAge) + ' ago' : '');
 
           p.buffer.textContent = (Math.round(seconds * 10) / 10) + ' / ' + maxSeconds + ' s';
           if (frames !== null && maxFrames !== null) {

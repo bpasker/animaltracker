@@ -18,7 +18,7 @@
      dayLabel(dateStr, now?) -> { relative: "Today", full: "Monday, 7 September" }
      monthLabel(y, m)        -> "September 2026"
      timeAgo(iso|epoch, now?)-> "Just now" | "12 minutes ago" | "Sep 3"
-     shortAgo(seconds)       -> "42s" | "4m 12s" | "2h"
+     shortAgo(seconds)       -> "42s" | "4m 12s" | "2h 06m" | "1d 13h"
      fileSize(bytes)         -> "79.7 KB"
      mb(sizeMb)              -> "0.08 MB"
      durationClock(seconds)  -> "0:18"
@@ -164,7 +164,10 @@ export function shortAgo(seconds) {
   if (s < 60) return s + 's';
   if (s < 3600) return Math.floor(s / 60) + 'm ' + pad2(s % 60) + 's';
   if (s < 86400) return Math.floor(s / 3600) + 'h ' + pad2(Math.floor((s % 3600) / 60)) + 'm';
-  return Math.floor(s / 86400) + 'd';
+  /* The hours still count past a day: "1d" alone read the same for a camera
+     down 25 hours as for one down 47. */
+  var d = Math.floor(s / 86400), hr = Math.floor((s % 86400) / 3600);
+  return d < 7 ? d + 'd ' + pad2(hr) + 'h' : d + 'd';
 }
 
 export function fileSize(bytes) {

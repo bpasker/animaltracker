@@ -27,7 +27,9 @@
         "--blurry",
         "cam2",
         "--unsaved",
-        "2"
+        "2",
+        "--stale",
+        "cam2"
       ],
       "port": 8082
     },

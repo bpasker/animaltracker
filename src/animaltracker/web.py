@@ -174,6 +174,10 @@ PTZ_DEADMAN_SECONDS = 10.0
 # claiming a different value.
 STALE_AFTER_SECONDS = 5.0
 
+# /api/monitor's word for each stream state. It predates the live/stale/offline
+# vocabulary, and the Live page treats any status but 'connected' as a fault.
+_MONITOR_STATUS = {'live': 'connected', 'stale': 'stale', 'offline': 'disconnected'}
+
 # Every archive read walks the whole clips tree and stats each file, and a single page
 # load does it twice. The detection pipeline writes new clips outside this process, so
 # explicit invalidation alone cannot keep a cache honest -- hence a short TTL. New
@@ -1846,26 +1850,16 @@ class WebServer:
 
     async def handle_cameras_api(self, request):
         """GET /api/cameras — identity plus live health for the shell chrome."""
-        now = _time.time()
         cameras = []
         for cam_id, worker in self.workers.items():
-            last_ts = float(getattr(worker, 'latest_frame_ts', 0.0) or 0.0)
-            age = (now - last_ts) if last_ts > 0 else None
-            connected = bool(getattr(worker, 'stream_connected', False))
-            has_frame = getattr(worker, 'latest_frame', None) is not None
-            if not has_frame:
-                state = 'offline'
-            elif not connected or (age is not None and age > STALE_AFTER_SECONDS):
-                state = 'stale'
-            else:
-                state = 'live'
+            stream = self._stream_state(worker)
             ptz = getattr(worker.camera, 'ptz_tracking', None)
             cameras.append({
                 'id': cam_id,
                 'name': getattr(worker.camera, 'name', cam_id),
                 'location': getattr(worker.camera, 'location', ''),
-                'state': state,
-                'frame_age': round(age, 1) if age is not None else None,
+                'state': stream['state'],
+                'frame_age': stream['frame_age'],
                 'stream_url': f'/stream/{cam_id}',
                 'snapshot_url': f'/snapshot/{cam_id}',
                 'has_ptz': bool(
@@ -2965,12 +2959,17 @@ class WebServer:
         """Get real-time pipeline monitoring data as JSON."""
         cameras = []
         for camera_id, worker in self.workers.items():
-            # Get camera status
+            # The verdict /api/cameras gives. "Has a frame" alone kept a
+            # camera "connected" for good after its first frame: in November
+            # 2026 cam1's stream was gone for 37 hours and this card stayed
+            # green, its buffer still full of the last frames before the drop.
+            stream = self._stream_state(worker)
             camera_data = {
                 'id': camera_id,
                 'name': worker.camera.name,
                 'location': worker.camera.location,
-                'status': 'connected' if worker.latest_frame is not None else 'disconnected',
+                'status': _MONITOR_STATUS[stream['state']],
+                'frame_age': stream['frame_age'],
                 'buffer_frames': worker.clip_buffer.frame_count,
                 'buffer_max_frames': worker.clip_buffer.max_frames,
                 'buffer_seconds': round(worker.clip_buffer.duration, 1),
@@ -3445,7 +3444,8 @@ class WebServer:
     # ------------------------------------------------------------------
 
     def _stream_state(self, worker) -> dict:
-        """The same live/stale/offline verdict /api/cameras gives."""
+        """Live, stale or offline, with the last frame's age: the one verdict
+        /api/cameras, /api/monitor and the settings page all give."""
         now = _time.time()
         last_ts = float(getattr(worker, 'latest_frame_ts', 0.0) or 0.0)
         age = (now - last_ts) if last_ts > 0 else None

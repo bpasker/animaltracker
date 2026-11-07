@@ -139,3 +139,31 @@ def test_the_payload_carries_the_detector_capacity(tmp_path):
     assert cap["available"] is True
     for key in ("live_pct", "analysis_pct", "busy_pct", "window_s"):
         assert key in cap
+
+
+@pytest.mark.parametrize(
+    "frame,age,connected,expected",
+    [
+        (object(), 0.5, True, "connected"),
+        # cam1, November 2026: the RTSP stream had been gone 37 hours, the
+        # worker kept retrying, and the card still said "connected" because
+        # the last frame from before the drop was still in hand.
+        (object(), 133_883.0, True, "stale"),
+        (object(), 0.5, False, "stale"),
+        (None, None, False, "disconnected"),
+    ],
+)
+def test_the_card_status_is_the_streams_state_not_that_a_frame_was_once_seen(
+        tmp_path, frame, age, connected, expected):
+    w = worker({})
+    w.latest_frame = frame
+    w.latest_frame_ts = (time.time() - age) if age is not None else 0.0
+    w.stream_connected = connected
+
+    cam = monitor(tmp_path, {"cam1": w})["cameras"][0]
+
+    assert cam["status"] == expected
+    if age is None:
+        assert cam["frame_age"] is None
+    else:
+        assert cam["frame_age"] == pytest.approx(age, abs=1.0)

@@ -42,7 +42,7 @@ import { store } from '../core/store.js';
 import { toast } from '../core/toast.js';
 import { dialog, isOverlayOpen } from '../core/overlay.js';
 import { router } from '../core/router.js';
-import { speciesClass } from '../core/format.js';
+import { speciesClass, shortAgo } from '../core/format.js';
 
 /* --------------------------------------------------------------------------
    STATIC CATALOGUES
@@ -2985,7 +2985,7 @@ function cameraStatusLine(cam) {
   var dotCls = rt.state === 'live' ? 'camrow__dot--live' : rt.state === 'stale' ? 'camrow__dot--stale' : 'camrow__dot--offline';
   line.appendChild(h('span.camrow__dot.' + dotCls, { 'aria-hidden': 'true' }));
   var words = rt.state === 'live' ? 'Live' : rt.state === 'stale' ? 'Stale' : 'Offline';
-  if (rt.frame_age !== null && rt.frame_age !== undefined) words += ' · last frame ' + rt.frame_age + ' s ago';
+  if (rt.frame_age !== null && rt.frame_age !== undefined) words += ' · last frame ' + shortAgo(rt.frame_age) + ' ago';
   line.appendChild(h('span', { text: words }));
   line.appendChild(h('span.statusline__sep', { 'aria-hidden': 'true', text: '·' }));
   if (rt.onvif_connected) line.appendChild(h('span', { text: 'ONVIF ' + (rt.profile_token || 'connected') }));

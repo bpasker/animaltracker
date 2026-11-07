@@ -190,6 +190,10 @@ def main() -> None:
     ap.add_argument("--recording", action="append", default=[], metavar="CAMERA",
                     help="camera id with an event open and a small animal boxed in its "
                          "stream (Live's REC pill); repeatable")
+    ap.add_argument("--stale", action="append", default=[], metavar="CAMERA",
+                    help="camera id whose stream dropped 37 hours ago and has not come "
+                         "back: its last frame and a full buffer are still in hand "
+                         "(Monitor, Live and Settings must call it stale); repeatable")
     ap.add_argument("--unsaved", type=int, default=0, metavar="N",
                     help="report the logs directory as a disk of its own, with N event "
                          "recordings not saved yet (Monitor's Local disk gauge)")
@@ -218,6 +222,14 @@ def main() -> None:
     for w in workers.values():
         w.storage = scratch / "storage"
         w.blurry = w.camera.id in args.blurry
+        if w.camera.id in args.stale:
+            # cam1 on prod, November 2026: retrying the open every 5 s, the
+            # last frame from before the drop still the latest one.
+            w.live = False
+            w.latest_frame = test_card()
+            w.latest_frame_ts = time.time() - 133_883
+            w.stream_connected = False
+            w.clip_buffer = FakeClipBuffer(True)
         if w.camera.id in args.recording:
             # A rabbit-sized box (0.25% of the frame) low on the right.
             w.event_state = FakeEvent()

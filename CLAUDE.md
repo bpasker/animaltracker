@@ -81,11 +81,18 @@ The system uses a two-stage detection approach:
   `motion.MotionGate` (`thresholds.motion_gate`: off / observe / on,
   default observe) compares each frame with a 160-px background before the
   live detector. Observing, it checks every frame and only counts the
-  frames it would skip, and those that held a detection ("missed", logged
-  as `[MOTION_GATE]`, shown on the Monitor card); switch a camera to `on`
+  frames it would skip, and those that held a detection its next check did
+  not find ("missed", logged as `[MOTION_GATE]`, shown on the Monitor card;
+  the ones its next check found are "late"); switch a camera to `on`
   only once that count stays at zero. It never skips while an event is
-  open or the PTZ tracker the camera feeds is following something, and
-  lets a frame through every `HEARTBEAT_S`; skipped frames do not
+  open, while the PTZ tracker the camera feeds is following something, or
+  within `LINGER_S` (60 s) of a frame it let through that held a detection,
+  and lets a frame through every `HEARTBEAT_S`. Only a frame it lets
+  through starts the linger, never a skipped one, or observing would
+  promise more than `on` does. Without the linger a rabbit sitting still at
+  night, checked every 5 s, rarely adds up to `min_frames`: 75 of
+  jessDahuaBack's 129 events in six days (2026-12) had detections the gate
+  would have skipped before they started. Skipped frames do not
   tick the tracker, so a still animal's track does not age out.
   While an event is open the live detector runs at
   `thresholds.sustain_confidence` (default 0.2) instead of `confidence`,

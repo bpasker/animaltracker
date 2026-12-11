@@ -129,8 +129,93 @@ def test_the_minute_summary_counts_skips_and_misses():
 
     s = gate.last_summary
     assert s["frames"] == 12
-    assert s["missed"] == 1
+    assert s["missed"] == 1                      # the heartbeat that came next found nothing
+    assert s["late"] == 0
     assert s["would_skip"] >= 9 and s["skipped"] == 0
+
+
+# --- after a detection -------------------------------------------------------
+# An event needs min_frames detections close together. A rabbit sitting still
+# at night is found on a scattering of frames; checked once every 5 s it could
+# take minutes to add up, or never. On jessDahuaBack (six days, 2026-12) 75 of
+# 129 events had detections on frames the gate would have skipped in the
+# 90 s before they started.
+
+def checked(gate, clock, frame, found=0, dt=0.33, event_open=False):
+    """One frame through wants_check and record, as the pipeline does when observing."""
+    reading, reason = step(gate, clock, frame, dt=dt, event_open=event_open)
+    gate.record(reading, reason, skipped=False, found=found)
+    return reason
+
+
+def test_every_frame_is_checked_for_a_minute_after_a_checked_frame_with_a_detection():
+    gate, clock = gate_with_clock()
+    checked(gate, clock, yard())
+    still = with_animal(yard(), 300)
+    assert checked(gate, clock, still, found=1) == "motion"           # it walks in
+    reasons = [checked(gate, clock, still) for _ in range(150)]      # sits 50 s, unseen
+    assert all(reasons), reasons                                     # every frame still checked
+    assert "recent" in reasons
+    clock.t += MotionGate.LINGER_S
+    later = [checked(gate, clock, still) for _ in range(30)]
+    assert later.count("") >= 25                                     # skipping again
+
+
+def test_the_linger_runs_from_the_last_detection():
+    gate, clock = gate_with_clock()
+    checked(gate, clock, yard())
+    still = with_animal(yard(), 300)
+    checked(gate, clock, still, found=1)
+    for _ in range(150):                                             # 50 s
+        checked(gate, clock, still)
+    assert checked(gate, clock, still, found=1) == "recent"          # seen again
+    reasons = [checked(gate, clock, still) for _ in range(90)]       # 30 s more: 80 s in all
+    assert all(reasons)
+
+
+def test_a_detection_on_a_frame_it_would_skip_does_not_start_the_linger():
+    # Switched on, the gate never learns what a skipped frame held, so an
+    # observing gate must not act on it either, or it promises too much.
+    gate, clock = gate_with_clock()
+    checked(gate, clock, yard())
+    reasons = [checked(gate, clock, yard(), found=1 if i == 2 else 0) for i in range(10)]
+    assert reasons[2] == ""
+    assert "recent" not in reasons
+
+
+def test_a_skipped_detection_the_next_check_finds_is_late_not_missed(caplog):
+    caplog.set_level(logging.INFO, logger="animaltracker.motion")
+    gate, clock = gate_with_clock()
+    checked(gate, clock, yard())
+    assert checked(gate, clock, yard(), found=1) == ""
+    assert checked(gate, clock, yard(), found=1) == ""
+    assert checked(gate, clock, yard(), found=1, dt=MotionGate.HEARTBEAT_S) == "heartbeat"
+    assert gate._window["late"] == 2 and gate._window["missed"] == 0
+    assert "would have skipped" not in caplog.text
+    # The heartbeat saw it, so from there every frame is checked.
+    assert checked(gate, clock, yard()) == "recent"
+
+
+def test_a_skipped_detection_the_next_check_does_not_find_is_missed(caplog):
+    caplog.set_level(logging.INFO, logger="animaltracker.motion")
+    gate, clock = gate_with_clock()
+    checked(gate, clock, yard())
+    checked(gate, clock, yard(), found=1)
+    assert checked(gate, clock, yard(), dt=MotionGate.HEARTBEAT_S) == "heartbeat"
+    assert gate._window["missed"] == 1 and gate._window["late"] == 0
+    assert "its next check found nothing" in caplog.text
+    assert checked(gate, clock, yard()) == ""
+
+
+def test_a_detection_while_an_event_is_open_starts_the_linger_for_after_it():
+    gate, clock = gate_with_clock()
+    checked(gate, clock, yard())
+    still = with_animal(yard(), 300)
+    assert checked(gate, clock, still, found=1, event_open=True) == "event"
+    for _ in range(30):                                              # 10 s more of the event
+        checked(gate, clock, still, event_open=True)
+    reasons = [checked(gate, clock, still) for _ in range(60)]       # closed: 20 s on
+    assert reasons.count("recent") > 50
 
 
 # --- in the pipeline ---------------------------------------------------------
@@ -152,7 +237,10 @@ class StopsAfterTheGate(StreamWorker):
         raise Stop
 
 
-def worker(mode: str, found: int = 0):
+def worker(mode: str, found=0, clock=None):
+    """``found``: detections on every frame, or a function of the frame's
+    index among those the detector was asked about. ``clock`` drives the
+    gate, so a test can let seconds pass between frames."""
     w = object.__new__(StopsAfterTheGate)
     w._tracker_lock = threading.Lock()
     w.camera = SimpleNamespace(
@@ -170,16 +258,21 @@ def worker(mode: str, found: int = 0):
     calls = []
 
     def infer(frame, **kw):
+        n = found(len(calls)) if callable(found) else found
         calls.append(1)
-        return [Detection(species="animal", confidence=0.9, bbox=[1, 1, 2, 2])] * found
+        return [Detection(species="animal", confidence=0.9, bbox=[1, 1, 2, 2])] * n
 
     w.detector = SimpleNamespace(infer=infer)
+    if clock is not None:
+        w.__dict__['_motion_gate'] = MotionGate("Otteson1", clock=clock)
     return w, calls
 
 
-def feed(w, frames):
+def feed(w, frames, clock=None, dt=0.33):
     async def main():
         for i, f in enumerate(frames):
+            if clock is not None:
+                clock.t += dt
             try:
                 await w._process_frame(f, 1789000000.0 + i, i)
             except Stop:
@@ -217,12 +310,34 @@ def test_on_checks_every_frame_while_the_ptz_tracker_follows_something():
     assert len(calls) == 4
 
 
-def test_observing_counts_a_detection_on_a_frame_it_would_have_skipped(caplog):
+def test_on_checks_every_frame_for_a_minute_after_a_detection():
+    clock = Clock()
+    w, calls = worker("on", found=lambda n: 1 if n == 0 else 0, clock=clock)
+    feed(w, [yard()] * 6, clock=clock)
+    assert len(calls) == 6                                # seen on the first, so all of them
+    clock.t += MotionGate.LINGER_S
+    feed(w, [yard()] * 6, clock=clock)
+    assert len(calls) == 7                                # the first after the gap, then none
+
+
+def test_observing_counts_a_detection_its_next_check_did_not_find(caplog):
     caplog.set_level(logging.INFO, logger="animaltracker.motion")
-    w, calls = worker("observe", found=1)
-    feed(w, [yard()] * 3)
+    clock = Clock()
+    # Found on the third frame only, one the gate would have skipped; the
+    # heartbeat 5 s on finds nothing.
+    w, calls = worker("observe", found=lambda n: 1 if n == 2 else 0, clock=clock)
+    feed(w, [yard()] * 3 + [yard()] * 16, clock=clock)
     gate = w._motion_gate_for_camera()
-    assert gate._window["missed"] >= 1
+    assert gate._window["missed"] == 1
     assert "would have skipped a frame with 1 detection" in caplog.text
     # Where it was, so a fixed spot (a still object) can be told from an animal.
     assert "animal 0.90 at (" in caplog.text
+
+
+def test_observing_calls_a_detection_its_next_check_found_late():
+    clock = Clock()
+    w, calls = worker("observe", found=lambda n: 0 if n < 2 else 1, clock=clock)
+    feed(w, [yard()] * 20, clock=clock)
+    gate = w._motion_gate_for_camera()
+    assert gate._window["missed"] == 0
+    assert gate._window["late"] >= 1

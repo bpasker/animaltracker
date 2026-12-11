@@ -259,8 +259,9 @@ class ThresholdSettings(BaseModel):
         description=(
             "Skip the live detector on frames in which nothing moved (motion.MotionGate). "
             "'observe' checks every frame as before and only counts what the gate would "
-            "have skipped, and any skipped frame that held a detection; 'on' skips them; "
-            "'off' does neither."
+            "have skipped, and any skipped frame that held a detection its next check did "
+            "not find; 'on' skips them; 'off' does neither. Every frame is checked while "
+            "an event is open and for a minute after a checked frame with a detection."
         ),
     )
 

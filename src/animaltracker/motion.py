@@ -7,12 +7,18 @@ would find there, it found in the last frame that did move. So each frame
 is first compared with a small, slowly updated background of the scene,
 and only frames with enough changed pixels need the detector.
 
-Three safety valves keep an animal from slipping past it:
+Four safety valves keep an animal from slipping past it:
 
-* a check every ``heartbeat_s`` whatever the gate says, which also catches
+* a check every ``HEARTBEAT_S`` whatever the gate says, which also catches
   an animal that walked in and then stood still long enough to fade into
   the background;
 * every frame while an event is open, so the detector decides when it ends;
+* every frame for ``LINGER_S`` after a frame the gate let through held a
+  detection. An event needs ``min_frames`` detections close together, and
+  a rabbit that sits still at night is found on a scattering of frames:
+  checked only every 5 s it might never add up to an event. Six days of
+  jessDahuaBack (2026-12) had 75 of 129 events with detections on frames
+  the gate would have skipped in the 90 s before they started;
 * the first frame after a gap (startup, a reconnect), which has no
   background to compare against.
 
@@ -20,8 +26,10 @@ Three safety valves keep an animal from slipping past it:
 160 pixels wide, a blur and a difference), so it runs on every frame the
 camera would have checked. The ``thresholds.motion_gate`` setting chooses
 what the verdict does: ``observe`` (the default) only counts what would
-have been skipped, and any skipped frame in which the detector did find
-something, which is the number that says whether ``on`` is safe.
+have been skipped, and the skipped frames in which the detector did find
+something. Such a frame is "late" when the gate's next check found the
+animal too (it would have been seen a few seconds later), and "missed"
+when it did not: the missed count is what says whether ``on`` is safe.
 """
 from __future__ import annotations
 
@@ -57,6 +65,7 @@ class MotionGate:
     MIN_CHANGED_PX = 6       # changed pixels that make a frame worth checking
     BACKGROUND_TAU_S = 3.0   # how fast a change is absorbed into the background
     HEARTBEAT_S = 5.0        # a check at least this often, motion or not
+    LINGER_S = 60.0          # every frame this long after a checked frame with a detection
     STALE_AFTER_S = 10.0     # a background older than this is started again
     SUMMARY_EVERY_S = 60.0
 
@@ -67,6 +76,13 @@ class MotionGate:
         self._background: Optional[np.ndarray] = None
         self._background_at = 0.0
         self._last_check_at: Optional[float] = None
+        # The last frame the gate let through (or would have) in which the
+        # detector found something; see LINGER_S.
+        self._last_found_at: Optional[float] = None
+        # Skipped frames with a detection, waiting for the gate's next check
+        # to say whether the animal would have been seen anyway (late) or
+        # not (missed): [count, description of the first, its reading].
+        self._unresolved: Optional[list] = None
         self._window_start = clock()
         self._window = self._empty_window()
         self.last_summary: dict = {}
@@ -117,6 +133,8 @@ class MotionGate:
             return "event"
         if reading.changed_px >= self.MIN_CHANGED_PX:
             return "motion"
+        if self._last_found_at is not None and (now - self._last_found_at) < self.LINGER_S:
+            return "recent"
         if self._last_check_at is None or (now - self._last_check_at) >= self.HEARTBEAT_S:
             return "heartbeat"
         return ""
@@ -129,7 +147,7 @@ class MotionGate:
 
     @staticmethod
     def _empty_window() -> dict:
-        return {"frames": 0, "would_skip": 0, "skipped": 0, "missed": 0,
+        return {"frames": 0, "would_skip": 0, "skipped": 0, "missed": 0, "late": 0,
                 "changed_px": [], "hit_px": [], "missed_at": []}
 
     def record(self, reading: MotionReading, reason: str, skipped: bool, found: int,
@@ -139,6 +157,7 @@ class MotionGate:
         are those detections, so a miss can say where it was: one fixed spot
         all night is a still object the gate is right to skip, boxes that
         wander are animals."""
+        now = self._clock()
         w = self._window
         w["frames"] += 1
         if not reason:
@@ -146,18 +165,42 @@ class MotionGate:
             if skipped:
                 w["skipped"] += 1
             elif found:
-                w["missed"] += 1
-                where = self._describe(detections)
-                if where and len(w["missed_at"]) < 5:
-                    w["missed_at"].append(where)
-                self._log_miss(reading, found, where)
+                # Switched on, the gate would not have shown this frame to the
+                # detector. Whether that loses the animal is up to its next
+                # check, so the frame waits for it.
+                if self._unresolved is None:
+                    self._unresolved = [0, self._describe(detections), reading, found]
+                self._unresolved[0] += 1
+        else:
+            if self._unresolved is not None:
+                self._resolve(caught=found > 0)
+            if found:
+                # Only a frame the gate lets through starts the linger: when
+                # it is on, a skipped frame's detection is never known, and
+                # observing must not promise more than that.
+                self._last_found_at = now
         if not reading.fresh:
             w["changed_px"].append(reading.changed_px)
             if found:
                 w["hit_px"].append(reading.changed_px)
-        now = self._clock()
         if now - self._window_start >= self.SUMMARY_EVERY_S:
             self._roll_window(now)
+
+    def _resolve(self, caught: bool) -> None:
+        """Settle the skipped frames with a detection that came before this check."""
+        count, where, reading, found = self._unresolved
+        self._unresolved = None
+        w = self._window
+        if caught:
+            # Seen anyway, at most HEARTBEAT_S later, and from then on every
+            # frame is checked (LINGER_S): the event starts a little later and
+            # its clip's 10 s pre-roll still holds the start.
+            w["late"] += count
+            return
+        w["missed"] += count
+        if where and len(w["missed_at"]) < 5:
+            w["missed_at"].append(where)
+        self._log_miss(reading, found, where)
 
     def _describe(self, detections) -> str:
         """The best detection as "species conf at (x,y) size wxh", in fractions of the frame."""
@@ -181,7 +224,7 @@ class MotionGate:
         self._last_miss_log = now
         LOGGER.info(
             "[MOTION_GATE] %s: the gate would have skipped a frame with %d detection(s) "
-            "(changed_px=%d, needs %d)%s",
+            "and its next check found nothing (changed_px=%d, needs %d)%s",
             self.camera_id, found, reading.changed_px, self.MIN_CHANGED_PX,
             f": {where}" if where else "",
         )
@@ -196,6 +239,7 @@ class MotionGate:
             "would_skip": w["would_skip"],
             "skipped": w["skipped"],
             "missed": w["missed"],
+            "late": w["late"],
             "skip_pct": round(w["would_skip"] / frames * 100.0, 1) if frames else 0.0,
             "changed_px_median": px[len(px) // 2] if px else None,
             "changed_px_p90": px[min(len(px) - 1, int(len(px) * 0.9))] if px else None,
@@ -206,15 +250,17 @@ class MotionGate:
         self.last_summary = summary
         if frames:
             LOGGER.info(
-                "[MOTION_GATE] %s: %d frames, %s%.0f%% without motion, %d with a detection among them | "
+                "[MOTION_GATE] %s: %d frames, %s%.0f%% without motion; of those with a detection, "
+                "%d missed and %d late (its next check found the animal) | "
                 "changed_px median=%s p90=%s, fewest on a frame with a detection=%s (threshold %d)",
                 self.camera_id, frames,
                 "skipped " if w["skipped"] else "would skip ", summary["skip_pct"], w["missed"],
+                w["late"],
                 summary["changed_px_median"], summary["changed_px_p90"], summary["hit_px_min"],
                 self.MIN_CHANGED_PX,
             )
             if w["missed_at"]:
-                LOGGER.info("[MOTION_GATE] %s: skipped frames with a detection: %s",
+                LOGGER.info("[MOTION_GATE] %s: missed frames with a detection: %s",
                             self.camera_id, "; ".join(w["missed_at"]))
         self._window_start = now
         self._window = self._empty_window()

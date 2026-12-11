@@ -372,7 +372,7 @@ var CAMERA_GROUPS = [
     { key: 'thresholds.ptz_settle_time', kind: 'number', min: 0, max: 5, step: 0.1, advanced: true,
       label: 'PTZ settle time (seconds)', hint: 'Ignore detections this long after a PTZ move while the image steadies.' },
     { key: 'thresholds.motion_gate', kind: 'select', options: MOTION_GATE_OPTIONS, advanced: true,
-      label: 'Motion gate', hint: 'Only send frames in which something moved to the live detector, plus one every 5 seconds and every frame while a clip records. Observe counts what it would skip, and any skipped frame that had a detection, on the Monitor page and in the log; switch it on once that count stays at zero.' }
+      label: 'Motion gate', hint: 'Only send frames in which something moved to the live detector, plus one every 5 seconds, every frame while a clip records, and every frame for a minute after one with a detection. Observe counts what it would skip, and any skipped frame with a detection that its next check did not find either, on the Monitor page and in the log; switch it on once that count stays at zero.' }
   ] },
   { id: 'ptz', legend: 'PTZ auto-tracking',
     hint: 'The tracker is built at startup; changes take effect after a restart.', fields: [

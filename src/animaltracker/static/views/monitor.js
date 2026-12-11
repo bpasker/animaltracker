@@ -804,13 +804,16 @@ export const view = {
 
     /* The motion gate's last minute, in the camera's row. Observing, it
        says what share it would skip and how many of those frames held a
-       detection: the number that must stay at zero before it goes on. */
+       detection its next check did not find: the number that must stay at
+       zero before it goes on. "Late" ones its next check did find, a few
+       seconds on, which costs nothing. */
     function motionGateNote(g) {
       if (!g || !g.summary || !g.summary.frames) return '';
       var sm = g.summary;
       if (g.mode === 'observe') {
         return 'motion gate would skip ' + Math.round(sm.skip_pct) + '%' +
-          (sm.missed ? ', ' + sm.missed + ' with a detection' : ', none with a detection');
+          (sm.missed ? ', ' + sm.missed + ' with a detection missed' : ', none with a detection missed') +
+          (sm.late ? ', ' + sm.late + ' seen a few seconds late' : '');
       }
       if (g.mode === 'on') return 'motion gate skipping ' + Math.round(sm.skip_pct) + '%';
       return '';

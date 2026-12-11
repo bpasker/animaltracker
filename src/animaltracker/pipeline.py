@@ -1705,11 +1705,12 @@ class StreamWorker:
         # See motion.MotionGate. "observe" (the default) checks every frame
         # as before and only counts what the gate would have skipped, and
         # which of those held a detection that passed the filters; "on"
-        # skips them. Never skips while an event is open or while the PTZ
+        # skips them. Never skips while an event is open, while the PTZ
         # tracker this camera feeds is following something (its lock-miss
         # count and patrol advance once per update, which a skipped frame
-        # never reaches), and lets one frame through every few seconds
-        # whatever it measures.
+        # never reaches), or for a minute after a checked frame held a
+        # detection (so the min_frames an event needs can add up), and lets
+        # one frame through every few seconds whatever it measures.
         gate_mode = getattr(self.camera.thresholds, 'motion_gate', 'off')
         gate = None
         gate_reading = None
@@ -1829,7 +1830,8 @@ class StreamWorker:
         if gate is not None and gate_reading is not None:
             # What decides whether "on" is safe: a frame the gate would have
             # skipped in which the detector found something that could
-            # start an event.
+            # start an event, and the gate's next check did not. Also what
+            # starts the gate's minute of checking every frame (LINGER_S).
             gate.record(gate_reading, gate_reason, skipped=False, found=len(filtered),
                         detections=filtered)
 

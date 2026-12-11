@@ -146,7 +146,7 @@ class FakeWorker:
         if not self.live:
             return {}
         return {'window_s': 60.0, 'frames': 210, 'would_skip': 181, 'skipped': 0, 'missed': 0,
-                'skip_pct': 86.2, 'changed_px_median': 1, 'changed_px_p90': 3,
+                'late': 2, 'skip_pct': 86.2, 'changed_px_median': 1, 'changed_px_p90': 3,
                 'hit_px_min': None, 'at': time.time()}
 
     def get_perf_stats(self):

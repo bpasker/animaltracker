@@ -92,9 +92,15 @@ def test_a_reanalysis_can_override_the_ceiling():
 # --- "Post-analysis" ------------------------------------------------------------
 
 def test_the_switch_decides_whether_a_closing_event_is_analysed_at_all():
+    from types import SimpleNamespace
+
     source = inspect.getsource(pipeline_mod.StreamWorker._maybe_close_event)
-    gate = source[source.index("use_unified_processor = "):]
-    assert "self.runtime.general.clip.post_analysis" in gate.split("\n\n")[0]
+    assert "use_unified_processor = self._analyses_saved_clip()" in source
+    worker = object.__new__(pipeline_mod.StreamWorker)
+    for master, saved_file in ((True, True), (True, False), (False, True)):
+        clip = SimpleNamespace(post_analysis=master, unified_post_processing=saved_file)
+        worker.runtime = SimpleNamespace(general=SimpleNamespace(clip=clip))
+        assert worker._analyses_saved_clip() is (master and saved_file)
     # ...and the local that was read and dropped on the floor is gone.
     assert "post_analysis_enabled" not in source
 

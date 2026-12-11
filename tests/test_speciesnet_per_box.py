@@ -219,15 +219,16 @@ def test_the_classifier_may_overrule_a_mid_confidence_detector_class():
 
 # --- the whole-frame path ------------------------------------------------------
 
-def test_an_empty_frame_takes_the_whole_frame_path():
-    det = _detector([])
+def test_an_empty_frame_is_blank_without_asking_the_classifier():
+    # The classifier would have named a dog, with no box to say where.
+    det = _detector([], whole_frame=(DOG, 0.9))
 
     detections, filtered = _infer(det)
 
     assert detections == []
     assert [(d.species, r) for d, r in filtered] == [("blank", "no_animal_detected")]
-    assert det._sn_classifier.calls == [[None]]           # the full frame, no crop
-    assert det._sn_ensemble.calls == [{"inmem": []}]      # combine() saw the frame's (empty) box list
+    assert det._sn_classifier.calls == []
+    assert det._sn_ensemble.calls == []
 
 
 def test_faint_boxes_alone_take_the_whole_frame_path():
@@ -239,8 +240,7 @@ def test_faint_boxes_alone_take_the_whole_frame_path():
     assert [(d.species, r) for d, r in filtered] == [("blank", "no_animal_detected")]
     # As the library does it: crop to the top box, and one frame-level combine().
     assert det._sn_classifier.calls == [[_key(FAINT_BOX["bbox"])]]
-    assert list(det._sn_ensemble.calls[0]) == ["inmem"]
-    assert det._sn_ensemble.calls[0]["inmem"] == [FAINT_BOX]
+    assert list(det._sn_ensemble.calls[0].values()) == [[FAINT_BOX]]
 
 
 def test_faint_boxes_do_not_get_their_own_verdict_next_to_a_real_one():
@@ -264,7 +264,8 @@ def test_crops_per_frame_are_capped():
     detections, _ = _infer(det)
 
     assert len(detections) == SpeciesNetDetector.PER_BOX_MAX_BOXES
-    assert len(det._sn_classifier.calls[0]) == SpeciesNetDetector.PER_BOX_MAX_BOXES
+    # A few crops to a forward pass, so a live check never waits behind all of them.
+    assert [len(call) for call in det._sn_classifier.calls] == [SpeciesNetDetector.CLASSIFIER_BATCH] * 2
 
 
 def test_box_kind_reads_the_label_or_the_category():

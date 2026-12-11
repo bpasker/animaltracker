@@ -10,16 +10,19 @@ clip save and manual reanalysis use this same module.
 from __future__ import annotations
 
 import dataclasses
+import functools
+import itertools
 import logging
 import os
 import re
-import shutil
 import cv2
+import numpy as np
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, List, Optional, Dict, Tuple
+from typing import Callable, Iterator, List, Optional, Dict, Tuple
 
 from .detector import BaseDetector, Detection, create_detector, cleanup_gpu_memory, NON_ANIMAL_REASON_PREFIX
+from .storage import write_json_atomically
 from .tracker import ObjectTracker, create_tracker
 from .species_names import (
     get_common_name, pick_species_by_lineage, species_lineage, species_matches, species_rank,
@@ -104,6 +107,11 @@ class NonAnimalBoxes:
     whole-clip test runs against a deduplicated list (boxes within IoU 0.95 of
     one already kept are folded into it); the windowed test uses the per-frame
     index.
+
+    The list stays long when someone walks about: no two boxes match, and the
+    clip's every detection is compared with all of them. Box by box in Python
+    that took 19 s on a clip of 5,400 sampled frames, so the comparison runs
+    on ``_corners``, the same boxes as one array.
     """
 
     DEDUP_IOU = 0.95
@@ -111,13 +119,40 @@ class NonAnimalBoxes:
     def __init__(self) -> None:
         self.by_frame: Dict[int, List[List[float]]] = {}
         self.unique: List[List[float]] = []
+        self._corners = np.zeros((64, 4))   # row i is unique[i]; spare rows follow
         self.count = 0
+
+    def _on_a_unique_box(self, bbox, iou_threshold: float) -> bool:
+        """Whether ``_bbox_iou(bbox, kept)`` reaches the threshold for any kept box."""
+        if not self.unique:
+            return False
+        ax1, ay1, ax2, ay2 = self._usable(bbox)
+        bx1, by1, bx2, by2 = self._corners[:len(self.unique)].T
+        width = np.minimum(ax2, bx2) - np.maximum(ax1, bx1)
+        height = np.minimum(ay2, by2) - np.maximum(ay1, by1)
+        inter = width * height
+        union = (ax2 - ax1) * (ay2 - ay1) + (bx2 - bx1) * (by2 - by1) - inter
+        meets = (width > 0) & (height > 0) & (union > 0)
+        iou = np.divide(inter, union, out=np.zeros_like(inter), where=meets)
+        return bool((iou >= iou_threshold).any())
+
+    @staticmethod
+    def _usable(bbox) -> Tuple[float, float, float, float]:
+        """The four corners, or an empty box, which overlaps nothing."""
+        try:
+            x1, y1, x2, y2 = bbox
+            return float(x1), float(y1), float(x2), float(y2)
+        except (TypeError, ValueError):
+            return 0.0, 0.0, 0.0, 0.0
 
     def add(self, frame_idx: int, bbox) -> None:
         box = list(bbox)
         self.by_frame.setdefault(frame_idx, []).append(box)
         self.count += 1
-        if not any(_bbox_iou(box, kept) >= self.DEDUP_IOU for kept in self.unique):
+        if not self._on_a_unique_box(box, self.DEDUP_IOU):
+            if len(self.unique) == len(self._corners):
+                self._corners = np.concatenate([self._corners, np.zeros_like(self._corners)])
+            self._corners[len(self.unique)] = self._usable(box)
             self.unique.append(box)
 
     def __bool__(self) -> bool:
@@ -127,12 +162,113 @@ class NonAnimalBoxes:
         """Does ``bbox`` sit on a person/vehicle box? ``window`` <= 0 means
         anywhere in the clip; otherwise only within that many raw frames."""
         if window <= 0:
-            return any(_bbox_iou(bbox, other) >= iou_threshold for other in self.unique)
+            return self._on_a_unique_box(bbox, iou_threshold)
         for f in range(frame_idx - window, frame_idx + window + 1):
             for other in self.by_frame.get(f, ()):
                 if _bbox_iou(bbox, other) >= iou_threshold:
                     return True
         return False
+
+
+class ClipReader:
+    """Reads the frames of a clip in order, and knows why it stopped.
+
+    OpenCV answers False both at the end of the file and for a read it gave
+    up on: it allows one 30 s, and the archive is an NFS share that can stall
+    for longer. Taken for the end, a stall cut the analysis short with
+    nothing on record, and the live path deleted the clip as a false positive
+    when the animal came later than the stall. So when the frames run out
+    well before the count in the file's header, the file is opened again: a
+    stall has passed by then and reading goes on from the same frame, while a
+    header that overstates its clip ends at the same frame twice.
+
+    ``error`` says why the clip could not be read; None when it was read to
+    its end. The current capture is ``cap``, which ``release`` closes.
+    """
+
+    # A header can be a few frames out; this much of it counts as all of it.
+    COMPLETE = 0.98
+    # Stalls to read on after before giving the clip up (each costs 30 s).
+    MAX_REOPENS = 3
+
+    def __init__(self, path: Path, cap: cv2.VideoCapture) -> None:
+        self.path = path
+        self.cap = cap
+        self.total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        self.frames_read = 0
+        self.error: Optional[str] = None
+        self._reopens = 0
+        self._reopened_at: Optional[int] = None
+
+    @property
+    def unread_frames(self) -> int:
+        """How many frames the header counts beyond those read; 0 when that
+        is no more than a header can be out."""
+        if self.frames_read >= self.total_frames * self.COMPLETE:
+            return 0
+        return self.total_frames - self.frames_read
+
+    def release(self) -> None:
+        self.cap.release()
+
+    def sampled(self, every: int) -> Iterator[Tuple[int, np.ndarray]]:
+        """``(frame index, frame)`` for every ``every``-th frame of the clip.
+
+        The frames between are only grabbed: converting them to BGR for
+        nobody was a third to a half of the time spent reading a clip.
+        """
+        while True:
+            index = self.frames_read
+            if index % every:
+                ok, frame = self.cap.grab(), None
+            else:
+                ok, frame = self.cap.read()
+            if not ok:
+                if self._read_on():
+                    continue
+                return
+            self.frames_read += 1
+            if frame is not None:
+                yield index, frame
+
+    def _read_on(self) -> bool:
+        """After a failed read: True to try that frame again, False to stop."""
+        stopped_at = self.frames_read
+        # A header without a count (0, or negative) promises nothing.
+        if stopped_at and stopped_at >= self.total_frames * self.COMPLETE:
+            return False
+        if self._reopened_at == stopped_at:
+            if not stopped_at:
+                self.error = "no frame of the clip could be read"
+            else:
+                LOGGER.warning("%s ends after %d frames; its header says %d",
+                               self.path.name, stopped_at, self.total_frames)
+            return False
+        if self._reopens >= self.MAX_REOPENS:
+            self.error = (f"reading the clip kept stopping, the last time at frame "
+                          f"{stopped_at} of {self.total_frames}")
+            return False
+        self._reopens += 1
+        self._reopened_at = stopped_at
+        LOGGER.warning("Reading %s stopped at frame %d of %d; opening it again",
+                       self.path.name, stopped_at, self.total_frames)
+        try:
+            # Every byte first, by plain reads. They wait a stall out where
+            # OpenCV gives up, and raise on an I/O error, so a second stop at
+            # the same frame really is the end of the clip.
+            with open(self.path, "rb") as fh:
+                while fh.read(1 << 20):
+                    pass
+        except OSError as e:
+            self.error = f"the clip could not be read past frame {stopped_at}: {e}"
+            return False
+        self.cap.release()
+        self.cap = cv2.VideoCapture(str(self.path))
+        # Frame by frame rather than a seek, which can land beside the frame.
+        if not self.cap.isOpened() or not all(self.cap.grab() for _ in range(stopped_at)):
+            self.error = f"the clip could not be read again after stopping at frame {stopped_at}"
+            return False
+        return True
 
 
 def _verified_write(path: "Path", write_fn, *, min_bytes: int = 1, label: str = "file") -> bool:
@@ -228,6 +364,13 @@ DEFAULT_SAMPLE_RATE = 3  # Analyze every Nth frame (lower = more accurate tracki
 DEFAULT_CONFIDENCE_THRESHOLD = 0.3  # Minimum confidence for specific species
 DEFAULT_GENERIC_CONFIDENCE = 0.5  # Minimum confidence for generic categories
 MAX_KEY_FRAMES_PER_SPECIES = 3
+
+# Sampled frames handed to the detector together (BaseDetector.infer_batch),
+# so SpeciesNet can classify the crops of several frames in one pass. All of
+# them are in memory at once, 12 MB each at 2688x1512, per running job. The
+# GPU never gets more than SpeciesNetDetector.CLASSIFIER_BATCH crops at a
+# time however many frames this is, so live checks do not wait on it.
+INFER_CHUNK_FRAMES = 8
 
 
 @dataclass
@@ -485,6 +628,9 @@ class PostProcessResult:
     # Sampled frames on which the detector raised. A result with any of these
     # is no proof that the clip is empty: the caller must not delete on it.
     inference_errors: int = 0
+    # Frames the clip's header counts past the point where reading ended, if
+    # that was well short of it. Nobody has seen them: the same rule holds.
+    unread_frames: int = 0
     # Sampled frames with a detection that stands behind a species in this
     # result: frames of the tracks that survived (or, without tracking, of
     # the accepted detections that are not a person's shadow). This is what
@@ -618,11 +764,12 @@ class ClipPostProcessor:
         tracking_summary: Optional[Dict] = None
         video_metadata: Dict = {}
         tracker = None
+        reader = ClipReader(clip_path, cap)
+        total_frames = reader.total_frames
         
         try:
-            total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
             species_results, raw_detection_count, filtered_count, processing_log, tracking_summary, video_metadata, tracker = \
-                self._analyze_video(cap, total_frames)
+                self._analyze_video(reader)
             # The frames the detector was really shown. This used to be worked
             # out from the configured sample rate, which the analysis itself
             # treats as "choose for me" when it is 0 (and, without tracking,
@@ -633,23 +780,22 @@ class ClipPostProcessor:
             frames_analyzed = int(video_metadata.get("frames_inferred") or 0)
             
         finally:
-            cap.release()
+            reader.release()
 
-        # A frame the detector raised on says nothing about what was in it.
+        # A frame that could not be read, or that the detector raised on,
+        # says nothing about what was in it.
         # When that is most of the clip the analysis has not happened: report
         # it as failed and touch nothing, so the clip keeps its name and its
         # old key frames, no sidecar claims it is finished, and the recovery
         # sweep tries it again. This used to come back as a successful "no
         # animal", which the live path acts on by deleting the clip: choosing
         # YOLO as the post-processing detector did it to every event, and a
-        # CUDA out-of-memory error did it to whichever clip it hit.
+        # CUDA out-of-memory error did it to whichever clip it hit. A stalled
+        # archive did it to clips whose animal came after the stall.
         inference_errors = int(video_metadata.get("inference_errors", 0) or 0)
         frames_inferred = int(video_metadata.get("frames_inferred", 0) or 0)
-        if inference_errors and inference_errors * 2 >= frames_inferred:
-            error = (
-                f"the detector failed on {inference_errors} of {frames_inferred} sampled frames"
-                f" ({video_metadata.get('first_inference_error', 'unknown error')})"
-            )
+
+        def failed(error: str) -> PostProcessResult:
             LOGGER.error("Post-processing of %s failed: %s", clip_path.name, error)
             return PostProcessResult(
                 original_path=clip_path,
@@ -664,8 +810,17 @@ class ClipPostProcessor:
                 processing_log=processing_log,
                 settings_used=self.settings,
                 inference_errors=inference_errors,
+                unread_frames=reader.unread_frames,
                 success=False,
                 error=error,
+            )
+
+        if reader.error:
+            return failed(reader.error)
+        if inference_errors and inference_errors * 2 >= frames_inferred:
+            return failed(
+                f"the detector failed on {inference_errors} of {frames_inferred} sampled frames"
+                f" ({video_metadata.get('first_inference_error', 'unknown error')})"
             )
         if inference_errors:
             LOGGER.warning(
@@ -740,11 +895,21 @@ class ClipPostProcessor:
         # Save processing log as JSON alongside the clip. It names the
         # thumbnails written above so readers can find them without trusting
         # a directory listing (see _drop_directory_cache).
-        self._save_processing_log(
+        log_saved = self._save_processing_log(
             working_path, processing_log, tracking_summary, video_metadata,
             thumbnails=thumbnails_saved if regenerate_thumbnails else None,
             ptz_decisions=carried_ptz_decisions,
         )
+        if not log_saved:
+            # Most likely the archive is full. Renamed without its log, the
+            # clip would count as finished and never be analysed again, so it
+            # keeps its name and any log and key frames it had, and the sweep
+            # tries it again. Key frames filed under the name it did not take
+            # go; those written in place replaced the old ones and stay.
+            _drop_directory_cache(clip_path.parent)
+            if rename_to is not None:
+                self._remove_thumbnails(rename_to)
+            return failed("the processing log could not be written")
 
         # Everything this run produced is on disk under the new name: commit.
         new_path = None
@@ -802,6 +967,7 @@ class ClipPostProcessor:
             settings_used=self.settings,
             tracks_detected=tracks_detected,
             inference_errors=inference_errors,
+            unread_frames=reader.unread_frames,
             detection_frames=video_metadata.get("detection_frames"),
             success=True,
         )
@@ -828,8 +994,11 @@ class ClipPostProcessor:
         video_metadata: Optional[Dict] = None,
         thumbnails: Optional[List[Path]] = None,
         ptz_decisions: Optional[list] = None,
-    ) -> None:
-        """Save processing log as JSON file alongside clip.
+    ) -> bool:
+        """Save processing log as JSON file alongside clip. False if it could not be.
+
+        The log says the clip's analysis is finished, so it appears whole or
+        not at all, and one already there survives a failure.
 
         ``thumbnails`` are the files written for this clip in this run; their
         names go into the log's ``thumbnails`` list. ``None`` (thumbnails not
@@ -838,7 +1007,6 @@ class ClipPostProcessor:
         sidecar; they go last, where the pipeline appends them, so writing
         the log again does not lose them.
         """
-        import json
         from dataclasses import asdict
         
         log_path = clip_path.with_suffix('.log.json')
@@ -862,20 +1030,25 @@ class ClipPostProcessor:
             if e.event == "detector_filtered" and (e.reason or "").startswith(NON_ANIMAL_REASON_PREFIX)
         })
         
+        # What the detector was shown; the count worked out from the file's
+        # header is only what was planned.
+        video = video_metadata or {}
+        frames_analyzed = video.get("frames_inferred", video.get("frames_to_analyze", 0))
+
         try:
             log_data = {
                 "clip": str(clip_path.name),
                 "timestamp": str(Path(clip_path.stem).name.split('_')[0]) if '_' in clip_path.stem else "",
                 "settings": self.settings.to_dict(),  # Full settings object
                 "detector_type": type(self.detector).__name__,
-                "video": video_metadata or {},
+                "video": video,
                 "analysis_summary": {
-                    "frames_analyzed": video_metadata.get("frames_to_analyze", 0) if video_metadata else 0,
+                    "frames_analyzed": frames_analyzed,
                     "frames_with_detections": detection_frames,
                     "frames_with_no_animal": blank_frames,
                     "frames_filtered_other": filtered_frames,
                     "frames_with_non_animal": non_animal_frames,
-                    "detection_rate_pct": round(100 * detection_frames / max(1, video_metadata.get("frames_to_analyze", 1)), 1) if video_metadata else 0,
+                    "detection_rate_pct": round(100 * detection_frames / max(1, frames_analyzed), 1) if video else 0,
                 },
                 "tracking_summary": tracking_summary,
             }
@@ -886,23 +1059,51 @@ class ClipPostProcessor:
                 log_data["ptz_decisions"] = ptz_decisions
             
             def _do_write():
-                with open(log_path, 'w') as f:
-                    json.dump(log_data, f, indent=2, default=str)
+                write_json_atomically(log_path, log_data)
                 return True
 
-            if _verified_write(log_path, _do_write, min_bytes=2, label="processing log"):
-                try:
-                    size = log_path.stat().st_size
-                except Exception:
-                    size = -1
-                LOGGER.info("Saved processing log: %s (%d bytes)", log_path, size)
+            if not _verified_write(log_path, _do_write, min_bytes=2, label="processing log"):
+                return False
+            try:
+                size = log_path.stat().st_size
+            except Exception:
+                size = -1
+            LOGGER.info("Saved processing log: %s (%d bytes)", log_path, size)
+            return True
         except Exception as e:
             LOGGER.warning("Failed to save processing log: %s", e)
+            return False
+
+    def _inferred_frames(
+        self, reader: ClipReader, every: int,
+    ) -> Iterator[Tuple[int, np.ndarray, object]]:
+        """``(frame index, frame, answer)`` for each sampled frame, in order.
+
+        The detector sees ``INFER_CHUNK_FRAMES`` at a time; an answer is what
+        ``infer`` returns for the frame, or the exception it raised there.
+        """
+        # A detector that is not a BaseDetector may offer ``infer`` alone.
+        infer_batch = getattr(self.detector, "infer_batch", None) or functools.partial(
+            BaseDetector.infer_batch, self.detector)
+        sampled = reader.sampled(every)
+        while True:
+            chunk = list(itertools.islice(sampled, INFER_CHUNK_FRAMES))
+            if not chunk:
+                return
+            answers = infer_batch(
+                [frame for _, frame in chunk],
+                conf_threshold=self.confidence_threshold,
+                generic_confidence=self.generic_confidence,
+                # Request filtered detections to log them
+                return_filtered=True,
+            )
+            for (frame_idx, frame), answer in zip(chunk, answers):
+                yield frame_idx, frame, answer
+            del chunk   # or these frames stay in memory while the next are read
 
     def _analyze_video(
         self, 
-        cap: cv2.VideoCapture, 
-        total_frames: int
+        reader: ClipReader,
     ) -> Tuple[Dict[str, SpeciesResult], int, int, List[ProcessingLogEntry], Optional[Dict], Dict, Optional['ObjectTracker']]:
         """Analyze video frames and collect species detections.
         
@@ -912,6 +1113,8 @@ class ClipPostProcessor:
         Returns:
             (species_results dict, raw_detection_count, filtered_count, processing_log, tracking_summary, video_metadata, tracker)
         """
+        cap = reader.cap
+        total_frames = reader.total_frames
         # Get video FPS and calculate sample rate
         fps = cap.get(cv2.CAP_PROP_FPS) or 15.0
         
@@ -970,7 +1173,6 @@ class ClipPostProcessor:
                        self.settings.lost_track_buffer)
         
         species_results: Dict[str, SpeciesResult] = {}
-        frame_idx = 0
         raw_detection_count = 0
         filtered_count = 0
         processing_log: List[ProcessingLogEntry] = []
@@ -979,94 +1181,82 @@ class ClipPostProcessor:
         inference_errors = 0  # ...on which it raised
         first_error: Optional[str] = None
         
-        while True:
-            ret, frame = cap.read()
-            if not ret:
-                break
-            
-            # Only process every Nth frame (using smart sample rate)
-            if frame_idx % actual_sample_rate == 0:
-                frames_inferred += 1
-                try:
-                    # Request filtered detections to log them
-                    infer_result = self.detector.infer(
-                        frame, 
-                        conf_threshold=self.confidence_threshold,
-                        generic_confidence=self.generic_confidence,
-                        return_filtered=True,
-                    )
-                    
-                    # Handle both return formats (with/without filtered)
-                    if isinstance(infer_result, tuple):
-                        detections, detector_filtered = infer_result
-                    else:
-                        detections = infer_result
-                        detector_filtered = []
-                    
-                    raw_detection_count += len(detections) + len(detector_filtered)
-                    
-                    # Log detector-level filtering (exotic species, etc.)
-                    for det, reason in detector_filtered:
-                        processing_log.append(ProcessingLogEntry(
-                            frame_idx=frame_idx,
-                            event="detector_filtered",
-                            species=det.species,
-                            confidence=det.confidence,
-                            reason=reason,
-                            bbox=det.bbox,
-                        ))
-                        filtered_count += 1
-                        if reason.startswith(NON_ANIMAL_REASON_PREFIX) and det.bbox:
-                            non_animal_boxes.add(frame_idx, det.bbox)
-                    
-                    if tracker:
-                        # ALWAYS update tracker, even with empty detections.
-                        # This keeps ByteTrack's internal frame counter synchronized
-                        # so lost_track_buffer and Kalman filter predictions work correctly.
-                        # Without this, blank frames don't advance the counter,
-                        # corrupting track association for subsequent detections.
-                        tracked = tracker.update(detections, frame, frame_idx=frame_idx)
-                        # No copy of the frame is kept here: TrackInfo already
-                        # holds each track's best frames, and a list of every
-                        # sampled frame grew to tens of GB on a long clip.
-                        
-                        # Log tracking assignments
-                        for track_id, det in tracked.items():
-                            processing_log.append(ProcessingLogEntry(
-                                frame_idx=frame_idx,
-                                event="tracked",
-                                species=det.species,
-                                confidence=det.confidence,
-                                track_id=track_id,
-                                reason=f"Assigned to track {track_id}",
-                            ))
-                    
-                    # Still process detections for non-tracked fallback
-                    valid, filtered, filter_log = self._process_detections_with_log(
-                        detections, frame, species_results, frame_idx
-                    )
-                    filtered_count += filtered
-                    processing_log.extend(filter_log)
-                    
-                except Exception as e:
-                    # Counted, not just logged: a frame the detector could not
-                    # judge is not a frame without an animal (see process_clip).
-                    inference_errors += 1
-                    if first_error is None:
-                        first_error = f"{type(e).__name__}: {e}"
-                        LOGGER.warning("Detection failed on frame %d: %s", frame_idx, e, exc_info=True)
-                    else:
-                        LOGGER.warning("Detection failed on frame %d: %s", frame_idx, e)
+        for frame_idx, frame, infer_result in self._inferred_frames(reader, actual_sample_rate):
+            frames_inferred += 1
+            try:
+                if isinstance(infer_result, Exception):
+                    raise infer_result
+
+                # Handle both return formats (with/without filtered)
+                if isinstance(infer_result, tuple):
+                    detections, detector_filtered = infer_result
+                else:
+                    detections = infer_result
+                    detector_filtered = []
+
+                raw_detection_count += len(detections) + len(detector_filtered)
+
+                # Log detector-level filtering (exotic species, etc.)
+                for det, reason in detector_filtered:
                     processing_log.append(ProcessingLogEntry(
                         frame_idx=frame_idx,
-                        event="error",
-                        species="",
-                        confidence=0.0,
-                        reason=str(e),
+                        event="detector_filtered",
+                        species=det.species,
+                        confidence=det.confidence,
+                        reason=reason,
+                        bbox=det.bbox,
                     ))
-            
-            frame_idx += 1
+                    filtered_count += 1
+                    if reason.startswith(NON_ANIMAL_REASON_PREFIX) and det.bbox:
+                        non_animal_boxes.add(frame_idx, det.bbox)
 
+                if tracker:
+                    # ALWAYS update tracker, even with empty detections.
+                    # This keeps ByteTrack's internal frame counter synchronized
+                    # so lost_track_buffer and Kalman filter predictions work correctly.
+                    # Without this, blank frames don't advance the counter,
+                    # corrupting track association for subsequent detections.
+                    tracked = tracker.update(detections, frame, frame_idx=frame_idx)
+                    # No copy of the frame is kept here: TrackInfo already
+                    # holds each track's best frames, and a list of every
+                    # sampled frame grew to tens of GB on a long clip.
+                    
+                    # Log tracking assignments
+                    for track_id, det in tracked.items():
+                        processing_log.append(ProcessingLogEntry(
+                            frame_idx=frame_idx,
+                            event="tracked",
+                            species=det.species,
+                            confidence=det.confidence,
+                            track_id=track_id,
+                            reason=f"Assigned to track {track_id}",
+                        ))
+
+                # Still process detections for non-tracked fallback
+                valid, filtered, filter_log = self._process_detections_with_log(
+                    detections, frame, species_results, frame_idx
+                )
+                filtered_count += filtered
+                processing_log.extend(filter_log)
+
+            except Exception as e:
+                # Counted, not just logged: a frame the detector could not
+                # judge is not a frame without an animal (see process_clip).
+                inference_errors += 1
+                if first_error is None:
+                    first_error = f"{type(e).__name__}: {e}"
+                    LOGGER.warning("Detection failed on frame %d: %s", frame_idx, e, exc_info=True)
+                else:
+                    LOGGER.warning("Detection failed on frame %d: %s", frame_idx, e)
+                processing_log.append(ProcessingLogEntry(
+                    frame_idx=frame_idx,
+                    event="error",
+                    species="",
+                    confidence=0.0,
+                    reason=str(e),
+                ))
+
+        video_metadata["frames_read"] = reader.frames_read
         video_metadata["frames_inferred"] = frames_inferred
         video_metadata["inference_errors"] = inference_errors
         if first_error is not None:
@@ -1085,7 +1275,7 @@ class ClipPostProcessor:
                     tracker, non_animal_boxes, dropped_boxes=shadow_track_boxes)
                 processing_log.extend(shadow_log)
             dropped_species = self._drop_person_shadow_species(
-                species_results, processing_log, non_animal_boxes, cap,
+                species_results, processing_log, non_animal_boxes, reader.cap,
                 shadow_track_boxes=shadow_track_boxes)
             if dropped_species:
                 processing_log.append(ProcessingLogEntry(
@@ -2483,7 +2673,9 @@ def process_all_clips(
             so each clip is named with its own camera's exclusions
         
     Returns:
-        List of PostProcessResult for each clip processed
+        List of PostProcessResult for each clip processed, without the key
+        frames and the processing log: both are on disk by then, and kept for
+        every clip of the archive they came to 12 MB a clip
     """
     clips_dir = storage_root / 'clips'
     if not clips_dir.exists():
@@ -2523,6 +2715,9 @@ def process_all_clips(
             update_filename=update_filenames,
             regenerate_thumbnails=regenerate_thumbnails,
         )
+        for species_result in result.species_results.values():
+            species_result.key_frames = []
+        result.processing_log = []
         results.append(result)
         clips_processed += 1
 

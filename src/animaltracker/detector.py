@@ -12,6 +12,7 @@ from enum import Enum
 from typing import List, Optional, Tuple
 from contextlib import contextmanager
 
+import cv2
 import numpy as np
 
 from .species_names import NON_ANIMAL_LABELS
@@ -83,6 +84,19 @@ def _is_edge_anchored_elongated_bbox(bbox: List[float], frame_shape) -> bool:
     )
 
     return touches_edge and aspect_ratio >= 4.0 and long_side_fraction >= 0.40
+
+
+def _to_rgb(frame: np.ndarray) -> np.ndarray:
+    """OpenCV's BGR frame in the RGB order PIL and SpeciesNet expect.
+
+    Not ``frame[:, :, ::-1]``: PIL copies that view one pixel at a time and
+    holds the GIL all the while, 25 ms for a 2688x1512 frame, so no camera
+    read, web request or stream could run during any live check. cvtColor
+    gives the same pixels in 1.5 ms and releases the GIL.
+    """
+    if frame.ndim == 3 and frame.shape[2] == 3:
+        return cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    return frame
 
 
 class ModelLoadGate:
@@ -349,6 +363,34 @@ class BaseDetector(ABC):
         log; a backend that rejects nothing returns an empty list.
         """
         pass
+
+    def infer_batch(
+        self,
+        frames: List[np.ndarray],
+        conf_threshold: float = 0.5,
+        generic_confidence: Optional[float] = None,
+        return_filtered: bool = False,
+    ) -> list:
+        """``infer`` on several frames: one entry per frame, in order.
+
+        An entry is what ``infer`` returns for that frame, or the exception
+        it raised there, so that one frame the model cannot take costs that
+        frame and not its neighbours. This one goes frame by frame; a backend
+        that can share work between frames overrides it, with the same
+        results.
+        """
+        answers = []
+        for frame in frames:
+            try:
+                answers.append(self.infer(
+                    frame,
+                    conf_threshold=conf_threshold,
+                    generic_confidence=generic_confidence,
+                    return_filtered=return_filtered,
+                ))
+            except Exception as e:  # noqa: BLE001 - handed back, the caller counts it
+                answers.append(e)
+        return answers
     
     @property
     @abstractmethod
@@ -613,14 +655,9 @@ class MegaDetectorBackend(BaseDetector):
         """
         import time as _time
 
-        # --- Stage 1: prep (BGR->RGB view, PIL wrap, letterbox to 1280) ---
+        # --- Stage 1: prep (BGR->RGB, PIL wrap, letterbox to 1280) ---
         _t0 = _time.perf_counter()
-        # OpenCV gives us BGR; PIL/SpeciesNet expect RGB.
-        if frame.ndim == 3 and frame.shape[2] == 3:
-            rgb = frame[:, :, ::-1]
-        else:
-            rgb = frame
-        pil_img = self._PILImage.fromarray(rgb)
+        pil_img = self._PILImage.fromarray(_to_rgb(frame))
         preprocessed = self._detector.preprocess(pil_img)
         _t1 = _time.perf_counter()
 
@@ -801,6 +838,16 @@ def _tokenize_species(text: str) -> str:
     return "_" + _SPECIES_TOKEN_SEP_RE.sub("_", text.lower()).strip("_") + "_"
 
 
+@dataclass
+class _Crop:
+    """One image waiting for SpeciesNet's classifier, and where its verdict goes."""
+    key: str
+    image: object            # what the classifier's preprocess returned
+    detector_result: dict    # the box or boxes combine() weighs it against
+    predictions: List[Optional[dict]]
+    slot: int                # the place in ``predictions`` this one fills
+
+
 class SpeciesNetDetector(BaseDetector):
     """Google SpeciesNet detection backend for wildlife camera traps.
     
@@ -809,7 +856,7 @@ class SpeciesNetDetector(BaseDetector):
     2000+ species with geographic filtering.
     """
 
-    # A MegaDetector box gets its own verdict (see _predict_per_box) when its
+    # A MegaDetector box gets its own verdict (see _plan_verdicts) when its
     # confidence reaches this. It is the ensemble's own "mid-confidence" gate:
     # combine_predictions_for_single_item never lets a box below 0.2 decide
     # anything, so weaker boxes are left to the whole-frame path.
@@ -821,6 +868,9 @@ class SpeciesNetDetector(BaseDetector):
     # Cap on classifier crops per frame, so a crowded frame stays near the
     # cost of a plain one (a crop is ~90 ms on a GTX 1080, ~55 ms batched).
     PER_BOX_MAX_BOXES = 8
+    # Crops per classifier forward pass. A larger batch costs less per crop,
+    # but a live check that arrives meanwhile waits on the GPU for all of it.
+    CLASSIFIER_BATCH = 4
 
     def __init__(
         self,
@@ -874,7 +924,7 @@ class SpeciesNetDetector(BaseDetector):
         self._PILImage = _PILImage
         self._BBox = BBox
         # The labels the ensemble itself returns for a confident human/vehicle
-        # box; _predict_per_box hands them out for such boxes without a crop.
+        # box; _plan_verdicts hands them out for such boxes without a crop.
         self._label_human = Classification.HUMAN.value
         self._label_vehicle = Classification.VEHICLE.value
 
@@ -962,41 +1012,103 @@ class SpeciesNetDetector(BaseDetector):
         win is fidelity more than speed), and runs the classifier + ensemble
         once per MegaDetector box rather than once per frame, so an animal is
         judged on its own crop even when a person or a parked bike outscores
-        it (see _predict_per_box). Inference dominates the per-frame cost, so
-        the larger remaining win for whole-clip work would be feeding
-        SpeciesNet every sampled frame as one batch instead of one call per frame.
+        it (see _plan_verdicts). Inference dominates the per-frame cost, so
+        whole-clip work goes through ``infer_batch``, which pools the
+        classifier crops of several frames.
 
         Note: detection_threshold is not applied here. The library's
         SpeciesNetDetector.DETECTION_THRESHOLD class constant (0.01) is shared
         with MegaDetectorBackend, so it is left alone.
         """
+        return self._read_predictions(
+            self._predict_frames([frame])[0], frame.shape,
+            conf_threshold, generic_confidence, return_filtered,
+        )
+
+    def infer_batch(
+        self,
+        frames: List[np.ndarray],
+        conf_threshold: float = 0.5,
+        generic_confidence: Optional[float] = None,
+        return_filtered: bool = False,
+    ) -> list:
+        """``infer`` on several frames, their classifier crops pooled.
+
+        Most sampled frames give the classifier one crop, and alone each
+        costs about twice what it does in a batch. If anything in the batch
+        raises, the frames are done again one at a time: one bad frame must
+        not count as a whole chunk of them, and a batch too large for the
+        GPU's memory may still fit frame by frame.
+        """
+        if len(frames) > 1:
+            try:
+                return [
+                    self._read_predictions(predictions, frame.shape, conf_threshold,
+                                           generic_confidence, return_filtered)
+                    for frame, predictions in zip(frames, self._predict_frames(frames))
+                ]
+            except Exception as e:  # noqa: BLE001 - settled frame by frame below
+                LOGGER.warning("SpeciesNet failed on %d frames together (%s: %s); "
+                               "trying them one at a time", len(frames), type(e).__name__, e)
+        return super().infer_batch(
+            frames, conf_threshold=conf_threshold, generic_confidence=generic_confidence,
+            return_filtered=return_filtered,
+        )
+
+    def _predict_frames(self, frames: List[np.ndarray]) -> List[List[dict]]:
+        """The ensemble's verdicts for each frame, one per box the detector found.
+
+        Each forward pass takes the model lock for itself, so live checks on
+        the same instance get their turn between them.
+        """
+        verdicts: List[List[Optional[dict]]] = []
+        crops: List[_Crop] = []
+        for idx, frame in enumerate(frames):
+            pil_img = self._PILImage.fromarray(_to_rgb(frame))
+            # The three components join their results on a filepath key.
+            # Nothing loads an image from it -- both predict() docstrings note
+            # the filepath is "used for reporting purposes only" -- so a name
+            # of our own stands in for the tempfile we used to write.
+            key = f"inmem{idx}"
+            preprocessed = self._sn_detector.preprocess(pil_img)
+            with self.model_lock:  # see BaseDetector.model_lock
+                detector_result = self._sn_detector.predict(key, preprocessed)
+            predictions, to_classify = self._plan_verdicts(key, pil_img, detector_result)
+            verdicts.append(predictions)
+            crops.extend(to_classify)
+
+        for start in range(0, len(crops), self.CLASSIFIER_BATCH):
+            batch = crops[start:start + self.CLASSIFIER_BATCH]
+            keys = [crop.key for crop in batch]
+            with self.model_lock:
+                classified = self._sn_classifier.batch_predict(keys, [crop.image for crop in batch])
+            combined = self._sn_ensemble.combine(
+                filepaths=keys,
+                classifier_results=dict(zip(keys, classified)),
+                detector_results={crop.key: crop.detector_result for crop in batch},
+                geolocation_results={key: self._geolocation for key in keys},
+                partial_predictions={},
+            )
+            for crop, prediction in zip(batch, combined):
+                crop.predictions[crop.slot] = prediction
+
+        return [[pred for pred in predictions if pred is not None] for predictions in verdicts]
+
+    def _read_predictions(
+        self,
+        predictions_list: List[dict],
+        frame_shape: Tuple[int, ...],
+        conf_threshold: float,
+        generic_confidence: Optional[float],
+        return_filtered: bool,
+    ):
+        """One frame's verdicts as the detections ``infer`` returns."""
         # Track filtered detections if requested
         filtered_detections: List[Tuple[Detection, str]] = []  # (detection, reason)
         
         # Use instance default if not specified
         if generic_confidence is None:
             generic_confidence = self.generic_confidence
-
-        # OpenCV hands us BGR; PIL/SpeciesNet expect RGB.
-        if frame.ndim == 3 and frame.shape[2] == 3:
-            rgb = frame[:, :, ::-1]
-        else:
-            rgb = frame
-        pil_img = self._PILImage.fromarray(rgb)
-
-        # The three components join their results on a filepath key. Nothing
-        # loads an image from it -- both predict() docstrings note the filepath
-        # is "used for reporting purposes only" -- so a constant stands in for
-        # the tempfile we used to write.
-        key = "inmem"
-
-        preprocessed = self._sn_detector.preprocess(pil_img)
-        with self.model_lock:  # see BaseDetector.model_lock
-            detector_result = self._sn_detector.predict(key, preprocessed)
-        raw_dets = detector_result.get("detections") or []
-
-        # One ensemble verdict per box the detector found, not one per frame.
-        predictions_list = self._predict_per_box(key, pil_img, detector_result, raw_dets)
 
         detections: List[Detection] = []
 
@@ -1072,7 +1184,7 @@ class SpeciesNetDetector(BaseDetector):
                 if "bbox" in top_det:
                     bx, by, bw, bh = top_det["bbox"]
                     # Convert to [x1, y1, x2, y2] pixel format
-                    h, w = frame.shape[:2]
+                    h, w = frame_shape[:2]
                     bbox = [
                         bx * w,
                         by * h,
@@ -1122,7 +1234,7 @@ class SpeciesNetDetector(BaseDetector):
                     ), f"exotic species (impossible in {self.country})"))
                 continue
 
-            if self._is_edge_anchored_generic_reptile(display_species, bbox, frame.shape):
+            if self._is_edge_anchored_generic_reptile(display_species, bbox, frame_shape):
                 LOGGER.debug(
                     "Filtering edge-anchored elongated generic reptile detection: %s bbox=%s",
                     display_species, bbox,
@@ -1144,10 +1256,13 @@ class SpeciesNetDetector(BaseDetector):
             return detections, filtered_detections
         return detections
 
-    def _predict_per_box(
-        self, key: str, pil_img, detector_result: dict, raw_dets: list
-    ) -> List[dict]:
-        """Ensemble verdicts for one frame, one per MegaDetector box.
+    def _plan_verdicts(
+        self, key: str, pil_img, detector_result: dict
+    ) -> Tuple[List[Optional[dict]], List["_Crop"]]:
+        """What one frame needs for an ensemble verdict per MegaDetector box.
+
+        Returns the frame's verdicts in box order, None where one waits for
+        the classifier, and the crops that will fill those places.
 
         The library's ensemble gives one label per image, decided by the
         highest-confidence box: the crop classifier is fed that box alone and
@@ -1162,10 +1277,12 @@ class SpeciesNetDetector(BaseDetector):
         So every box worth considering gets its own classifier crop and its
         own combine() call with ``detections=[box]``: exactly what the
         ensemble would have decided had that box been alone in the picture.
-        Crops are classified as one batch. Boxes below ``PER_BOX_MIN_CONF``
-        never decide anything for their own class in the ensemble, so they
-        are left to the whole-frame path, which also produces the "blank"
-        verdict for an empty frame. A human/vehicle box above
+        Boxes below ``PER_BOX_MIN_CONF`` never decide anything for their own
+        class in the ensemble, so they are left to the whole-frame path. A
+        frame with no box at all is blank without asking the classifier: on
+        the rare one where it named an animal there was no box to say where,
+        and a one-pixel dot in the corner went on record and counted as
+        evidence. A human/vehicle box above
         ``NON_ANIMAL_DETECTOR_CONF`` is returned as the detector's label
         straight away -- the ensemble's rule for it does not consult the
         classifier either -- so the bike costs nothing per frame; the caller
@@ -1174,6 +1291,11 @@ class SpeciesNetDetector(BaseDetector):
         ensemble's ability to overrule the detector (a deer the detector
         called "human 0.4" can still come back a deer).
         """
+        raw_dets = detector_result.get("detections") or []
+        if not raw_dets and not detector_result.get("failures"):
+            return [{"prediction": "blank", "prediction_score": 0.0,
+                     "prediction_source": "detector", "detections": []}], []
+
         candidates = [
             det for det in raw_dets
             if det.get("conf", 0.0) >= self.PER_BOX_MIN_CONF and det.get("bbox")
@@ -1185,19 +1307,12 @@ class SpeciesNetDetector(BaseDetector):
             # sees every box. combine() returns the prediction list directly,
             # where predict() wrapped it in {"predictions": [...]}.
             bboxes = [self._BBox(*det["bbox"]) for det in raw_dets]
-            crop = self._sn_classifier.preprocess(pil_img, bboxes=bboxes)
-            with self.model_lock:
-                classifier_result = self._sn_classifier.predict(key, crop)
-            return self._sn_ensemble.combine(
-                filepaths=[key],
-                classifier_results={key: classifier_result},
-                detector_results={key: detector_result},
-                geolocation_results={key: self._geolocation},
-                partial_predictions={},
-            )
+            image = self._sn_classifier.preprocess(pil_img, bboxes=bboxes)
+            predictions: List[Optional[dict]] = [None]
+            return predictions, [_Crop(key, image, detector_result, predictions, 0)]
 
-        predictions: List[Optional[dict]] = [None] * len(candidates)
-        to_classify: List[Tuple[int, str, dict]] = []
+        predictions = [None] * len(candidates)
+        to_classify: List[_Crop] = []
         for idx, det in enumerate(candidates):
             kind = self._box_kind(det)
             if kind != "animal" and det["conf"] > self.NON_ANIMAL_DETECTOR_CONF:
@@ -1208,27 +1323,10 @@ class SpeciesNetDetector(BaseDetector):
                     "detections": [det],
                 }
                 continue
-            to_classify.append((idx, f"{key}:{idx}", det))
+            image = self._sn_classifier.preprocess(pil_img, bboxes=[self._BBox(*det["bbox"])])
+            to_classify.append(_Crop(f"{key}:{idx}", image, {"detections": [det]}, predictions, idx))
 
-        if to_classify:
-            keys = [box_key for _, box_key, _ in to_classify]
-            crops = [
-                self._sn_classifier.preprocess(pil_img, bboxes=[self._BBox(*det["bbox"])])
-                for _, _, det in to_classify
-            ]
-            with self.model_lock:
-                classifier_results = self._sn_classifier.batch_predict(keys, crops)
-            combined = self._sn_ensemble.combine(
-                filepaths=keys,
-                classifier_results=dict(zip(keys, classifier_results)),
-                detector_results={box_key: {"detections": [det]} for _, box_key, det in to_classify},
-                geolocation_results={box_key: self._geolocation for box_key in keys},
-                partial_predictions={},
-            )
-            for (idx, _, _), pred in zip(to_classify, combined):
-                predictions[idx] = pred
-
-        return [pred for pred in predictions if pred is not None]
+        return predictions, to_classify
 
     @staticmethod
     def _box_kind(det: dict) -> str:

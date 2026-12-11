@@ -67,21 +67,23 @@ class TrackInfo:
         ))
         self.last_seen_frame = frame_idx
         
+        best_overall = confidence > self.best_confidence
+        best_of_species = (species not in self.species_best_frames
+                           or confidence > self.species_best_frames[species][1])
+        # One copy for both records below: at 2688x1512 a frame is 12 MB, and
+        # nearly every new best is both. Readers must copy before they draw.
+        kept = frame.copy() if frame is not None and (best_overall or best_of_species) else None
+
         # Keep the best frame overall (highest confidence)
-        if confidence > self.best_confidence:
+        if best_overall:
             self.best_confidence = confidence
             self.best_bbox = bbox
-            if frame is not None:
-                self.best_frame = frame.copy()
+            if kept is not None:
+                self.best_frame = kept
         
         # Also track best frame per species (for key frame extraction)
-        if frame is not None:
-            if species not in self.species_best_frames:
-                self.species_best_frames[species] = (frame.copy(), confidence, bbox)
-            else:
-                existing_conf = self.species_best_frames[species][1]
-                if confidence > existing_conf:
-                    self.species_best_frames[species] = (frame.copy(), confidence, bbox)
+        if kept is not None and best_of_species:
+            self.species_best_frames[species] = (kept, confidence, bbox)
     
     def get_best_species(self) -> Tuple[str, float, Optional[str]]:
         """Determine the best species based on accumulated classifications.
@@ -605,8 +607,12 @@ class ObjectTracker:
                     
                     tracks_to_remove.add(other_id)
                     merged_count += 1
-                else:
-                    # Gap too large, other becomes the new primary for subsequent tracks
+                elif max(other_frames, default=other.last_seen_frame) > primary_max:
+                    # Too far after the primary, or overlapping it and lasting
+                    # longer: what follows continues the track seen last. A
+                    # track that came and went inside a gap of the primary
+                    # used to take its place too, and the primary's own
+                    # continuation was then counted as one more animal.
                     primary_track_id = other_id
                     primary = other
         

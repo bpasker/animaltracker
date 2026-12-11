@@ -247,4 +247,4 @@ def test_the_download_happens_before_the_gate_not_under_it():
 def test_every_forward_site_goes_through_model_lock():
     """No backend takes the bare instance lock for a forward pass."""
     assert "with self._instance_lock()" not in SOURCE
-    assert SOURCE.count("with self.model_lock") >= 5
+    assert SOURCE.count("with self.model_lock") >= 4

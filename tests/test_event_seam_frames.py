@@ -118,6 +118,7 @@ def worker(tmp_path) -> StreamWorker:
 
 def test_the_frame_that_opens_the_writer_is_not_written_twice(tmp_path, monkeypatch):
     monkeypatch.setattr(pipeline_mod.cv2, "VideoCapture", Camera)
+    monkeypatch.setattr(pipeline_mod, "stream_host_answers", lambda uri: True)
     monkeypatch.setattr(pipeline_mod, "StreamingClipWriter", RecordingWriter)
     RecordingWriter.instances = []
     w = worker(tmp_path)
@@ -145,6 +146,7 @@ def test_frames_before_the_event_are_the_seed_and_none_repeats(tmp_path, monkeyp
     """With a pre-roll in the buffer the seam is between it and the first
     live frame; every captured frame still appears exactly once."""
     monkeypatch.setattr(pipeline_mod.cv2, "VideoCapture", Camera)
+    monkeypatch.setattr(pipeline_mod, "stream_host_answers", lambda uri: True)
     monkeypatch.setattr(pipeline_mod, "StreamingClipWriter", RecordingWriter)
     RecordingWriter.instances = []
     w = worker(tmp_path)

@@ -6,12 +6,15 @@ import logging
 import os
 import queue
 import shutil
+import socket
 import threading
 import time
 import functools
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, List, Optional, Dict
+from typing import Callable, Iterator, List, NamedTuple, Optional, Dict
+from urllib.parse import urlsplit
 
 import cv2
 import numpy as np
@@ -21,7 +24,7 @@ from .clip_buffer import ClipBuffer
 from .config import CameraConfig, RuntimeConfig
 from .detector import Detection, BaseDetector, create_detector, create_realtime_detector, create_postprocess_detector, cleanup_gpu_memory
 from .notification import ALERT_TIMES_FILE, NotificationContext, PushoverNotifier
-from .storage import StorageManager, StreamingClipWriter, measured_frame_rate
+from .storage import StorageManager, StreamingClipWriter, measured_frame_rate, write_json_atomically
 from .motion import MotionGate
 from .onvif_client import OnvifClient
 from .tracker import ObjectTracker, create_tracker  # noqa: F401
@@ -29,6 +32,7 @@ from .ptz_tracker import PTZTracker, create_ptz_tracker
 from .web import WebServer
 from .analysis_recovery import RECOVERED_CLIP_LABEL, ClipAnalysisRegistry, RecoverySweeper
 from .review import review_and_record, review_enabled
+from .species_names import species_could_include, species_rank
 
 LOGGER = logging.getLogger(__name__)
 
@@ -99,6 +103,53 @@ def build_ffmpeg_uri(rtsp_uri: str, transport: str = "tcp", hwaccel: bool = Fals
         )
 
     return rtsp_uri
+
+
+# How long to wait for a camera's port to accept a connection, and for FFmpeg
+# to open the stream behind it (OpenCV's own limit is 30 s).
+STREAM_CONNECT_TIMEOUT_S = 5.0
+STREAM_OPEN_TIMEOUT_MS = 15000
+
+
+def stream_host_answers(uri: str, timeout: float = STREAM_CONNECT_TIMEOUT_S) -> bool:
+    """Whether the camera's RTSP port accepts a connection.
+
+    True as well when there is nothing to ask: a file, another scheme, or an
+    address this cannot parse is FFmpeg's to judge.
+    """
+    try:
+        parts = urlsplit(uri)
+        host, port = parts.hostname, parts.port
+    except ValueError:
+        return True
+    default_port = {"rtsp": 554, "rtspt": 554, "rtspu": 554, "rtsps": 322}.get(parts.scheme)
+    if not host or default_port is None:
+        return True
+    try:
+        with socket.create_connection((host, port or default_port), timeout=timeout):
+            return True
+    except (OSError, UnicodeError):
+        return False
+
+
+def open_stream(uri: str, transport: str = "tcp", hwaccel: bool = False) -> Optional['cv2.VideoCapture']:
+    """Open a camera's stream; None when its host does not accept a connection.
+
+    Only one stream can be opened at a time: the options travel in a
+    process-wide environment variable, and OpenCV holds a lock of its own
+    for the whole of an open (a healthy file waited 30 s behind a camera
+    that never answered). So a camera that is off kept every other camera's
+    reconnect, the settings page's "Test stream" and the opening of any clip
+    waiting, attempt after attempt. Its port is tried first, outside both
+    locks, and a camera that connects but then says nothing is given up on
+    after ``STREAM_OPEN_TIMEOUT_MS``. Blocking; run it in an executor.
+    """
+    if not stream_host_answers(uri):
+        return None
+    with _CAPTURE_OPEN_LOCK:
+        resolved = build_ffmpeg_uri(uri, transport, hwaccel=hwaccel)
+        return cv2.VideoCapture(
+            resolved, cv2.CAP_FFMPEG, [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, STREAM_OPEN_TIMEOUT_MS])
 
 
 # GStreamer pipelines for systems with NVIDIA GPU hardware decoding
@@ -310,6 +361,10 @@ class EventState:
     # Track top N detection frames for each species (for thumbnails)
     # species -> list of (frame, confidence, bbox) tuples, sorted by confidence desc
     species_key_frames: dict = field(default_factory=dict)
+    # Off when the saved file will be analysed: its key frames come from the
+    # analysis, and these were copied on every better detection and held
+    # through the wait for a slot without anything ever reading them.
+    collect_key_frames: bool = True
     # Object tracker for this event
     tracker: Optional[ObjectTracker] = None
     # Pixel boxes of the detections accepted on the most recent detection
@@ -358,7 +413,7 @@ class EventState:
                     self.max_confidence = det.confidence
         
         # Track top N frames for each species (highest confidence)
-        for det in detections:
+        for det in detections if self.collect_key_frames else ():
             if det.species not in self.species_key_frames:
                 self.species_key_frames[det.species] = []
             
@@ -438,6 +493,51 @@ class EventState:
         return self.last_detection_ts - self.start_ts
 
 
+class ManualClip(NamedTuple):
+    """A clip saved from the rolling buffer, and how many seconds it holds."""
+    filename: str
+    seconds: float
+
+
+class TranscodeTurns:
+    """One transcode at a time, live events before the backlog.
+
+    libx264 already spreads over every core, so two at once only slow each
+    other and the capture threads. The recordings an earlier run left behind
+    are saved through here too, and a plain lock let that backlog go ahead of
+    an event that had just closed, whose alert waits for its clip. Now a
+    backlog file waits while any live clip does; the one already being
+    encoded is finished first.
+    """
+
+    def __init__(self) -> None:
+        self._cv = threading.Condition()
+        self._busy = False
+        self._live_waiting = 0
+
+    @contextmanager
+    def _turn(self, live: bool) -> Iterator[None]:
+        with self._cv:
+            self._live_waiting += live
+            try:
+                self._cv.wait_for(lambda: not self._busy and (live or not self._live_waiting))
+                self._busy = True
+            finally:
+                self._live_waiting -= live
+        try:
+            yield
+        finally:
+            with self._cv:
+                self._busy = False
+                self._cv.notify_all()
+
+    def live(self):
+        return self._turn(True)
+
+    def backlog(self):
+        return self._turn(False)
+
+
 class AnalysisWorkers:
     """Daemon threads that work through the clip analyses events have queued.
 
@@ -499,10 +599,9 @@ class StreamWorker:
     # so two cameras finishing simultaneously don't serialize on the GPU).
     _postprocess_semaphore: threading.Semaphore = None
     _postprocess_limit: int = 2
-    # One transcode at a time across all cameras. libx264 already spreads over
-    # every core, so two at once only slow each other and the capture threads;
-    # the job is seconds to a couple of minutes, so the queue stays short.
-    _transcode_lock: threading.Lock = threading.Lock()
+    # One transcode at a time across all cameras (see TranscodeTurns). The job
+    # is seconds to a couple of minutes, so the queue stays short.
+    _transcodes: TranscodeTurns = TranscodeTurns()
     # Skip counters for the perf window, also set in __init__; class defaults
     # so a worker built without it (tests use object.__new__) can count.
     perf_frames_skipped_blur: int = 0
@@ -538,10 +637,17 @@ class StreamWorker:
         return cls._analysis_workers.submit(job)
 
     @classmethod
-    def _submit_review(cls, clip_path: Path, clip_cfg, camera_id: str, species: str) -> bool:
-        """Queue the second opinion on an alerted clip; False when the clip is taken."""
+    def _submit_review(cls, clip_path: Path, clip_cfg, camera_id: str, species: str,
+                       claimed: bool = False) -> bool:
+        """Queue the second opinion on an alerted clip; False when the clip is taken.
+
+        ``claimed``: the caller holds the claim on this very path and passes
+        it on. True then means the review ends it, not the caller.
+        """
         registry = cls.analysis_registry
-        if not registry.begin(clip_path, source='review'):
+        if claimed:
+            registry.hand_over(clip_path, 'review')
+        elif not registry.begin(clip_path, source='review'):
             LOGGER.info("[REVIEW] %s: %s is busy (%s); not reviewed",
                         camera_id, Path(clip_path).name, registry.source_of(clip_path))
             return False
@@ -757,12 +863,25 @@ class StreamWorker:
         a close forced from the read loop can run while this is mid-update.
         """
         with self._tracker_lock:
-            result = self.tracker.update(detections, frame, frame_idx)
+            # The track keeps copies of its best frames: only worth it when
+            # they end up as the clip's key frames.
+            keep = None if self._analyses_saved_clip() else frame
+            result = self.tracker.update(detections, keep, frame_idx)
             if self.event_state is None:
                 pruned = self.tracker.prune_stale_tracks()
                 if pruned:
                     LOGGER.debug("Forgot %d stale live track(s) for %s", pruned, self.camera.id)
         return result
+
+    def _analyses_saved_clip(self) -> bool:
+        """Whether a closed event's saved file goes through the post-processor.
+
+        "Post-analysis" is the master switch; "analyse the saved file" is the
+        only way it is done since the in-memory path was removed.
+        """
+        clip_cfg = getattr(getattr(getattr(self, 'runtime', None), 'general', None), 'clip', None)
+        return bool(getattr(clip_cfg, 'post_analysis', False)
+                    and getattr(clip_cfg, 'unified_post_processing', False))
 
     def _save_event_clip(self, temp_avi: Optional[Path], clip_path: Path) -> bool:
         """Transcode an event's streamed recording into its clip, right away.
@@ -780,7 +899,7 @@ class StreamWorker:
         """
         if temp_avi is None:
             return False
-        with StreamWorker._transcode_lock:
+        with StreamWorker._transcodes.live():
             return self.storage.transcode_avi_to_mp4(temp_avi, clip_path)
 
     def _get_postprocess_detector(self) -> BaseDetector:
@@ -813,8 +932,13 @@ class StreamWorker:
                     cls._shared_postprocess_detector = detector
         return cls._shared_postprocess_detector
 
-    def save_manual_clip(self) -> Optional[str]:
-        """Write the last 30 s of the rolling buffer as a clip; its filename, or None.
+    def save_manual_clip(self) -> Optional[ManualClip]:
+        """Write the last 30 s of the rolling buffer as a clip; None if there is none.
+
+        It is as much of those 30 s as the buffer holds: the ring is sized at
+        15 fps, so a 30 fps camera's is full after 15 s (see
+        ``ClipBuffer.capacity_seconds``). The length really saved is returned
+        for the page to show.
 
         Blocking: it encodes and transcodes the clip before returning, so run
         it in an executor. It used to hand the write to a bare thread and
@@ -843,19 +967,13 @@ class StreamWorker:
                or 15.0)
         if not self.storage.write_clip(recent_frames, path, fps=fps):
             return None
-        return filename
+        return ManualClip(filename, len(recent_frames) / fps)
 
     async def run(self, stop_event: asyncio.Event) -> None:
         LOGGER.info("Starting worker for %s", self.camera.id)
         
         # Hardware decoding via FFmpeg CUDA (works with standard OpenCV + FFmpeg with CUDA)
         use_hwaccel = self.camera.rtsp.hwaccel
-        rtsp_uri = build_ffmpeg_uri(
-            self.camera.rtsp.uri, 
-            self.camera.rtsp.transport,
-            hwaccel=use_hwaccel
-        )
-        capture_backend = cv2.CAP_FFMPEG
         
         if use_hwaccel:
             LOGGER.info("Using FFmpeg CUDA hardware decoding for %s", self.camera.id)
@@ -873,36 +991,23 @@ class StreamWorker:
         while not stop_event.is_set():
             loop = asyncio.get_running_loop()
 
-            def _open_capture(uri: str, hw: bool) -> 'cv2.VideoCapture':
-                # Hold the global lock across env-var write + VideoCapture
-                # construction so a concurrent worker can't flip the env var
-                # mid-open.
-                with _CAPTURE_OPEN_LOCK:
-                    resolved = build_ffmpeg_uri(
-                        self.camera.rtsp.uri, self.camera.rtsp.transport, hwaccel=hw
-                    )
-                    return cv2.VideoCapture(resolved, capture_backend)
+            def _open_capture(hw: bool) -> Optional['cv2.VideoCapture']:
+                return open_stream(self.camera.rtsp.uri, self.camera.rtsp.transport, hwaccel=hw)
 
-            cap = await loop.run_in_executor(None, _open_capture, rtsp_uri, use_hwaccel)
+            cap = await loop.run_in_executor(None, _open_capture, use_hwaccel)
 
-            if not cap.isOpened():
-                if use_hwaccel:
-                    # Fall back to software decoding if CUDA failed
-                    LOGGER.warning("CUDA hardware decoding failed for %s, falling back to software", self.camera.id)
-                    use_hwaccel = False
-                    cap = await loop.run_in_executor(None, _open_capture, rtsp_uri, False)
-                    if not cap.isOpened():
-                        self._log_rtsp_open_failure()
-                        self.stream_connected = False
-                        await self._close_event_left_open_offline()
-                        await asyncio.sleep(5)
-                        continue
-                else:
-                    self._log_rtsp_open_failure()
-                    self.stream_connected = False
-                    await self._close_event_left_open_offline()
-                    await asyncio.sleep(5)
-                    continue
+            if cap is not None and not cap.isOpened() and use_hwaccel:
+                # Fall back to software decoding if CUDA failed
+                LOGGER.warning("CUDA hardware decoding failed for %s, falling back to software", self.camera.id)
+                use_hwaccel = False
+                cap = await loop.run_in_executor(None, _open_capture, False)
+
+            if cap is None or not cap.isOpened():
+                self._log_rtsp_open_failure()
+                self.stream_connected = False
+                await self._close_event_left_open_offline()
+                await asyncio.sleep(5)
+                continue
 
             self._log_rtsp_connected()
             self.stream_connected = True
@@ -978,17 +1083,14 @@ class StreamWorker:
                                 # Process completed inference result
                                 try:
                                     await inference_task
+                                    self._note_inference_ok()
                                 except asyncio.CancelledError:
                                     LOGGER.debug(
                                         "Inference task for %s was cancelled during stream reconnect",
                                         self.camera.id,
                                     )
                                 except Exception as e:
-                                    self._inference_failures += 1
-                                    LOGGER.error(
-                                        "Inference error for %s: %s", self.camera.id, e,
-                                        exc_info=self._inference_failures == 1,
-                                    )
+                                    self._note_inference_failure(e)
                                 inference_task = None
                             else:
                                 # Still running - drop this frame for inference (but it's still buffered)
@@ -999,6 +1101,13 @@ class StreamWorker:
                         inference_task = asyncio.create_task(
                             self._process_frame(frame.copy(), frame_ts, frame_count)
                         )
+                    else:
+                        # Detection can be switched off while an event is
+                        # open, and only the detection path closes an idle
+                        # event: it used to record on to its maximum length.
+                        self._reset_pending_detection()
+                        self.latest_detections = []
+                        await self._maybe_close_event(frame_ts)
             finally:
                 # Cancel any pending inference
                 if inference_task and not inference_task.done():
@@ -1041,9 +1150,29 @@ class StreamWorker:
 
     def _close_and_keep(self, writer: StreamingClipWriter) -> None:
         """Drain the writer of an event that is not being saved now; note its recording for a retry."""
-        recording = writer.close()
+        recording = self._drain_writer(writer)
         if recording is not None:
             self.storage.keep_recording(recording)
+
+    def _drain_writer(self, writer: StreamingClipWriter) -> Optional[Path]:
+        """The finished recording; None if there is none, or not yet.
+
+        A writer that takes over two minutes to drain (a disk that has all
+        but stopped) was given up on and its recording forgotten until the
+        next restart. Its thread is still writing, so the file is noted for
+        a retry only when that ends: noted now, the retry could turn half a
+        recording into the clip and delete the rest.
+        """
+        recording = writer.close()
+        if recording is None and getattr(writer, 'draining', False):
+            def keep_when_finished() -> None:
+                finished = writer.close(timeout=None)
+                if finished is not None:
+                    self.storage.keep_recording(finished)
+
+            threading.Thread(target=keep_when_finished, daemon=True,
+                             name=f"keep-{self.camera.id}").start()
+        return recording
 
     def _reset_pending_detection(self) -> None:
         """Forget a run of detections that has not opened an event yet."""
@@ -1255,7 +1384,13 @@ class StreamWorker:
         self._rtsp_fail_log_interval: float = 60.0
         # Per-frame failures that would flood at WARNING/with tracebacks.
         self._tracker_update_failures: int = 0
+        # Live inference: ERROR with a traceback once, a roll-up per minute,
+        # and a fresh start once a minute has gone by without a failure.
         self._inference_failures: int = 0
+        self._inference_fail_start: float = 0.0
+        self._inference_fail_last: float = 0.0
+        self._inference_fail_last_log: float = 0.0
+        self._inference_fail_log_interval: float = 60.0
 
     def _format_perf_line(self, capture_fps: float, infer_fps: float, dropped: int,
                           drop_pct: float, frame_age_avg: float, frame_age_max: float,
@@ -1378,6 +1513,36 @@ class StreamWorker:
             self._rtsp_fail_count = 0
         else:
             LOGGER.info("Connected to stream for %s", self.camera.id)
+
+    def _note_inference_failure(self, exc: BaseException) -> None:
+        """Log a failed live detection without a line per frame.
+
+        A detector that cannot run (a driver update without a reboot) fails
+        on every frame of every camera, and an ERROR for each buried
+        whatever else the journal had to say.
+        """
+        now = time.time()
+        self._inference_failures += 1
+        self._inference_fail_last = now
+        if self._inference_failures == 1:
+            self._inference_fail_start = self._inference_fail_last_log = now
+            LOGGER.error("Inference error for %s (repeats are summed up once a minute): %s",
+                         self.camera.id, exc, exc_info=exc)
+        elif now - self._inference_fail_last_log >= self._inference_fail_log_interval:
+            self._inference_fail_last_log = now
+            LOGGER.error("Inference keeps failing for %s: %d frames over %s, last with: %s",
+                         self.camera.id, self._inference_failures,
+                         _format_duration(now - self._inference_fail_start), exc)
+        else:
+            LOGGER.debug("Inference error for %s (#%d): %s",
+                         self.camera.id, self._inference_failures, exc)
+
+    def _note_inference_ok(self) -> None:
+        if (self._inference_failures
+                and time.time() - self._inference_fail_last >= self._inference_fail_log_interval):
+            LOGGER.info("Inference works again for %s after %d failed frames",
+                        self.camera.id, self._inference_failures)
+            self._inference_failures = 0
 
     def _note_tracker_update_failure(self, exc: BaseException) -> None:
         """Log a failed tracker.update() once at WARNING (with traceback), then DEBUG.
@@ -1702,7 +1867,7 @@ class StreamWorker:
                     frame_idx,
                 )
             except Exception as e:
-                LOGGER.warning("ObjectTracker.update failed for %s: %s", self.camera.id, e)
+                self._note_tracker_update_failure(e)
 
         self.latest_detections = filtered
         self.latest_detection_ts = ts
@@ -1910,6 +2075,7 @@ class StreamWorker:
                 max_confidence=max(d.confidence for d in filtered),
                 last_detection_ts=ts,
                 tracker=event_tracker,
+                collect_key_frames=not self._analyses_saved_clip(),
             )
             # Pre-event frames are flushed into the streaming clip writer
             # the next time the stream loop sees a frame for this event
@@ -2003,34 +2169,49 @@ class StreamWorker:
                 return True
         return False
 
+    def _wants_species(self, species: str) -> bool:
+        """Whether the camera's include list leaves room for this label.
+
+        True without a list, for a listed animal, and for a label broad
+        enough to be one ("animal" for "deer", the dog family for "coyote").
+        """
+        includes = list(getattr(self.camera, 'include_species', None) or [])
+        return not includes or any(
+            self._species_matches_exclude(species, {name}) or species_could_include(species, name)
+            for name in includes)
+
+    def _alerts_for(self, clip_species: str, other_species: List[str]) -> bool:
+        """Whether a finished clip shows an animal the include list asks for.
+
+        The clip's own name counts however broad it is, another animal in the
+        clip only when the analysis got as far as its family: a stray
+        "animal" beside a cardinal is no reason to alert someone who asked
+        for deer.
+        """
+        return (any(self._wants_species(name) for name in (clip_species or "").split("+"))
+                or any(self._wants_species(name) for name in other_species if species_rank(name) >= 3))
+
     def _filter_detections(self, detections: List[Detection]) -> List[Detection]:
-        includes = set(self._normalize_species(s) for s in self.camera.include_species)
+        """Apply the species lists to what the live detector can tell.
+
+        MegaDetector calls everything "animal", so neither list says anything
+        about such a box: it passes, and the lists are applied to the species
+        the analysis finds (``_finalize_event_body``). Testing "animal"
+        against an include list of "deer" dropped every box, so asking for
+        one animal switched the camera's detection off.
+        """
         excludes = set(self._normalize_species(s) for s in self.camera.exclude_species)
         global_excludes = set(self._normalize_species(s) for s in self.runtime.general.exclusion_list)
         all_excludes = excludes | global_excludes
 
-        def _matches_include(label: str, inc: str) -> bool:
-            # Exact match
-            if label == inc:
-                return True
-            # Hierarchical: label is a more-specific child of inc
-            #   inc='mammalia_carnivora_ursidae' matches 'mammalia_carnivora_ursidae_ursus'
-            if label.startswith(inc + '_'):
-                return True
-            # Component match: inc appears as a whole token of the label
-            #   inc='bear' matches 'mammalia_carnivora_ursidae_bear' but NOT 'bearded_dragon'
-            #   inc='deer' matches 'odocoileus_deer' but NOT 'musk_deer_meadow'-style false hits
-            tokens = label.split('_')
-            if inc in tokens:
-                return True
-            return False
-
         filtered: List[Detection] = []
         for det in detections:
-            label = self._normalize_species(det.species)
+            if self._normalize_species(det.species) == RECOVERED_CLIP_LABEL:
+                filtered.append(det)
+                continue
 
             # Check includes (if specified, only allow listed species)
-            if includes and not any(_matches_include(label, inc) for inc in includes):
+            if not self._wants_species(det.species):
                 continue
 
             # Check excludes (skip if matches any exclude pattern)
@@ -2206,14 +2387,7 @@ class StreamWorker:
 
         # Offload clip writing, post-analysis, and notification to thread
         loop = asyncio.get_running_loop()
-        # "Post-analysis" is the master switch; "analyse the saved file" is the
-        # only way it is done since the in-memory path was removed. Both were
-        # read here and only the second was obeyed, so turning post-analysis
-        # off on the settings page changed nothing at all.
-        use_unified_processor = bool(
-            self.runtime.general.clip.post_analysis
-            and getattr(self.runtime.general.clip, 'unified_post_processing', False)
-        )
+        use_unified_processor = self._analyses_saved_clip()
         
         # Capture detector reference for unified processor
         # For split-model architecture, post-processor will create its own SpeciesNet detector
@@ -2297,6 +2471,8 @@ class StreamWorker:
                 final_species = ctx_base['species']
                 final_confidence = ctx_base['confidence']
                 tracks_count = 1  # Default assumption
+                analysed = False  # whether final_species is the analysis' word
+                species_in_clip: List[str] = []
                 saved_thumbnails: List[Path] = []  # written by the post-processor
 
                 # NOTE: legacy in-memory ``_analyze_clip_frames`` path was
@@ -2346,6 +2522,8 @@ class StreamWorker:
                             regenerate_thumbnails=True,
                         )
                         if result.success:
+                            analysed = True
+                            species_in_clip = list(result.species_results or ())
                             final_species = result.new_species
                             final_confidence = result.confidence
                             tracks_count = result.tracks_detected
@@ -2396,13 +2574,15 @@ class StreamWorker:
                                 and result.frames_analyzed >= min_reptile_detection_frames
                             )
                             no_animal_found = no_species or too_few_detections or too_few_reptile_detections
-                            if delete_if_no_animal and no_animal_found and result.inference_errors:
+                            if delete_if_no_animal and no_animal_found and (result.inference_errors or result.unread_frames):
                                 # The detector raised on some sampled frames,
-                                # so "nothing found" is not "nothing there".
+                                # or the clip's end could not be read, so
+                                # "nothing found" is not "nothing there".
                                 LOGGER.warning(
                                     "Keeping clip %s for %s: post-processing found no animal, but the detector "
-                                    "failed on %d of %d sampled frames",
+                                    "failed on %d of %d sampled frames and %d frames could not be read",
                                     clip_path.name, camera_id, result.inference_errors, result.frames_analyzed,
+                                    result.unread_frames,
                                 )
                             elif delete_if_no_animal and no_animal_found:
                                 LOGGER.info(
@@ -2485,23 +2665,13 @@ class StreamWorker:
                     try:
                         import json
                         log_path = clip_path.with_suffix('.log.json')
+                        # Added to the analysis' log, or a file of their own.
+                        log_data = {'clip': clip_path.name}
                         if log_path.exists():
-                            # Merge with existing log
-                            with open(log_path, 'r') as f:
-                                log_data = json.load(f)
-                            log_data['ptz_decisions'] = ptz_decisions
-                            with open(log_path, 'w') as f:
-                                json.dump(log_data, f, indent=2, default=str)
-                            LOGGER.debug("Added %d PTZ decisions to processing log", len(ptz_decisions))
-                        else:
-                            # Create new log file with just PTZ data
-                            log_data = {
-                                'clip': str(clip_path.name),
-                                'ptz_decisions': ptz_decisions,
-                            }
-                            with open(log_path, 'w') as f:
-                                json.dump(log_data, f, indent=2, default=str)
-                            LOGGER.debug("Created PTZ log with %d decisions", len(ptz_decisions))
+                            log_data = json.loads(log_path.read_text())
+                        log_data['ptz_decisions'] = ptz_decisions
+                        write_json_atomically(log_path, log_data)
+                        LOGGER.debug("Added %d PTZ decisions to processing log", len(ptz_decisions))
                     except Exception as e:
                         LOGGER.warning("Failed to save PTZ decisions: %s", e)
 
@@ -2511,7 +2681,11 @@ class StreamWorker:
                 # names the clip for one only when nothing else in it adds up
                 # to min_detection_frames: a squirrel beside a cardinal no
                 # longer takes the cardinal's clip down with it.
-                if all_excludes and species_matches_exclude(final_species, all_excludes):
+                # "animal" may be excluded too, and means the clips nobody
+                # could name: the live detector's "animal" on a clip whose
+                # analysis failed or is switched off is not that.
+                unnamed = not analysed and self._normalize_species(final_species or "") == RECOVERED_CLIP_LABEL
+                if all_excludes and not unnamed and species_matches_exclude(final_species, all_excludes):
                     LOGGER.info(
                         "Post-processing identified excluded species '%s' for %s - deleting clip and skipping notification",
                         final_species, camera_id
@@ -2534,6 +2708,13 @@ class StreamWorker:
                     except Exception as e:
                         LOGGER.warning("Failed to clean up excluded clip files: %s", e)
                     return  # Skip notification for excluded species
+
+                # The include list holds back the alert and nothing else: the
+                # clip and what the analysis made of it stay in the archive.
+                if not self._alerts_for(final_species, species_in_clip):
+                    LOGGER.info("No alert for %s: %s is not on the camera's include list (%s)",
+                                clip_path.name, final_species, ", ".join(self.camera.include_species))
+                    return
 
                 # Step 7: Find thumbnail for notification. The files the
                 # post-processor just wrote are checked by name first; a
@@ -2603,8 +2784,8 @@ class StreamWorker:
             registry.live_begin()
             claimed = registry.begin(clip_path, source='event')
 
-            def release() -> None:
-                if claimed:
+            def release(keep_claim: bool = False) -> None:
+                if claimed and not keep_claim:
                     registry.end(clip_path)
                 registry.live_end()
 
@@ -2614,7 +2795,7 @@ class StreamWorker:
                 # whatever is still queued. The thread owns the cv2 handle
                 # and releases it on exit, so the temp AVI is fully flushed
                 # by the time this returns.
-                temp_avi = writer.close() if writer is not None else None
+                temp_avi = self._drain_writer(writer) if writer is not None else None
                 frame_count = writer.frame_count if writer is not None else 0
 
                 # Save the clip before waiting for anything (see
@@ -2632,6 +2813,7 @@ class StreamWorker:
                     self._learn_record_stride(writer)
 
                 def analyse() -> None:
+                    passed_on = False
                     try:
                         alerted = _finalize_event_body(
                             frame_count, camera_id, start_ts, clip_format, ctx_base,
@@ -2644,13 +2826,18 @@ class StreamWorker:
                         # rewrites the sidecar, which a reanalysis or a
                         # delete must not touch meanwhile, so it claims the
                         # clip under the name it now has, before this
-                        # job's claim on the old name is let go.
+                        # job's claim on the old name is let go. A clip that
+                        # kept its name is still held by this job: the claim
+                        # goes to the review then, or every clip that stayed
+                        # "animal" would be too busy to be reviewed.
                         clip_cfg = self.runtime.general.clip
                         if alerted and review_enabled(clip_cfg):
-                            StreamWorker._submit_review(
-                                alerted[0], clip_cfg, camera_id, alerted[1] or "")
+                            same_name = claimed and alerted[0] == clip_path
+                            queued = StreamWorker._submit_review(
+                                alerted[0], clip_cfg, camera_id, alerted[1] or "", claimed=same_name)
+                            passed_on = same_name and queued
                     finally:
-                        release()
+                        release(keep_claim=passed_on)
 
                 waiting = StreamWorker._submit_analysis(analyse)
                 handed_over = True
@@ -2673,7 +2860,7 @@ class StreamWorker:
                 LOGGER.info("Tracked species for event: %s (from %d tracked objects)",
                            tracked_species, self.event_state.tracker.active_track_count)
             # Use tracked key frames if available
-            species_key_frames = self.event_state.get_tracked_key_frames()
+            species_key_frames = {} if use_unified_processor else self.event_state.get_tracked_key_frames()
         
         ctx_base = {
             'species': tracked_species or self.event_state.species_label,
@@ -3476,18 +3663,22 @@ class PipelineOrchestrator:
         (``StorageManager.recover_orphan_event_temp``), which is exactly what
         the recovery sweep looks for, so the species, key frames and sidecar
         follow without an alert, like any analysis a restart interrupted.
-        Off the event loop and one file at a time, behind the same lock as
-        the live transcodes, so a backlog never delays camera startup.
+        Off the event loop and one file at a time, taking turns with the live
+        transcodes and behind them, so a backlog never delays camera startup.
         """
         recovered = 0
         for temp_avi in orphans:
             if self._orphan_stop.is_set():
                 return
             try:
-                with StreamWorker._transcode_lock:
+                with StreamWorker._transcodes.backlog():
                     clip = self.storage.recover_orphan_event_temp(temp_avi, RECOVERED_CLIP_LABEL)
             except Exception:  # noqa: BLE001 - one bad file must not stop the rest
                 LOGGER.exception("Recovery of orphan event recording %s failed", temp_avi)
+                # A full archive fails here, before the transcode that would
+                # have noted the file: try it again while this run lasts.
+                if temp_avi.exists():
+                    self.storage.keep_recording(temp_avi)
                 continue
             if clip is not None:
                 recovered += 1

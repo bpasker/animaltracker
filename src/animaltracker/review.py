@@ -26,8 +26,6 @@ from __future__ import annotations
 import base64
 import json
 import logging
-import os
-import tempfile
 import threading
 import time
 import urllib.error
@@ -36,6 +34,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+from .storage import write_json_atomically
 
 LOGGER = logging.getLogger(__name__)
 
@@ -227,24 +227,7 @@ def write_review(clip_path: Path, record: Dict[str, Any]) -> bool:
     if not data:
         return False
     data["review"] = record
-    try:
-        mode = path.stat().st_mode & 0o777
-    except OSError:
-        mode = 0o644
-    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
-    try:
-        # mkstemp makes the file 0600, and os.replace would carry that over
-        # the sidecar every other reader of the archive can open.
-        os.fchmod(fd, mode)
-        with os.fdopen(fd, "w") as fh:
-            json.dump(data, fh, indent=2, default=str)
-        os.replace(tmp, path)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+    write_json_atomically(path, data)
     return True
 
 

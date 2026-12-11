@@ -31,7 +31,6 @@ class ClipSettings(BaseModel):
     thumbnail_cropped: bool = Field(default=True, description="Crop thumbnails to detection area (True=zoomed, False=full frame with bbox)")
     # Post-clip analysis settings
     post_analysis: bool = Field(default=True, description="Run species re-analysis on saved clips for better identification")
-    # Note: post_analysis_frames is auto-calculated as 1 frame per second of clip duration
     post_analysis_confidence: float = Field(default=0.3, ge=0, le=1, description="Confidence threshold for post-analysis (lower catches more)")
     post_analysis_generic_confidence: float = Field(default=0.5, ge=0, le=1, description="Generic category threshold for post-analysis")
     # False positive cleanup: delete clips where post-processing finds no animal
@@ -47,9 +46,9 @@ class ClipSettings(BaseModel):
     hierarchical_merge_enabled: bool = Field(default=True, description="Merge 'animal' tracks into specific species tracks")
     single_animal_mode: bool = Field(default=False, description="Force merge ALL non-overlapping tracks into one")
     # Unified post-processing (new approach - analyze saved video file instead of in-memory frames)
-    unified_post_processing: bool = Field(default=True, description="Use unified post-processor for consistent results (recommended)")
+    unified_post_processing: bool = Field(default=True, description="Analyse the saved file, the only way a clip is analysed; off has the same effect as post_analysis off")
     recover_unfinished_clips: bool = Field(default=True, description="Shortly after startup and every 30 minutes, finish analysing clips whose post-processing was interrupted (a restart mid-job leaves a clip unclassified with no key frames); runs newest first while no live event needs the post-processor")
-    post_analysis_frames: int = Field(default=0, ge=0, description="Number of frames for post-analysis (0=auto-calculate)")
+    post_analysis_frames: int = Field(default=0, ge=0, description="Ceiling on the frames analysed per clip: a longer clip is sampled more coarsely (0 = no ceiling, sample_rate alone decides)")
     # Second opinion from a local vision model (review.py). Observes only:
     # the verdict goes into the sidecar and the log, nothing acts on it.
     review_enabled: bool = Field(default=False, description="After an alerted clip is analysed, ask a local vision model (Ollama) whether the boxed object is really an animal; the verdict is stored in the clip's sidecar and changes nothing else")

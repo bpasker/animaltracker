@@ -327,7 +327,8 @@ def test_monitor_survives_a_failing_disk_probe(server, monkeypatch):
     monkeypatch.setattr(psutil, "disk_usage", boom)
     status, body = call(server.handle_get_monitor_data)
     assert status == 200
-    assert body["system"]["disk_percent"] == 0 and body["system"]["cpu_percent"] == 0
+    # Not zero, which reads as an empty disk, and the host's own figures stand.
+    assert body["system"]["disk_percent"] is None and body["system"]["cpu_percent"] is not None
 
 
 # --------------------------------------------------------------------------

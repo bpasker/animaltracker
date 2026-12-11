@@ -305,7 +305,7 @@ def cmd_zoom_calibrate(args: argparse.Namespace) -> int:
 
     if not wide_cam:
         LOGGER.error("Wide camera %s not found in config", args.wide_camera)
-        return
+        return 1
     if not zoom_cam:
         LOGGER.error("Zoom camera %s not found in config", args.zoom_camera)
         return 1
@@ -330,7 +330,7 @@ def cmd_zoom_calibrate(args: argparse.Namespace) -> int:
 
     if not profile_token:
         LOGGER.error("No PTZ profile found for zoom camera")
-        return
+        return 1
 
     LOGGER.info("Using PTZ profile: %s", profile_token)
 
@@ -341,11 +341,11 @@ def cmd_zoom_calibrate(args: argparse.Namespace) -> int:
 
     if not wide_cap.isOpened():
         LOGGER.error("Failed to open wide camera stream: %s", wide_cam.rtsp.uri)
-        return
+        return 1
     if not zoom_cap.isOpened():
         LOGGER.error("Failed to open zoom camera stream: %s", zoom_cam.rtsp.uri)
         wide_cap.release()
-        return
+        return 1
 
     # Let streams stabilize
     import time
@@ -381,7 +381,7 @@ def cmd_zoom_calibrate(args: argparse.Namespace) -> int:
         LOGGER.error("Could not capture wide frame")
         wide_cap.release()
         zoom_cap.release()
-        return
+        return 1
 
     result = calibrator.calibrate_zoom_fov(
         get_wide_frame=get_wide_frame,
@@ -396,7 +396,7 @@ def cmd_zoom_calibrate(args: argparse.Namespace) -> int:
 
     if result.error:
         LOGGER.error("Calibration failed: %s", result.error)
-        return
+        return 1
 
     # Print results
     LOGGER.info("\n" + "=" * 60)
@@ -426,6 +426,7 @@ def cmd_zoom_calibrate(args: argparse.Namespace) -> int:
     LOGGER.info("\nCalibration saved to: %s", output_path)
     LOGGER.info("\nTo use this calibration, load it with:")
     LOGGER.info("  ZoomFOVCalibration.from_dict(json.load(open('%s')))", output_path)
+    return 0
 
 
 def cmd_review(args: argparse.Namespace) -> int:
@@ -433,7 +434,8 @@ def cmd_review(args: argparse.Namespace) -> int:
 
     Uses ``clip.review_model`` / ``review_url`` whether or not
     ``review_enabled`` is on: running the command is the request. Clips that
-    already carry a verdict are skipped unless ``--force``. ``--summary``
+    already carry a verdict are skipped unless ``--force``; one whose last
+    review failed has no verdict and is asked about again. ``--summary``
     asks nothing and tallies the verdicts already stored. Beside the running
     service the model shares the GPU with the live detector, like the
     service's own reviews, one clip at a time.
@@ -481,27 +483,33 @@ def cmd_review(args: argparse.Namespace) -> int:
             print(f"{cam}: {row}")
         return 0
 
+    def wanted(p: Path) -> bool:
+        review = read_sidecar(p).get("review")
+        return bool(args.force or not review or review.get("error"))
+
     cfg = ReviewConfig.from_clip_settings(runtime.general.clip)
     if args.limit:
-        clips = [p for p in clips if args.force or not read_sidecar(p).get("review")][: args.limit]
-    done = 0
+        clips = [p for p in clips if wanted(p)][: args.limit]
+    done = failed = 0
     for p in clips:
-        if not args.force and read_sidecar(p).get("review"):
+        if not wanted(p):
             continue
         record = review_clip(p, cfg)
         rel = p.relative_to(clips_dir) if p.is_relative_to(clips_dir) else p
         try:
             write_review(p, record)
         except OSError as err:   # renamed or pruned since the listing: go on
+            failed += 1
             print(f"ERROR          {rel}: could not save the review: {err}")
             continue
-        done += 1
         if record.get("error"):
+            failed += 1
             print(f"ERROR          {rel}: {record['error']}")
         else:
+            done += 1
             verdict = "real animal  " if record["real_animal"] else "NOT AN ANIMAL"
             print(f"{verdict}  {rel}  {record.get('seconds')}s  {record.get('animal')}: {record.get('description')}")
-    print(f"Reviewed {done} clip(s) with {cfg.model}")
+    print(f"Reviewed {done} clip(s) with {cfg.model}" + (f"; {failed} failed" if failed else ""))
     return 0
 
 

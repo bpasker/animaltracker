@@ -380,8 +380,16 @@ def load_raw(path: Path) -> dict:
     """The parsed YAML document, or ``{}`` for an empty file."""
     if not path.exists():
         raise ConfigError(f"Config file not found: {path}")
-    with path.open("r", encoding="utf-8") as handle:
-        data = yaml.safe_load(handle) or {}
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            data = yaml.safe_load(handle) or {}
+    except (yaml.YAMLError, UnicodeDecodeError) as err:
+        # A typo made by hand. The settings page shows this text, so say
+        # where it is; it used to get a bare "500 Internal Server Error".
+        mark = getattr(err, "problem_mark", None)
+        where = f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""
+        what = getattr(err, "problem", None) or str(err)
+        raise ConfigError(f"{path.name} is not valid YAML{where}: {what}") from err
     if not isinstance(data, dict):
         raise ConfigError(f"{path.name} is not a YAML mapping")
     return data
@@ -1102,10 +1110,10 @@ def probe_rtsp(uri: str, transport: str = "tcp", timeout: float = 10.0) -> Dict[
 
     def work() -> Dict[str, Any]:
         import cv2
-        from .pipeline import _CAPTURE_OPEN_LOCK, build_ffmpeg_uri
-        with _CAPTURE_OPEN_LOCK:
-            resolved = build_ffmpeg_uri(uri, transport, hwaccel=False)
-            cap = cv2.VideoCapture(resolved, cv2.CAP_FFMPEG)
+        from .pipeline import open_stream
+        cap = open_stream(uri, transport)
+        if cap is None:
+            return {"ok": False, "error": "The camera did not accept a connection (wrong address or port, or it is off)."}
         try:
             if not cap.isOpened():
                 return {"ok": False, "error": "Could not open the stream (host unreachable, wrong path, or wrong credentials)."}

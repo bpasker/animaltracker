@@ -11,7 +11,7 @@ from aiohttp import web
 from typing import Dict, TYPE_CHECKING
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 from .species_names import get_common_name, get_species_icon
 from .analysis_recovery import has_analysis_sidecar, is_unclassified_clip
@@ -25,6 +25,9 @@ import time as _time
 # Automated clips are named "<epoch>_<species>.mp4"; the epoch is the event's
 # first detection.
 _CLIP_EPOCH_RE = re.compile(r'^(\d{9,10})_')
+
+# What StreamWorker.save_manual_clip calls a clip: "manual_<camera>_<epoch>.mp4".
+_MANUAL_CLIP_RE = re.compile(r'^manual_(.+)_\d+\.mp4$')
 
 # How several species in one clip are joined for display. It must not contain
 # the character the species filter splits on (see _filter_clips).
@@ -47,6 +50,26 @@ def clip_start_time(clip_file: Path, stat) -> datetime:
         if 1_000_000_000 <= epoch <= stat.st_mtime + 86400:
             return datetime.fromtimestamp(epoch, tz=CENTRAL_TZ)
     return datetime.fromtimestamp(stat.st_mtime, tz=CENTRAL_TZ)
+
+
+def manual_clip_camera(filename: str) -> 'str | None':
+    """The camera id in a manual clip's file name; None for any other name.
+
+    The id is everything between "manual_" and the timestamp, because an id
+    may contain underscores itself ("front_yard").
+    """
+    match = _MANUAL_CLIP_RE.match(filename)
+    return match.group(1) if match else None
+
+
+def _by_time(clip: dict) -> float:
+    """Sort key for archive entries.
+
+    Not the datetime itself: two times in one zone compare by their wall
+    clock, so in the hour that repeats when daylight saving ends a clip from
+    1:10 the second time round sorted before one from 1:50 the first time.
+    """
+    return clip['time'].timestamp()
 
 
 def _query_int(raw, default: int, low: int, high: int) -> int:
@@ -213,9 +236,17 @@ def _compute_asset_version(static_dir: Path) -> str:
 
 @web.middleware
 async def _static_cache_middleware(request, handler):
-    """Far-future cache for versioned asset URLs, revalidate for unversioned ones."""
+    """Far-future cache for versioned asset URLs, revalidate for unversioned ones.
+
+    Key frames are revalidated too. A reanalysis writes the new ones under the
+    old names, and without a header a browser guesses how long to keep an
+    image from its age, so a week-old clip showed the previous run's frames
+    for most of a day.
+    """
     response = await handler(request)
-    if request.path.startswith('/static/'):
+    if request.path.startswith('/clips/') and request.path.lower().endswith('.jpg'):
+        response.headers['Cache-Control'] = 'no-cache'
+    elif request.path.startswith('/static/'):
         try:
             if request.query.get('v'):
                 response.headers['Cache-Control'] = 'public, max-age=31536000, immutable'
@@ -319,6 +350,11 @@ _LEVEL_GREP = {
     'error': r'^(?:ERROR|CRITICAL)[: ]|' + _SYSTEMD_FAILURE_PCRE,
     'warning': r'^(?:WARNING|ERROR|CRITICAL)[: ]|' + _SYSTEMD_FAILURE_PCRE,
 }
+
+# The most journal entries a custom time range reads, newest first. Without a
+# cap a range of a few days was read whole, and again every 5 s while the
+# Monitor stayed open on it.
+CUSTOM_RANGE_MAX_ENTRIES = 20000
 
 # Timestamp parsers used by file-log fallback.
 _TS_FULL_RE = re.compile(r'(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})')
@@ -426,9 +462,11 @@ def _same_filesystem(a: Path, b: Path) -> bool:
     return _os.stat(a).st_dev == _os.stat(b).st_dev
 
 
+# None is "could not be read". A zero would be a reading: the page cleared a
+# critical disk alarm on one when the archive stopped answering.
 _EMPTY_SYSTEM_STATS = {
-    'cpu_percent': 0, 'memory_percent': 0, 'memory_used_gb': 0, 'memory_total_gb': 0,
-    'disk_percent': 0, 'disk_used_gb': 0, 'disk_total_gb': 0,
+    'cpu_percent': None, 'memory_percent': None, 'memory_used_gb': None, 'memory_total_gb': None,
+    'disk_percent': None, 'disk_used_gb': None, 'disk_total_gb': None,
     'recording_disk': None, 'unsaved_recordings': {'count': 0, 'gb': 0},
 }
 _EMPTY_GPU_STATS = {
@@ -470,13 +508,19 @@ class WebServer:
         self.reprocessing_jobs: Dict[str, dict] = {}
         # Per-camera PTZ dead-man timers: {camera_id: asyncio.Task}
         self._ptz_deadman: Dict[str, 'asyncio.Task'] = {}
-        # Short-lived cache of the archive scan; see RECORDINGS_CACHE_TTL.
+        # Short-lived cache of the archive scan (see RECORDINGS_CACHE_TTL):
+        # (generation, monotonic time the scan ended, clips). The generation
+        # goes up with every change this process makes to the archive, so a
+        # scan that was under way when a clip was deleted is never reused.
         self._scan_cache = None
-        self._scan_cache_ts = 0.0
-        self._recent_clips = None      # (monotonic time, the monitor's five newest clips)
+        self._scan_generation = 0
+        self._generation_lock = threading.Lock()
+        self._scan_lock = threading.Lock()      # held for the length of a scan
+        self._shared_scan = None       # (generation, future) the request handlers await
+        self._recent_clips = None      # the monitor's five newest, in the same form
         self.asset_version = _compute_asset_version(STATIC_DIR)
         LOGGER.info("Static asset version: %s", self.asset_version)
-        self.app = web.Application(middlewares=[_static_cache_middleware])
+        self.app = web.Application(middlewares=[self._same_origin_middleware, _static_cache_middleware])
         # Every path the server-rendered pages once answered sends its
         # bookmark, query string intact, into the client-side app below.
         self.app.router.add_get('/', self.handle_root_redirect)
@@ -525,6 +569,7 @@ class WebServer:
 
         # JSON API for the front-end
         self.app.router.add_get('/api/recordings', self.handle_recordings_api)
+        self.app.router.add_get('/api/recordings/neighbors', self.handle_neighbors_api)
         self.app.router.add_get('/api/clip/{path:.*}', self.handle_clip_api)
         self.app.router.add_get('/api/cameras', self.handle_cameras_api)
 
@@ -541,6 +586,72 @@ class WebServer:
         # Ensure it exists so static route doesn't fail on startup
         clips_path.mkdir(parents=True, exist_ok=True)
         self.app.router.add_static('/clips', clips_path, show_index=True)
+
+    def _own_hosts(self, request) -> list:
+        """Every host name this server may be reached by, for one request."""
+        hosts = [request.headers.get('Host', '')]
+        # A reverse proxy may put its own address in Host. Another site cannot
+        # send this header: the browser would ask permission first, and the
+        # server never grants it.
+        hosts.extend(request.headers.get('X-Forwarded-Host', '').split(','))
+        notification = getattr(getattr(self.runtime, 'general', None), 'notification', None)
+        base_url = getattr(notification, 'web_base_url', None)
+        if base_url:
+            try:
+                hosts.append(urlsplit(str(base_url)).netloc)
+            except ValueError:
+                pass
+        return [host.strip() for host in hosts if host.strip()]
+
+    def _is_own_origin(self, origin: str, request) -> bool:
+        """Whether an ``Origin`` header names this server.
+
+        An origin always says its port (a missing one is the scheme's
+        default). A Host header may have lost it to a proxy, so a host
+        without a port matches on the name alone.
+        """
+        try:
+            url = urlsplit(origin)
+            name, port = url.hostname, url.port or {'http': 80, 'https': 443}.get(url.scheme)
+        except ValueError:
+            return False
+        if not name:
+            return False            # "null": a sandboxed frame or a local file
+        for host in self._own_hosts(request):
+            try:
+                own = urlsplit('//' + host)
+                if own.hostname == name and own.port in (None, port):
+                    return True
+            except ValueError:
+                continue
+        return False
+
+    @web.middleware
+    async def _same_origin_middleware(self, request, handler):
+        """Refuse a request that changes something when another site sent it.
+
+        There is no login, and a browser lets any page send a plain POST to
+        any address: a page open on the same network could delete clips,
+        change the settings or restart the service. Browsers say where such a
+        request came from. Scripts and curl say nothing and stay allowed.
+        """
+        if request.method in ('GET', 'HEAD', 'OPTIONS'):
+            return await handler(request)
+        site = request.headers.get('Sec-Fetch-Site', '').strip().lower()
+        origin = request.headers.get('Origin')
+        if site in ('same-origin', 'none'):
+            allowed = True
+        elif site == 'cross-site':
+            allowed = False
+        else:
+            # Browsers leave Sec-Fetch-Site out on a plain-http LAN address.
+            allowed = origin is None or self._is_own_origin(origin.strip(), request)
+        if allowed:
+            return await handler(request)
+        LOGGER.warning("Refused %s %s: it came from another site (origin %r)",
+                       request.method, request.path, origin)
+        return web.json_response(
+            {'error': 'This request came from another site, so it was refused.'}, status=403)
 
     async def handle_root_redirect(self, request):
         """The root lands in the app's archive."""
@@ -1133,31 +1244,77 @@ class WebServer:
             return web.json_response({'error': str(e)}, status=500)
 
     def _invalidate_scan_cache(self) -> None:
-        """Drop the archive cache after a mutation this process performed."""
-        self._scan_cache = None
-        self._recent_clips = None
+        """Drop the archive cache after a mutation this process performed.
+
+        Never waits for a scan that is running (this is called on the event
+        loop): the new generation is what keeps that scan's result out.
+        """
+        with self._generation_lock:
+            self._scan_generation += 1
+
+    def _unexpired(self, cached, ttl: float):
+        """The clips of a cache entry that may still be used, else None."""
+        if cached is None:
+            return None
+        generation, ended, clips = cached
+        if generation != self._scan_generation or (_time.monotonic() - ended) >= ttl:
+            return None
+        return clips
 
     def _scan_recordings_cached(self):
-        """TTL-cached archive scan for request handlers.
+        """TTL-cached archive scan. Blocks for the length of a scan: request
+        handlers await ``_archive_clips`` instead.
 
         _scan_recordings itself stays uncached: it is the characterized primitive and
         callers that need guaranteed-fresh results (and the tests) use it directly.
         """
-        now = _time.monotonic()
-        if self._scan_cache is not None and (now - self._scan_cache_ts) < RECORDINGS_CACHE_TTL:
-            return self._scan_cache
-        clips = self._scan_recordings()
-        self._scan_cache = clips
-        self._scan_cache_ts = now
-        return clips
+        clips = self._unexpired(self._scan_cache, RECORDINGS_CACHE_TTL)
+        if clips is not None:
+            return clips
+        with self._scan_lock:
+            # Whoever held the lock has usually just done this scan.
+            clips = self._unexpired(self._scan_cache, RECORDINGS_CACHE_TTL)
+            if clips is not None:
+                return clips
+            generation = self._scan_generation
+            clips = self._scan_recordings()
+            # Stamped when the scan ends: stamped when it began, a scan slower
+            # than the TTL had expired before anyone could use it.
+            self._scan_cache = (generation, _time.monotonic(), clips)
+            return clips
+
+    async def _archive_clips(self):
+        """The archive for a request handler: every request waiting for a scan
+        awaits the same one.
+
+        Awaited on the loop rather than on the lock, so however many requests
+        a page sends at once, they take one thread of the pool the camera
+        reads run on. A request never gets a scan that began before the
+        latest change this process had made when the request arrived.
+        """
+        wanted = self._scan_generation
+        while True:
+            clips = self._unexpired(self._scan_cache, RECORDINGS_CACHE_TTL)
+            if clips is not None:
+                return clips
+            if self._shared_scan is None or self._shared_scan[1].done():
+                self._shared_scan = (
+                    self._scan_generation,
+                    asyncio.get_running_loop().run_in_executor(None, self._scan_recordings_cached),
+                )
+            began, scan = self._shared_scan
+            clips = await asyncio.shield(scan)
+            if began >= wanted:
+                return clips
 
     def _recent_clips_for_monitor(self):
         """The five newest clips, rescanned at most every RECENT_CLIPS_TTL."""
-        now = _time.monotonic()
-        fresh_scan = self._scan_cache is not None and (now - self._scan_cache_ts) < RECORDINGS_CACHE_TTL
-        if fresh_scan or self._recent_clips is None or (now - self._recent_clips[0]) >= RECENT_CLIPS_TTL:
-            self._recent_clips = (now, self._scan_recordings_cached()[:5])
-        return self._recent_clips[1]
+        kept = self._unexpired(self._recent_clips, RECENT_CLIPS_TTL)
+        if kept is None or self._unexpired(self._scan_cache, RECORDINGS_CACHE_TTL) is not None:
+            generation = self._scan_generation
+            kept = self._scan_recordings_cached()[:5]
+            self._recent_clips = (generation, _time.monotonic(), kept)
+        return kept
 
     def _scan_recordings(self):
         clips_dir = self.storage_root / 'clips'
@@ -1167,13 +1324,18 @@ class WebServer:
         clips = []
         
         # 1. Check for manual clips in root
-        for clip_file in clips_dir.glob('*.mp4'):
+        with _os.scandir(clips_dir) as listing:
+            root_entries = list(listing)
+        for entry in root_entries:
+            if not entry.name.endswith('.mp4'):
+                continue
+            clip_file = Path(entry.path)
             stat = self._stat_listed_clip(clip_file)
             if stat is None:
                 continue
             rel_path = clip_file.relative_to(clips_dir)
             parts = clip_file.name.split('_')
-            camera = parts[1] if len(parts) > 1 else 'unknown'
+            camera = manual_clip_camera(clip_file.name) or (parts[1] if len(parts) > 1 else 'unknown')
             
             clips.append({
                 'path': str(rel_path),
@@ -1189,11 +1351,11 @@ class WebServer:
             })
 
         # 2. Check for automated clips in subdirectories
-        for cam_dir in clips_dir.iterdir():
+        for cam_dir in root_entries:
             if not cam_dir.is_dir(): continue
             
-            # Use rglob to find all mp4 files recursively (handles year/month/day structure)
-            for clip_file in cam_dir.rglob('*.mp4'):
+            # Every level below the camera (handles year/month/day structure)
+            for clip_file, listed_thumbs in self._listed_clips(cam_dir.path):
                 stat = self._stat_listed_clip(clip_file)
                 if stat is None:
                     continue
@@ -1203,7 +1365,7 @@ class WebServer:
                 species_display, raw_species = self._parse_species_from_filename(clip_file.name)
                 
                 # Find associated thumbnails
-                thumbnails = self._get_thumbnails_for_clip(clip_file)
+                thumbnails = self._get_thumbnails_for_clip(clip_file, listed=listed_thumbs)
 
                 # Still named by the real-time detector and without the
                 # post-processor's sidecar: its analysis never finished.
@@ -1227,8 +1389,45 @@ class WebServer:
                 })
 
         # Sort by time descending
-        clips.sort(key=lambda x: x['time'], reverse=True)
+        clips.sort(key=_by_time, reverse=True)
         return clips
+
+    def _listed_clips(self, directory):
+        """``(clip, names of its thumbnails)`` for every mp4 below ``directory``.
+
+        Each directory is listed once. The scan used to list a clip's
+        directory again to find its thumbnails, so a day with 250 clips was
+        listed 250 times: over NFS that was most of what a scan cost.
+        """
+        clips, subdirs, thumbs = [], [], {}
+        try:
+            with _os.scandir(directory) as listing:
+                for entry in listing:
+                    name = entry.name
+                    if name.endswith('.mp4'):
+                        clips.append(entry.path)
+                    elif name.endswith('.jpg'):
+                        # "<clip>_thumb_<species>.jpg". A clip's own name may
+                        # contain "_thumb_", so the file is filed under every
+                        # clip it could belong to.
+                        at = name.find('_thumb_')
+                        while at >= 0:
+                            thumbs.setdefault(name[:at], []).append(name)
+                            at = name.find('_thumb_', at + 1)
+                    elif entry.is_dir(follow_symlinks=False):
+                        subdirs.append(entry.path)
+        except OSError as e:
+            # One day that cannot be read must not take the archive with it.
+            # Removed since its parent was listed, or not ours to read, is
+            # ordinary; anything else is worth a line.
+            ordinary = isinstance(e, (FileNotFoundError, PermissionError))
+            LOGGER.log(logging.DEBUG if ordinary else logging.WARNING,
+                       "Archive scan: could not list %s: %s", directory, e)
+        for path in clips:
+            clip_file = Path(path)
+            yield clip_file, thumbs.get(clip_file.stem, [])
+        for subdir in subdirs:
+            yield from self._listed_clips(subdir)
 
     @staticmethod
     def _stat_listed_clip(clip_file: Path):
@@ -1248,7 +1447,8 @@ class WebServer:
             LOGGER.debug("Skipping %s in the archive scan: %s", clip_file.name, e)
             return None
 
-    def _get_thumbnails_for_clip(self, clip_path: Path, log_data: dict | None = None) -> list:
+    def _get_thumbnails_for_clip(self, clip_path: Path, log_data: dict | None = None,
+                                 listed: list | None = None) -> list:
         """Get all thumbnails associated with a clip file.
 
         Returns list of dicts with 'path' (relative to clips dir), 'species', 'url',
@@ -1261,11 +1461,15 @@ class WebServer:
         open fine by path; the sidecar is what keeps those key frames visible.
         It is read here only when the listing shows nothing, so the archive
         scan stays cheap; ``_get_clip_detail`` passes the sidecar it loads anyway.
+        ``listed`` is the clip's thumbnail names from a listing the caller has
+        already made; without it the directory is listed here.
         """
         clip_dir = clip_path.parent
         found: Dict[str, Path] = {}
-        for thumb_file in clip_dir.glob(f"{clip_path.stem}_thumb_*.jpg"):
-            found[thumb_file.name] = thumb_file
+        if listed is None:
+            listed = [p.name for p in clip_dir.glob(f"{clip_path.stem}_thumb_*.jpg")]
+        for name in listed:
+            found[name] = clip_dir / name
 
         if log_data is None and not found:
             log_data = self._read_sidecar(clip_path)
@@ -1560,7 +1764,7 @@ class WebServer:
             analysis = self._analysis_state(clip['path'], clip.get('unfinished'))
             if analysis:
                 clip_data['analysis'] = analysis
-            filtered.append(clip_data)
+            filtered.append((_by_time(clip), clip_data))
             
             # Update stats
             by_camera[clip['camera']] += 1
@@ -1569,8 +1773,9 @@ class WebServer:
                 if sp:
                     by_species[sp] += 1
         
-        # Sort by time
-        filtered.sort(key=lambda x: x['time'])
+        # Sort by time (see _by_time), not by the clock string the clip carries
+        filtered.sort(key=lambda pair: pair[0])
+        filtered = [clip_data for _, clip_data in filtered]
         
         # Find peak hour
         peak_hour = max(by_hour.keys(), key=lambda h: by_hour[h]) if by_hour else None
@@ -1755,6 +1960,21 @@ class WebServer:
             headers={'Cache-Control': 'no-cache'},
         )
 
+    def _matching_clips(self, clips: list, query: dict) -> list:
+        """The clips a query selects, in the order it asks for."""
+        matched = self._filter_clips(clips, query)
+        sort = query.get('sort', 'newest')
+        if sort == 'oldest':
+            matched = sorted(matched, key=_by_time)
+        elif sort == 'species':
+            matched = sorted(matched, key=lambda c: (c['species'].lower(), -_by_time(c)))
+        elif sort == 'camera':
+            matched = sorted(matched, key=lambda c: (c['camera'], -_by_time(c)))
+        elif sort == 'largest':
+            matched = sorted(matched, key=lambda c: -c['size'])
+        # 'newest' is the order _scan_recordings already returns.
+        return matched
+
     async def handle_recordings_api(self, request):
         """GET /api/recordings — filtered, sorted, paginated clip list plus facets."""
         q = dict(request.query)
@@ -1764,20 +1984,8 @@ class WebServer:
         except ValueError:
             return web.json_response({'error': 'limit and offset must be integers'}, status=400)
 
-        loop = asyncio.get_running_loop()
-        clips = await loop.run_in_executor(None, self._scan_recordings_cached)
-        matched = self._filter_clips(clips, q)
-
-        sort = q.get('sort', 'newest')
-        if sort == 'oldest':
-            matched = sorted(matched, key=lambda c: c['time'])
-        elif sort == 'species':
-            matched = sorted(matched, key=lambda c: (c['species'].lower(), -c['time'].timestamp()))
-        elif sort == 'camera':
-            matched = sorted(matched, key=lambda c: (c['camera'], -c['time'].timestamp()))
-        elif sort == 'largest':
-            matched = sorted(matched, key=lambda c: -c['size'])
-        # 'newest' is the order _scan_recordings already returns.
+        clips = await self._archive_clips()
+        matched = self._matching_clips(clips, q)
 
         # Facets describe the whole match, not the current page, so counts stay
         # stable while paging. Each camera carries its configured name and
@@ -1821,6 +2029,28 @@ class WebServer:
                 ),
             },
         })
+
+    async def handle_neighbors_api(self, request):
+        """GET /api/recordings/neighbors?path=<clip> — the clips either side of one.
+
+        Takes the filter and sort parameters of /api/recordings and answers
+        for that list, so a clip page can offer previous and next without
+        downloading it. ``index`` is null when the clip is not in the list.
+        """
+        q = dict(request.query)
+        path = q.get('path')
+        if not path:
+            return web.json_response({'error': 'Missing path parameter'}, status=400)
+        matched = self._matching_clips(await self._archive_clips(), q)
+        index = next((i for i, clip in enumerate(matched) if clip['path'] == path), None)
+        before = after = None
+        if index is not None:
+            identity = self._camera_identity()
+            if index > 0:
+                before = self._clip_to_json(matched[index - 1], identity)
+            if index + 1 < len(matched):
+                after = self._clip_to_json(matched[index + 1], identity)
+        return web.json_response({'prev': before, 'next': after, 'index': index, 'total': len(matched)})
 
     async def handle_clip_api(self, request):
         """GET /api/clip/{path} — detail for one clip, including track timing."""
@@ -1873,8 +2103,7 @@ class WebServer:
 
     async def handle_calendar_api(self, request):
         """GET /api/recordings/calendar - Returns full calendar structure as JSON"""
-        loop = asyncio.get_running_loop()
-        clips = await loop.run_in_executor(None, self._scan_recordings_cached)
+        clips = await self._archive_clips()
         calendar_data = self._build_calendar_data(clips)
         return web.json_response(calendar_data)
 
@@ -1892,8 +2121,7 @@ class WebServer:
         camera = request.query.get('camera')
         species = request.query.get('species')
         
-        loop = asyncio.get_running_loop()
-        clips = await loop.run_in_executor(None, self._scan_recordings_cached)
+        clips = await self._archive_clips()
         day_data = self._get_clips_for_date(clips, date_str, camera, species)
         
         return web.json_response(day_data)
@@ -2179,10 +2407,12 @@ class WebServer:
         return buf.tobytes() if ok else b''
 
     async def handle_save_clip(self, request):
-        """POST /save_clip/{camera_id}: the last 30 s of the buffer as a manual clip.
+        """POST /save_clip/{camera_id}: what the buffer holds as a manual clip.
 
-        Answers ``{"filename", "path"}`` once the file exists, which is what
-        the command palette's toast and the live page's "View" link read;
+        Answers ``{"filename", "path", "seconds"}`` once the file exists,
+        which is what the command palette's toast and the live page's "View"
+        link read; ``seconds`` is how much was really saved, which is less
+        than the configured time when frames arrive faster than it assumed;
         the old plain-text "Clip saved: <name>" gave the palette nothing
         and was sent before the write had happened. The write encodes and
         transcodes, seconds of work, so it runs on the executor.
@@ -2194,8 +2424,8 @@ class WebServer:
             return web.json_response({'error': 'Camera not found'}, status=404)
             
         loop = asyncio.get_running_loop()
-        filename = await loop.run_in_executor(None, worker.save_manual_clip)
-        if not filename:
+        saved = await loop.run_in_executor(None, worker.save_manual_clip)
+        if not saved:
             return web.json_response(
                 {'error': 'No clip was written: the buffer is empty or the write failed (see the log)'},
                 status=500,
@@ -2203,8 +2433,9 @@ class WebServer:
         # The archive scan is cached for a few seconds; the "View" link the
         # toast offers must find the clip that was just written.
         self._invalidate_scan_cache()
-        return web.json_response({'filename': filename, 'path': filename,
-                                  'message': f'Clip saved: {filename}'})
+        return web.json_response({'filename': saved.filename, 'path': saved.filename,
+                                  'seconds': round(saved.seconds, 1),
+                                  'message': f'Clip saved: {saved.filename}'})
 
     def _confined_clip_path(self, rel_path) -> 'Path | None':
         """The file ``rel_path`` names inside the clips directory, or None.
@@ -2316,6 +2547,8 @@ class WebServer:
         except Exception:
             return web.Response(status=400, text="Invalid JSON body")
 
+        if not isinstance(paths, list):
+            return web.Response(status=400, text="'paths' must be a list")
         if not paths:
             return web.Response(status=400, text="No paths provided")
 
@@ -2497,6 +2730,9 @@ class WebServer:
             self.reprocessing_jobs.pop(job_key, None)
             if registry is not None:
                 registry.end(full_path)
+            # The clip may have a new name and has new key frames: the
+            # archive must not go on listing the old ones.
+            self._invalidate_scan_cache()
         
         if result.success:
             # Log thumbnail paths for debugging
@@ -2648,10 +2884,23 @@ class WebServer:
                     thumb['duration'] = ti['duration']
                     thumb['track_id'] = ti['track_id']
                     thumb['confidence'] = ti['confidence']
+
+            # A reanalysis writes its key frames under the old names. The
+            # version makes the URL change with the picture, or the open page
+            # keeps the one it has.
+            try:
+                thumb['url'] += f"?v={(clips_dir / thumb['path']).stat().st_mtime_ns}"
+            except OSError:
+                pass        # gone since it was listed
         
-        # Determine camera from path
+        # Determine camera from path; a manual clip sits in no camera's
+        # directory and carries it in its name.
         parts = rel_path.split('/')
-        camera = parts[0] if len(parts) > 1 else 'unknown'
+        manual_camera = manual_clip_camera(clip_path.name) if len(parts) == 1 else None
+        if manual_camera:
+            # Its name holds no species either; say what the archive says.
+            species_display, raw_species = 'Manual clip', 'manual'
+        camera = parts[0] if len(parts) > 1 else (manual_camera or 'unknown')
         
         # Get global processing settings from runtime config
         clip_cfg = self.runtime.general.clip if self.runtime else None
@@ -2660,7 +2909,8 @@ class WebServer:
             'confidence_threshold': getattr(clip_cfg, 'post_analysis_confidence', 0.3) if clip_cfg else 0.3,
             'generic_confidence': getattr(clip_cfg, 'post_analysis_generic_confidence', 0.5) if clip_cfg else 0.5,
             'tracking_enabled': getattr(clip_cfg, 'tracking_enabled', True) if clip_cfg else True,
-            'track_merge_gap': getattr(clip_cfg, 'track_merge_gap', 120) if clip_cfg else 120,
+            # Under the name a reanalysis takes it by.
+            'same_species_merge_gap': getattr(clip_cfg, 'track_merge_gap', 120) if clip_cfg else 120,
             'spatial_merge_enabled': getattr(clip_cfg, 'spatial_merge_enabled', True) if clip_cfg else True,
             'spatial_merge_iou': getattr(clip_cfg, 'spatial_merge_iou', 0.3) if clip_cfg else 0.3,
             'hierarchical_merge_enabled': getattr(clip_cfg, 'hierarchical_merge_enabled', True) if clip_cfg else True,
@@ -2718,6 +2968,13 @@ class WebServer:
         try:
             if _same_filesystem(self.logs_root, self.storage_root):
                 return None
+        except OSError as err:
+            if not self.logs_root.exists():
+                return None
+            # It is the archive that cannot be read, so it is not this disk,
+            # and this is when this one fills with what could not be saved.
+            LOGGER.debug("Cannot tell whether the archive has a disk of its own: %s", err)
+        try:
             disk = psutil.disk_usage(str(self.logs_root))
         except Exception as err:  # noqa: BLE001 - telemetry is best effort
             LOGGER.debug("Recording disk figures unavailable: %s", err)
@@ -2756,33 +3013,31 @@ class WebServer:
         """
         import psutil
 
-        # System stats
+        # System stats. The disk is the archive's, the one that can be away;
+        # read on its own so the host's figures survive it.
+        system = dict(_EMPTY_SYSTEM_STATS)
         try:
             # interval=None compares with the previous call instead of
             # sleeping 100 ms; the first call after startup reads 0.
             cpu_percent = psutil.cpu_percent(interval=None)
             memory = psutil.virtual_memory()
-            disk = psutil.disk_usage(str(self.storage_root))
-            
-            system = {
+            system.update({
                 'cpu_percent': cpu_percent,
                 'memory_percent': memory.percent,
                 'memory_used_gb': round(memory.used / (1024**3), 1),
                 'memory_total_gb': round(memory.total / (1024**3), 1),
+            })
+        except Exception as err:  # noqa: BLE001 - telemetry is best effort
+            LOGGER.debug("CPU and memory figures unavailable: %s", err)
+        try:
+            disk = psutil.disk_usage(str(self.storage_root))
+            system.update({
                 'disk_percent': disk.percent,
                 'disk_used_gb': round(disk.used / (1024**3), 1),
                 'disk_total_gb': round(disk.total / (1024**3), 1),
-            }
-        except Exception:
-            system = {
-                'cpu_percent': 0,
-                'memory_percent': 0,
-                'memory_used_gb': 0,
-                'memory_total_gb': 0,
-                'disk_percent': 0,
-                'disk_used_gb': 0,
-                'disk_total_gb': 0,
-            }
+            })
+        except Exception as err:  # noqa: BLE001 - telemetry is best effort
+            LOGGER.debug("Archive disk figures unavailable: %s", err)
         system['recording_disk'] = self._recording_disk_stats()
         system['unsaved_recordings'] = self._unsaved_recordings_stats()
 
@@ -2973,7 +3228,10 @@ class WebServer:
                 'buffer_frames': worker.clip_buffer.frame_count,
                 'buffer_max_frames': worker.clip_buffer.max_frames,
                 'buffer_seconds': round(worker.clip_buffer.duration, 1),
-                'buffer_max_seconds': worker.clip_buffer.max_seconds,
+                # What it holds when full at the rate frames arrive, which
+                # can be less than the configured time.
+                'buffer_max_seconds': round(
+                    getattr(worker.clip_buffer, 'capacity_seconds', worker.clip_buffer.max_seconds), 1),
                 'event_active': worker.event_state is not None,
                 'event_species': list(worker.event_state.species) if worker.event_state else [],
                 'event_duration': round(worker.event_state.duration, 1) if worker.event_state else 0,
@@ -3054,8 +3312,8 @@ class WebServer:
         # Known camera IDs for message-body camera attribution and filtering
         # (the whole pipeline now runs in a single systemd unit, so we can't
         # rely on the unit name).
-        known_camera_ids = list(self.workers.keys()) if hasattr(self, 'workers') else []
-        _camera_token_re_cache: dict = {}
+        camera_patterns = [(cid, re.compile(rf'\b{re.escape(cid)}\b')) for cid in self.workers]
+        loop = asyncio.get_running_loop()
 
         # Parse custom time range if provided
         time_range_start = None
@@ -3068,164 +3326,86 @@ class WebServer:
             except ValueError as e:
                 LOGGER.warning("Invalid time range format: %s", e)
 
-        # Try journalctl first (for systemd systems)
-        try:
-            # Build journalctl command
-            cmd = [
-                'journalctl',
-                '--no-pager',
-                '-o', 'json',
-            ]
+        def _camera_in(body):
+            """The first known camera id that appears as a whole word."""
+            for cid, pattern in camera_patterns:
+                if pattern.search(body):
+                    return cid
+            return ''
 
-            # Add time range - either custom or relative
-            relative_window = False
-            if time_range_start and time_range_end:
-                # For custom time range, fetch ALL logs in the range (no -n limit)
-                # We'll apply the limit after filtering
-                cmd.extend(['--since', time_range_start.strftime('%Y-%m-%d %H:%M:%S')])
-                cmd.extend(['--until', time_range_end.strftime('%Y-%m-%d %H:%M:%S')])
-            else:
-                relative_window = True
-                cmd.extend(['--since', f'{minutes} minutes ago'])
-
-            # Single unified service runs the whole pipeline. Per-camera
-            # filtering is done via message substring match below since all
-            # cameras log to the same systemd unit.
-            cmd.extend(['-u', 'animaltracker.service'])
-
-            # Push the type/level filter down into journalctl (a superset of
-            # what the Python filters accept), so that with a relative window
-            # -n counts matching entries and a sparse type is not crowded out
-            # by the periodic lines around it.
-            grep = _journal_grep_pattern(log_type, level)
-            plain_cmd = list(cmd)
-            if grep:
-                cmd.extend(['--grep', grep, '--case-sensitive=false'])
-            if relative_window:
-                if grep:
-                    fetch_limit = max(limit * 2, 1000)
-                elif log_type == 'all':
-                    fetch_limit = max(limit * 2, 500)
-                else:
-                    fetch_limit = max(limit * 4, 2000)
-                cmd.extend(['-n', str(fetch_limit)])
-                plain_cmd.extend(['-n', str(max(limit * 4, 2000))])
-
-            async def _run_journalctl(argv):
-                LOGGER.debug("Running journalctl: %s", ' '.join(argv))
-                # Run journalctl asynchronously so we don't block the event loop
-                # while it executes (can take seconds on busy systems).
-                proc = await asyncio.create_subprocess_exec(
-                    *argv,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                )
-                try:
-                    out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=10)
-                except asyncio.TimeoutError:
+        # Reading thousands of lines takes long enough to hold up every
+        # camera, so both readers run in an executor thread.
+        def _parse_journal(stdout):
+            """``(entries, how many were filtered out)`` from journalctl's JSON."""
+            entries, skipped = [], 0
+            for line in stdout.decode('utf-8', errors='replace').strip().split('\n'):
+                if line:
                     try:
-                        proc.kill()
-                    except ProcessLookupError:
-                        pass
-                    raise
-                code = proc.returncode if proc.returncode is not None else -1
-                return (code, out_b.decode('utf-8', errors='replace'),
-                        err_b.decode('utf-8', errors='replace'))
+                        entry = json.loads(line)
+                        # Parse journalctl JSON format
+                        timestamp = entry.get('__REALTIME_TIMESTAMP', '')
+                        if timestamp:
+                            # Convert microseconds to seconds (Unix epoch)
+                            ts = int(timestamp) / 1_000_000
+                            time_str = datetime.fromtimestamp(ts, tz=CENTRAL_TZ).strftime('%H:%M:%S')
+                        else:
+                            ts = None
+                            time_str = '--:--:--'
 
-            returncode, stdout, stderr = await _run_journalctl(cmd)
-            if returncode != 0 and grep:
-                # A journalctl built without pattern-matching support rejects
-                # --grep: fetch more and let the Python filters do the work.
-                LOGGER.debug("journalctl --grep failed (%s); retrying without it",
-                             stderr.strip()[:200])
-                returncode, stdout, stderr = await _run_journalctl(plain_cmd)
-
-            LOGGER.debug("journalctl returned: code=%d, stdout_len=%d, stderr=%s",
-                        returncode, len(stdout), stderr[:200] if stderr else '')
-
-            if returncode == 0 and stdout.strip():
-                source = 'journalctl'
-                for line in stdout.strip().split('\n'):
-                    if line:
+                        message = entry.get('MESSAGE', '')
+                        if isinstance(message, list):
+                            # journalctl emits non-UTF-8 payloads as byte arrays.
+                            message = bytes(message).decode('utf-8', errors='replace')
                         try:
-                            entry = json.loads(line)
-                            # Parse journalctl JSON format
-                            timestamp = entry.get('__REALTIME_TIMESTAMP', '')
-                            if timestamp:
-                                # Convert microseconds to seconds (Unix epoch)
-                                ts = int(timestamp) / 1_000_000
-                                time_str = datetime.fromtimestamp(ts, tz=CENTRAL_TZ).strftime('%H:%M:%S')
-                            else:
-                                ts = None
-                                time_str = '--:--:--'
+                            priority = int(entry.get('PRIORITY', 6))
+                        except (TypeError, ValueError):
+                            priority = 6
 
-                            message = entry.get('MESSAGE', '')
-                            if isinstance(message, list):
-                                # journalctl emits non-UTF-8 payloads as byte arrays.
-                                message = bytes(message).decode('utf-8', errors='replace')
-                            try:
-                                priority = int(entry.get('PRIORITY', 6))
-                            except (TypeError, ValueError):
-                                priority = 6
+                        log_level, logger_name, body = _classify_log_line(message, priority)
 
-                            log_level, logger_name, body = _classify_log_line(message, priority)
-
-                            # Level filter, from the prefix rather than -p:
-                            # pre-prefix entries are all priority 6.
-                            if level == 'error' and log_level != 'error':
-                                skipped_count += 1
-                                continue
-                            if level == 'warning' and log_level not in ('error', 'warning'):
-                                skipped_count += 1
-                                continue
-
-                            # Extract camera ID from the message body. The
-                            # whole pipeline now runs in one systemd unit, so
-                            # we look for any known camera id appearing as a
-                            # whole-word token in the message.
-                            cam = ''
-                            if known_camera_ids:
-                                for cid in known_camera_ids:
-                                    if _camera_token_re_cache.setdefault(
-                                        cid, re.compile(rf'\b{re.escape(cid)}\b')
-                                    ).search(body):
-                                        cam = cid
-                                        break
-
-                            # Per-camera filter: skip messages that don't
-                            # mention the requested camera.
-                            if camera_id and cam != camera_id:
-                                skipped_count += 1
-                                continue
-
-                            # Apply server-side type filter (uses pre-compiled patterns)
-                            if _matches_log_filter(body, log_type, logger_name, log_level):
-                                logs.append({
-                                    'time': time_str,
-                                    'timestamp': ts,  # Unix epoch for client-side timezone conversion
-                                    'level': log_level,
-                                    'logger': logger_name,
-                                    'camera': cam,
-                                    'message': body,
-                                })
-                            else:
-                                skipped_count += 1
-                        except json.JSONDecodeError:
+                        # Level filter, from the prefix rather than -p:
+                        # pre-prefix entries are all priority 6.
+                        if level == 'error' and log_level != 'error':
+                            skipped += 1
                             continue
-            elif returncode != 0:
-                error_msg = stderr[:200] if stderr else f'Exit code {returncode}'
-                LOGGER.warning("journalctl failed: %s", error_msg)
-        except FileNotFoundError:
-            error_msg = 'journalctl not found'
-        except asyncio.TimeoutError:
-            error_msg = 'journalctl timed out'
-        except Exception as e:
-            error_msg = str(e)
-            LOGGER.debug("journalctl failed: %s", e)
+                        if level == 'warning' and log_level not in ('error', 'warning'):
+                            skipped += 1
+                            continue
 
-        # Also read from log files and merge (not just fallback)
-        log_files_found = 0
-        if self.logs_root and self.logs_root.exists():
+                        # Extract camera ID from the message body. The
+                        # whole pipeline now runs in one systemd unit, so
+                        # we look for any known camera id appearing as a
+                        # whole-word token in the message.
+                        cam = _camera_in(body)
+
+                        # Per-camera filter: skip messages that don't
+                        # mention the requested camera.
+                        if camera_id and cam != camera_id:
+                            skipped += 1
+                            continue
+
+                        # Apply server-side type filter (uses pre-compiled patterns)
+                        if _matches_log_filter(body, log_type, logger_name, log_level):
+                            entries.append({
+                                'time': time_str,
+                                'timestamp': ts,  # Unix epoch for client-side timezone conversion
+                                'level': log_level,
+                                'logger': logger_name,
+                                'camera': cam,
+                                'message': body,
+                            })
+                        else:
+                            skipped += 1
+                    except json.JSONDecodeError:
+                        continue
+            entries.reverse()       # read newest first; see --reverse below
+            return entries, skipped
+
+        def _read_log_files():
+            """``(entries, how many were filtered out, how many files there are)``."""
+            entries, skipped, found = [], 0, 0
+            if not self.logs_root or not self.logs_root.exists():
+                return entries, skipped, found
             # Use custom time range or fall back to minutes
             if time_range_start:
                 cutoff = time_range_start
@@ -3275,7 +3455,7 @@ class WebServer:
             max_lines_per_file = 10000 if time_range_start else 500
             for pattern in log_patterns:
                 for log_file in self.logs_root.glob(pattern):
-                    log_files_found += 1
+                    found += 1
                     try:
                         # deque(..., maxlen=N) keeps only the last N lines in
                         # constant memory (vs f.readlines()[-N:] which loads
@@ -3306,22 +3486,15 @@ class WebServer:
                                     continue  # After end time
 
                             # Camera attribution from message body
-                            cam = ''
-                            if known_camera_ids:
-                                for cid in known_camera_ids:
-                                    if _camera_token_re_cache.setdefault(
-                                        cid, re.compile(rf'\b{re.escape(cid)}\b')
-                                    ).search(body):
-                                        cam = cid
-                                        break
+                            cam = _camera_in(body)
 
                             if camera_id and cam != camera_id:
-                                skipped_count += 1
+                                skipped += 1
                                 continue
 
                             # Apply server-side type filter
                             if _matches_log_filter(body, log_type, logger_name, log_level):
-                                logs.append({
+                                entries.append({
                                     'time': time_str,
                                     'timestamp': unix_ts,  # Unix epoch for client-side timezone conversion
                                     'level': log_level,
@@ -3330,18 +3503,118 @@ class WebServer:
                                     'message': body[:500],  # Truncate long lines
                                 })
                             else:
-                                skipped_count += 1
+                                skipped += 1
                     except (OSError, UnicodeDecodeError) as e:
                         LOGGER.warning("Failed to read log file %s: %s", log_file, e)
                         continue
+            return entries, skipped, found
 
-            # Update source based on what we found
-            if log_files_found > 0:
-                if source == 'journalctl':
-                    source = 'journalctl+logfile'
+        # Try journalctl first (for systemd systems)
+        try:
+            # Build journalctl command
+            cmd = [
+                'journalctl',
+                '--no-pager',
+                '-o', 'json',
+                # Newest first, so that -n keeps the newest of the window
+                # whatever the journalctl version; the list is sorted below.
+                '--reverse',
+            ]
+
+            # Add time range - either custom or relative
+            relative_window = False
+            if time_range_start and time_range_end:
+                # The limit the page asked for is applied after filtering
+                cmd.extend(['--since', time_range_start.strftime('%Y-%m-%d %H:%M:%S')])
+                cmd.extend(['--until', time_range_end.strftime('%Y-%m-%d %H:%M:%S')])
+            else:
+                relative_window = True
+                cmd.extend(['--since', f'{minutes} minutes ago'])
+
+            # Single unified service runs the whole pipeline. Per-camera
+            # filtering is done via message substring match below since all
+            # cameras log to the same systemd unit.
+            cmd.extend(['-u', 'animaltracker.service'])
+
+            # Push the type/level filter down into journalctl (a superset of
+            # what the Python filters accept), so that with a relative window
+            # -n counts matching entries and a sparse type is not crowded out
+            # by the periodic lines around it.
+            grep = _journal_grep_pattern(log_type, level)
+            plain_cmd = list(cmd)
+            if grep:
+                cmd.extend(['--grep', grep, '--case-sensitive=false'])
+            if relative_window:
+                if grep:
+                    fetch_limit = max(limit * 2, 1000)
+                elif log_type == 'all':
+                    fetch_limit = max(limit * 2, 500)
                 else:
-                    source = 'logfile'
-        
+                    fetch_limit = max(limit * 4, 2000)
+                cmd.extend(['-n', str(fetch_limit)])
+                plain_cmd.extend(['-n', str(max(limit * 4, 2000))])
+            else:
+                for argv in (cmd, plain_cmd):
+                    argv.extend(['-n', str(CUSTOM_RANGE_MAX_ENTRIES)])
+
+            async def _run_journalctl(argv):
+                LOGGER.debug("Running journalctl: %s", ' '.join(argv))
+                # Run journalctl asynchronously so we don't block the event loop
+                # while it executes (can take seconds on busy systems).
+                proc = await asyncio.create_subprocess_exec(
+                    *argv,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                try:
+                    out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=10)
+                except asyncio.TimeoutError:
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
+                    raise
+                code = proc.returncode if proc.returncode is not None else -1
+                return code, out_b, err_b.decode('utf-8', errors='replace')
+
+            returncode, stdout, stderr = await _run_journalctl(cmd)
+            if returncode != 0 and grep:
+                # A journalctl built without pattern-matching support rejects
+                # --grep: fetch more and let the Python filters do the work.
+                LOGGER.debug("journalctl --grep failed (%s); retrying without it",
+                             stderr.strip()[:200])
+                returncode, stdout, stderr = await _run_journalctl(plain_cmd)
+
+            LOGGER.debug("journalctl returned: code=%d, stdout_len=%d, stderr=%s",
+                        returncode, len(stdout), stderr[:200] if stderr else '')
+
+            if returncode == 0 and stdout.strip():
+                source = 'journalctl'
+                entries, skipped = await loop.run_in_executor(None, _parse_journal, stdout)
+                logs.extend(entries)
+                skipped_count += skipped
+            elif returncode != 0:
+                error_msg = stderr[:200] if stderr else f'Exit code {returncode}'
+                LOGGER.warning("journalctl failed: %s", error_msg)
+        except FileNotFoundError:
+            error_msg = 'journalctl not found'
+        except asyncio.TimeoutError:
+            error_msg = 'journalctl timed out'
+        except Exception as e:
+            error_msg = str(e)
+            LOGGER.debug("journalctl failed: %s", e)
+
+        # Also read from log files and merge (not just fallback)
+        entries, skipped, log_files_found = await loop.run_in_executor(None, _read_log_files)
+        logs.extend(entries)
+        skipped_count += skipped
+        # Update source based on what we found
+        if log_files_found > 0:
+            if source == 'journalctl':
+                source = 'journalctl+logfile'
+            else:
+                source = 'logfile'
+
         # Sort by timestamp (oldest first), then take last N and reverse for most recent first
         # This ensures we get the most recent logs within the time range
         logs.sort(key=lambda x: x.get('timestamp') or 0)  # Sort by timestamp ascending

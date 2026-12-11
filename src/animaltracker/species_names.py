@@ -448,6 +448,61 @@ def species_match_depth(species: str, name: str) -> int:
     return 0
 
 
+# Animals the settings page offers whose name is in no label and no entry of
+# SPECIES_MAP, by the group SpeciesNet would report them as. Only for telling
+# whether a label leaves room for one (``species_could_include``); how specific
+# a label is never depends on this list.
+_ANIMALS_IN_GROUP = {
+    "mammalia_artiodactyla_cervidae": ("moose", "elk"),
+    "mammalia_artiodactyla_bovidae": ("cow", "antelope"),
+    "mammalia_artiodactyla_suidae": ("pig", "boar", "hog"),
+    "mammalia_artiodactyla_tayassuidae": ("javelina", "peccary"),
+    "mammalia_artiodactyla_camelidae": ("llama",),
+    "mammalia_perissodactyla_equidae": ("horse", "donkey"),
+    "mammalia_carnivora_canidae": ("wolf",),
+    "mammalia_carnivora_felidae": ("mountain lion", "cougar"),
+    "mammalia_carnivora_mustelidae": ("weasel", "otter", "mink", "badger"),
+    "mammalia_rodentia_castoridae": ("beaver",),
+    "mammalia_rodentia_erethizontidae": ("porcupine",),
+    "mammalia_rodentia_muridae": ("mouse", "rat"),
+    "mammalia_rodentia_cricetidae": ("mouse", "rat"),
+    "mammalia_eulipotyphla_talpidae": ("mole",),
+    "mammalia_chiroptera": ("bat",),
+    "bird_galliformes_phasianidae": ("turkey", "pheasant", "quail", "chicken"),
+    "bird_galliformes_odontophoridae": ("quail",),
+    "bird_cathartiformes_cathartidae": ("vulture",),
+    "bird_pelecaniformes_ardeidae": ("heron",),
+    "bird_anseriformes_anatidae": ("duck", "goose"),
+    "reptilia_squamata": ("lizard",),
+    "reptilia_crocodylia_alligatoridae": ("alligator",),
+    "amphibia": ("frog",),
+    "fish": ("fish",),
+}
+
+
+def species_could_include(species: str, name: str) -> bool:
+    """Whether a label leaves room for the animal a person named.
+
+    Labels stop at the family, or short of it: "canidae" could be the coyote
+    someone asked for, "mammalia" a deer and "animal" anything, but "bird"
+    could not be a deer. A name nothing here knows gets the benefit of the
+    doubt against any label above family level.
+    """
+    lineage = species_lineage(species)
+    if not lineage:
+        return True
+    words = species_words(name)
+    branches = [species_lineage(label) for label in SPECIES_MAP if species_matches(label, name)]
+    branches += [species_lineage(group) for group, animals in _ANIMALS_IN_GROUP.items()
+                 if any(words[-len(a.split()):] == a.split() for a in animals)]
+    named = species_lineage("_".join(words))        # a taxon, as the settings store it
+    if named and named[0] in _CLASS_TOKENS.values():
+        branches.append(named)
+    if not branches:
+        return species_rank(species) < 3
+    return any(branch[:len(lineage)] == lineage for branch in branches)
+
+
 def _name_alternatives(common_name: str) -> List[List[str]]:
     """The words of each name a common name gives the animal.
 

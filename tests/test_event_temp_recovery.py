@@ -247,11 +247,11 @@ def test_an_orphan_that_fails_to_transcode_is_kept_for_another_try(tmp_path, mon
 
 
 def _working_ffmpeg(tmp_path: Path, monkeypatch) -> None:
-    """Put an ffmpeg on PATH that writes something to its last argument."""
+    """Put an ffmpeg on PATH that writes a finished (empty) MP4 to its last argument."""
     bin_dir = tmp_path / "bin-ok"
     bin_dir.mkdir()
     ffmpeg = bin_dir / "ffmpeg"
-    ffmpeg.write_text('#!/bin/sh\nfor last; do :; done\necho mp4 > "$last"\n')
+    ffmpeg.write_text('#!/bin/sh\nfor last; do :; done\nprintf "\\\\000\\\\000\\\\000\\\\010moov" > "$last"\n')
     ffmpeg.chmod(0o755)
     monkeypatch.setenv("PATH", f"{bin_dir}:/usr/bin:/bin")
 

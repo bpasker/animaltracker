@@ -219,9 +219,9 @@ def test_path_filename_camera_and_size_fields(server):
 def test_camera_is_unknown_for_clip_at_clips_root(server):
     write_clip(server, "1766587074_bird.mp4")
     detail = server._get_clip_detail("1766587074_bird.mp4")
-    # QUIRK: camera is derived purely from the first path segment, so a clip
-    # sitting directly in clips/ reports the literal string 'unknown'
-    # (never None) — asserted as-is to detect rewrite drift.
+    # Only a manual clip carries its camera in its name
+    # (test_web_manual_clips); any other file in clips/ itself reports the
+    # literal string 'unknown', never None.
     assert detail["camera"] == "unknown"
 
 
@@ -718,7 +718,8 @@ def test_thumbnail_path_and_url_are_relative_to_the_clips_dir(server):
     thumb = server._get_clip_detail(CARDINAL_CLIP)["thumbnails"][0]
     stem = "1766587074_bird_passeriformes_cardinalidae"
     assert thumb["path"] == f"cam1/{stem}_thumb_cardinalidae_t0.jpg"
-    assert thumb["url"] == f"/clips/cam1/{stem}_thumb_cardinalidae_t0.jpg"
+    # The version changes with the picture; see test_web_key_frame_versions.
+    assert thumb["url"].partition("?v=")[0] == f"/clips/cam1/{stem}_thumb_cardinalidae_t0.jpg"
 
 
 def test_clip_with_no_thumbnails_returns_an_empty_list(server):
@@ -737,7 +738,8 @@ EXPECTED_DEFAULT_SETTINGS = {
     "confidence_threshold": 0.3,
     "generic_confidence": 0.5,
     "tracking_enabled": True,
-    "track_merge_gap": 120,
+    # The name the clip page reads and posts back with a reanalysis.
+    "same_species_merge_gap": 120,
     "spatial_merge_enabled": True,
     "spatial_merge_iou": 0.3,
     "hierarchical_merge_enabled": True,
@@ -778,7 +780,7 @@ def test_global_settings_read_from_runtime_clip_config(make_server):
         "confidence_threshold": 0.55,
         "generic_confidence": 0.65,
         "tracking_enabled": False,
-        "track_merge_gap": 90,
+        "same_species_merge_gap": 90,
         "spatial_merge_enabled": False,
         "spatial_merge_iou": 0.75,
         "hierarchical_merge_enabled": False,

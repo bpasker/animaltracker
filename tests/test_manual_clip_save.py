@@ -63,8 +63,9 @@ def test_a_manual_clip_is_stamped_at_the_rate_its_frames_arrived(tmp_path):
     w = worker(tmp_path, rate=20.0)
     w.storage.write_clip = RecordingWrite()
 
-    name = w.save_manual_clip()
+    name, seconds = w.save_manual_clip()
 
+    assert seconds == pytest.approx(len(w.clip_buffer.dump()) / 20.0)
     assert name and re.match(r"manual_cam1_\d+\.mp4$", name)
     (count, path, fps) = w.storage.write_clip.calls[0]
     assert fps == 20.0

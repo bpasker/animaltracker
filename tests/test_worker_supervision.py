@@ -290,6 +290,7 @@ def test_the_real_run_loop_is_restarted_after_it_dies_mid_read(tmp_path, orchest
     caplog.set_level(logging.WARNING, logger="animaltracker.pipeline")
     ExplodingCamera.opened = 0
     monkeypatch.setattr(pipeline_mod.cv2, "VideoCapture", ExplodingCamera)
+    monkeypatch.setattr(pipeline_mod, "stream_host_answers", lambda uri: True)
     real_sleep = asyncio.sleep
 
     async def short_sleep(delay, *args, **kwargs):

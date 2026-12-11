@@ -235,3 +235,23 @@ def test_the_clip_is_held_while_the_job_runs(tmp_path, seen, monkeypatch):
     assert reanalyse(server, {"path": REL})[0].status == 200
     assert held == [(True, True)]
     assert_released(server, registry, clip)
+
+
+# --- the archive afterwards -----------------------------------------------------
+
+@pytest.mark.parametrize("failure", [None, RuntimeError("boom")])
+def test_the_archive_is_read_afresh_afterwards(tmp_path, seen, failure):
+    """The clip may have been renamed; the Monitor went on linking to the old
+    name for half a minute."""
+    server, registry, clip = make_server(tmp_path, {"cam1": FakeWorker("cam1")})
+    seen["raise"] = failure
+    assert [c["path"] for c in server._recent_clips_for_monitor()] == [REL]
+    renamed = clip.with_name("1789000000_bird.mp4")
+    clip.rename(renamed)
+    clip.write_bytes(b"still there for the handler to find")
+
+    reanalyse(server, {"path": REL})
+    clip.unlink()
+
+    assert [c["filename"] for c in server._scan_recordings_cached()] == [renamed.name]
+    assert [c["filename"] for c in server._recent_clips_for_monitor()] == [renamed.name]

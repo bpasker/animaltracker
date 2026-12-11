@@ -104,6 +104,7 @@ def worker_with_open_event(tmp_path: Path, idle_for: float):
 def dead_camera(monkeypatch):
     DeadCamera.opened = 0
     monkeypatch.setattr(pipeline_mod.cv2, "VideoCapture", DeadCamera)
+    monkeypatch.setattr(pipeline_mod, "stream_host_answers", lambda uri: True)
     real_sleep = asyncio.sleep
 
     async def short_sleep(delay, *args, **kwargs):

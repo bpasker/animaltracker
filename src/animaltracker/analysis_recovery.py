@@ -82,7 +82,8 @@ def has_analysis_sidecar(clip_path: Path) -> bool:
     with a "No frame" card for good. Opened by exact path, not found in a
     listing: on the NFS archive a listing can be stale while the file opens
     fine. A sidecar that exists but cannot be read counts as an analysis;
-    when in doubt the clip is left alone.
+    when in doubt the clip is left alone. An empty one does not: it is what
+    a write to a full archive leaves, and it records nothing.
     """
     try:
         with open(sidecar_path(clip_path), "rb") as fh:
@@ -91,6 +92,8 @@ def has_analysis_sidecar(clip_path: Path) -> bool:
         return False
     except OSError:
         return True
+    if not head:
+        return False
     decisions_at = head.find(b'"ptz_decisions"')
     if decisions_at < 0:
         return True
@@ -170,6 +173,18 @@ class ClipAnalysisRegistry:
             if key in self._active:
                 return False
             self._active[key] = {"path": str(clip_path), "source": source, "started": time.time()}
+            return True
+
+    def hand_over(self, clip_path, source: str) -> bool:
+        """Pass a claim the caller holds on to its next job, now called ``source``.
+
+        Never lets go of the clip in between, so nothing else can take it.
+        """
+        with self._lock:
+            entry = self._active.get(_key(clip_path))
+            if entry is None:
+                return False
+            entry.update(source=source, started=time.time())
             return True
 
     def end(self, clip_path) -> None:

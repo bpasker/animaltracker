@@ -35,6 +35,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
@@ -60,8 +61,16 @@ class FakeClipBuffer:
     def __init__(self, live: bool) -> None:
         self.max_frames = 200
         self.max_seconds = 10
+        self.capacity_seconds = 10.0
         self.frame_count = 120 if live else 0
         self.duration = 6.0 if live else 0.0
+
+
+class SavedClip(NamedTuple):
+    """What save_manual_clip hands back, as the pipeline's does."""
+
+    filename: str
+    seconds: float
 
 
 class FakeDetector:
@@ -162,7 +171,7 @@ class FakeWorker:
         path.parent.mkdir(parents=True, exist_ok=True)
         time.sleep(0.5)                       # the real write takes seconds
         path.write_bytes(b"\x00" * 4096)
-        return name
+        return SavedClip(name, self.clip_buffer.duration)
 
 
 def fake_model_work(analysing: bool) -> None:

@@ -61,6 +61,37 @@ def _free_space_text(path: Path) -> str:
         return "unknown"
 
 
+def mp4_is_complete(path: Path) -> bool:
+    """Whether an MP4 was finished: its index (the ``moov`` box) is all there.
+
+    ffmpeg writes the index last, so a file cut short by a full disk has
+    none and no player opens it. Asked before the recording it came from is
+    deleted, because an exit code of 0 is not proof: not every ffmpeg
+    version reports a failure to write the end of the file. Reads only the
+    headers of the top-level boxes.
+    """
+    try:
+        size = path.stat().st_size
+        with open(path, "rb") as fh:
+            offset = 0
+            while offset + 8 <= size:
+                fh.seek(offset)
+                header = fh.read(16)
+                length = int.from_bytes(header[:4], "big")
+                if length == 1:          # a 64-bit length follows the name
+                    length = int.from_bytes(header[8:16], "big")
+                elif length == 0:        # runs to the end of the file
+                    length = size - offset
+                if length < 8:
+                    return False
+                if header[4:8] == b"moov":
+                    return offset + length <= size
+                offset += length
+    except OSError:
+        return False
+    return False
+
+
 class StreamingClipWriter:
     """Streams frames straight to a temp MJPG AVI as they arrive.
 
@@ -170,20 +201,27 @@ class StreamingClipWriter:
             self._pending.append(frame)
             self._cv.notify()
 
-    def close(self) -> Optional[Path]:
+    @property
+    def draining(self) -> bool:
+        """Closed, with frames still being encoded: the file is not finished."""
+        return self._closing and self._thread.is_alive()
+
+    def close(self, timeout: Optional[float] = 120.0) -> Optional[Path]:
         """Drain queued frames, release the encoder and return the temp AVI path.
 
-        Returns None on failure or if nothing was written. Blocks until the
-        writer thread has exited, so run it in an executor.
+        Returns None on failure or if nothing was written, and also when the
+        writer is still ``draining`` after ``timeout`` seconds (None waits for
+        as long as it takes): call it again for the recording then. Blocks
+        until the writer thread has exited, so run it in an executor.
         """
         with self._cv:
             self._closing = True
             self._cv.notify_all()
-        self._thread.join(timeout=120.0)
+        self._thread.join(timeout=timeout)
         if self._thread.is_alive():
             LOGGER.error(
-                "Streaming writer for %s did not finish draining within 120s; leaving temp file in place",
-                self.temp_path,
+                "Streaming writer for %s did not finish draining within %.0fs; leaving temp file in place",
+                self.temp_path, timeout or 0.0,
             )
             return None
         if self.dropped_frames:
@@ -293,6 +331,28 @@ class StreamingClipWriter:
 # Default storage thresholds
 DEFAULT_MIN_FREE_BYTES = 500 * 1024 * 1024  # 500 MB minimum free space
 DEFAULT_MAX_UTILIZATION_PCT = 80  # Don't use more than 80% of disk
+
+
+def write_json_atomically(path: Path, data: dict) -> None:
+    """Write ``data`` beside ``path``, then move it over: whole or not at all.
+
+    Every write of a clip's ``.log.json`` goes through here. Written in
+    place, one that hit a full archive left half a file where the analysis
+    had been. The leading dot keeps a copy stranded by a kill out of the
+    archive's listings and retention's groups, and the fixed name lets the
+    next write replace it. A plain open, not mkstemp, whose files no other
+    user can read.
+    """
+    part = path.with_name(f".{path.name}.tmp")
+    try:
+        with open(part, "w") as f:
+            json.dump(data, f, indent=2, default=str)
+        if path.exists():
+            shutil.copymode(path, part)
+        os.replace(part, path)
+    except BaseException:
+        part.unlink(missing_ok=True)
+        raise
 
 
 CLIP_SUFFIXES = (".mp4", ".avi", ".mkv")
@@ -603,10 +663,14 @@ class StorageManager:
         except OSError:
             handle.close()
             return None
-        handle.seek(0)
-        handle.truncate()
-        handle.write(f"{os.getpid()}\n")
-        handle.flush()
+        try:
+            # Only for whoever looks at the file: the lock is the claim. On a
+            # full disk this write fails, and it must not stop the startup
+            # whose recovery of old recordings is what frees that disk.
+            os.ftruncate(handle.fileno(), 0)
+            os.write(handle.fileno(), f"{os.getpid()}\n".encode())
+        except OSError as err:
+            LOGGER.warning("Could not note the process id in %s: %s", handle.name, err)
         return handle
 
     def list_orphan_event_temps(self) -> List[Path]:
@@ -713,14 +777,14 @@ class StorageManager:
                 LOGGER.info("Transcoding clip to %s", output_path)
                 try:
                     subprocess.run(cmd, check=True, capture_output=True)
-                    if tmp_mp4.exists() and tmp_mp4.stat().st_size > 0:
+                    if mp4_is_complete(tmp_mp4):
                         tmp_mp4.rename(output_path)
                         LOGGER.info(
                             "Saved clip %s (%d bytes)", output_path, output_path.stat().st_size
                         )
                         ok = True
                     else:
-                        LOGGER.error("FFmpeg produced empty file for %s", output_path)
+                        LOGGER.error("FFmpeg left an empty or unfinished file for %s", output_path)
                 except subprocess.CalledProcessError as e:
                     err_msg = e.stderr.decode() if e.stderr else str(e)
                     LOGGER.error("FFmpeg failed: %s", err_msg)

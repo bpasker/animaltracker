@@ -59,6 +59,15 @@ The system uses a two-stage detection approach:
   restarts after a growing pause while the others carry on. Never gather
   `worker.run()` bare; one camera's exception then ends the whole process.
   The web server is deliberately not supervised (a second instance must fail).
+  Open a camera's stream only through `open_stream`: OpenCV holds a lock of
+  its own for the whole of an open (30 s against a camera that never
+  answers), so every other open, clips included, waits behind it. It asks the
+  camera's port first and caps the open at `STREAM_OPEN_TIMEOUT_MS`.
+  `include_species` / `exclude_species` never judge the live label "animal",
+  the only one MegaDetector has. The include list decides the alert once the
+  analysis has named the clip (`_alerts_for`, `species_could_include`: labels
+  stop at the family, so "coyote" is any canid); the clip is kept either way.
+  The exclude list is exact, because it deletes.
   The live `ObjectTracker` is ticked through `_tick_live_tracker`, which
   forgets tracks ByteTrack has given up on, but only between events.
   `ObjectTracker` is not thread-safe: every use of `self.tracker` holds
@@ -95,8 +104,23 @@ The system uses a two-stage detection approach:
   SpeciesNet's classifier traces a `torch.fx` GraphModule and the tracer
   patches `torch.nn.Module.__call__` process-wide while it runs. A new
   backend must do both, and must never load a model from inside a forward.
+  Post-processing calls `infer_batch`: one entry per frame, the answer or the
+  exception it raised. `BaseDetector`'s loops over `infer`; SpeciesNet's pools
+  the classifier crops of `INFER_CHUNK_FRAMES` frames, at most
+  `CLASSIFIER_BATCH` to a forward pass, each pass taking `model_lock` for
+  itself so a live check gets its turn. A frame with no MegaDetector box is
+  blank without asking the classifier. Frames go to PIL through `_to_rgb`,
+  never as a `[:, :, ::-1]` view, which holds the GIL for 25 ms.
 - `tracker.py` - ByteTrack object tracking with persistent IDs
+  `TrackInfo.best_frame` and `species_best_frames` share one copy of the
+  frame; copy it before drawing.
 - `postprocess.py` - Clip post-analysis, track merging, species finalization
+  Frames come through `ClipReader`: OpenCV answers a read it gave up on (30 s
+  on a stalled archive) like the end of the file, so frames running out well
+  short of the header's count are checked by opening the clip again. A clip
+  that could not be read on, or whose log could not be written, is a failed
+  job that renames nothing. Every write of a clip's `.log.json` goes through
+  `storage.write_json_atomically`.
   The clip is renamed LAST: key frames and the sidecar are written under the
   name the clip is about to take, and only then does the rename commit. The
   rename is what tells the recovery sweep a clip is finished, so renaming
@@ -114,6 +138,8 @@ The system uses a two-stage detection approach:
   delete it. So every caller passes the clip's own camera's exclusions to
   `build_processing_settings` (`excluded_species_for`), or a later analysis
   names the clip differently from the live one.
+  Excluding "animal" means the clips the analysis could not name; it never
+  applies to a clip whose analysis failed or is switched off.
 - `ptz_tracker.py` - PTZ auto-tracking controller, pixel-to-PTZ coordinate mapping
   `PTZTracker._lock` is held for the whole of an update, ONVIF requests
   included, and cam1 and cam2 share one tracker. Nothing the event loop
@@ -137,12 +163,13 @@ The system uses a two-stage detection approach:
   after startup and every 30 min it finds `<epoch>_animal.mp4` clips with
   no analysis sidecar and runs them, newest first, one at a time, only while
   no live event needs the post-processor; no alert, no false-positive delete.
-  "No analysis sidecar" is `has_analysis_sidecar`: no `.log.json`, or one
-  holding only the PTZ decisions the pipeline parks there, which is what a
-  failed analysis leaves on a PTZ camera. A job whose detector raised on half
-  or more of the sampled frames returns `success=False` and writes nothing,
-  so it lands here; a result with any `inference_errors` is never grounds
-  for the false-positive delete.
+  "No analysis sidecar" is `has_analysis_sidecar`: no `.log.json`, an empty
+  one, or one holding only the PTZ decisions the pipeline parks there, which
+  is what a failed analysis leaves on a PTZ camera. A job whose detector raised
+  on half or more of the sampled frames, whose clip could not be read through,
+  or whose log could not be written returns `success=False` and leaves no new
+  log, so it lands here; a result with any `inference_errors` or
+  `unread_frames` is never grounds for the false-positive delete.
   The API reports `analysis: running|queued|unfinished` for such clips and
   the archive shows "Analyzing…" / "Awaiting analysis" / "Not analyzed"
   instead of "No frame". `clip.recover_unfinished_clips` switches it off.
@@ -167,6 +194,10 @@ The system uses a two-stage detection approach:
   per post-processing slot). Never leave a job waiting for a slot on the
   event loop's default executor: that pool is `cpu_count + 4` threads and
   every camera read, inference call and web request needs one.
+  Transcodes take turns through `StreamWorker._transcodes` (`TranscodeTurns`):
+  `live()` for an event, `backlog()` for recordings an earlier run left, which
+  wait while any live clip does. ffmpeg's exit code is not proof of a clip:
+  `mp4_is_complete` looks for the index before the AVI is deleted.
   Building a `StorageManager` touches nothing there (the `cleanup` command
   builds one next to the running service). At startup the pipeline turns
   whatever a previous run left behind into `<epoch>_animal.mp4` clips
@@ -175,7 +206,10 @@ The system uses a two-stage detection approach:
   in `event_temp`) and refuses to start if another pipeline holds it.
   A transcode that fails keeps the AVI and notes it (`keep_recording`), and
   `_save_unsaved_recordings` tries it again every 10 minutes once the archive
-  has room for it (after three failures, at the next startup). Only startup
+  has room for it (after three failures, at the next startup). A writer that
+  takes over two minutes to drain is noted only once it has finished
+  (`StreamWorker._drain_writer`), or the retry would save half of it and
+  delete the rest. Only startup
   used to: in October 2026 the archive filled, 16 GB of kept AVIs filled the
   local disk, and every clip stopped short for three days. `cv2.VideoWriter`
   drops frames silently on a full disk, so the writer checks that its file
@@ -197,7 +231,8 @@ The system uses a two-stage detection approach:
   (`StreamWorker._review_workers`) so the next clip's analysis never waits
   for it. It claims the renamed clip in the analysis registry (source
   `review`) before the event's claim on the old name is released, since it
-  rewrites the sidecar. It reads
+  rewrites the sidecar; a clip that kept its name is handed over
+  (`ClipAnalysisRegistry.hand_over`), never released and claimed again. It reads
   the clip and sidecar from disk, never the post-processor's result, so the
   `review` command (backfill, `--summary` to tally verdicts) shares the code.
   It never creates a sidecar: one holding only a review would tell the
@@ -223,6 +258,19 @@ The system uses a two-stage detection approach:
   `_confined_clip_path`, which refuses anything that leaves `clips/` (an
   absolute path, a climbing `..`, a symlink out); never join a request path
   onto the clips directory directly or test it for the substring `..`.
+  Clip files are read in executor threads, not with sendfile on the loop:
+  `animaltracker/__init__.py` sets `AIOHTTP_NOSENDFILE`, which aiohttp reads
+  once, so nothing may import aiohttp ahead of the package.
+  Handlers get the archive from `await self._archive_clips()`, which shares
+  one scan between every request waiting for it. Anything that changes the
+  archive calls `_invalidate_scan_cache()` afterwards; its generation counter
+  keeps out a scan that began earlier.
+  `_same_origin_middleware` refuses a request other than GET/HEAD/OPTIONS that
+  another site's page sent, so a GET must never change anything. Browsers
+  leave `Sec-Fetch-Site` out on a plain-http LAN address; there it compares
+  `Origin` with `Host`.
+  In `/api/monitor`'s system figures null means "could not be read": never
+  send or draw 0 for it, or let it clear an alarm.
   A reanalysis (`POST /recordings/reprocess`) runs on the pipeline's cached
   post-processing detector (`_postprocess_detector_for`), fetched on the
   executor thread; never build a detector in a handler, the model load
@@ -234,6 +282,13 @@ The system uses a two-stage detection approach:
   veil and hatch that mark a frozen frame. In full screen the picture is
   letterboxed, so anything drawn over it must take the `--full-w/--full-h`
   box (app.css "FULL SCREEN") or it lands on the bars.
+  A clip deleted from its own page is marked in `store.deletingClips`
+  (`markClipDeleting`) while its Undo is up; any list of clips leaves those
+  out. The shell moves focus to a view's `h1` only when the view mounts or
+  focus was lost, never on a query change.
+  Client behaviour is tested by running the real modules under Node on a stub
+  browser: `tests/client_page.py` mounts one view, `tests/client_dom.py` can
+  start the whole app. Both skip when `node` is not on PATH.
   Toasts follow the house style at the top of `core/toast.js` (kinds,
   "Could not …" headlines with no full stop, who closes what and when);
   `tests/test_client_toast_style.py` checks every call site against it.
@@ -337,6 +392,11 @@ backed by `configstore.py`). Rules that keep it safe:
   Every alert time in the window is kept (analyses finish out of order), and
   a clip held back only by an alert still being sent waits for its outcome.
   The exclusion lists are not this: they delete the clip.
+- A reload of the file never replaces the draft: `takeServerModel` in
+  `settings.js` keeps what the operator changed and takes the rest from the
+  server, and a reload that lands while `S.saving` is ignored. A save has no
+  abort signal and outlives the page, so its callbacks compare the session
+  they started with (`here()`), not just `S`.
 - Secrets are write-only: `POST /api/secrets` (`configstore.set_secret`)
   writes `NAME=value` into `config/secrets.env` beside the config (backup,
   atomic replace, 0600 when created) and into `os.environ`, only for names

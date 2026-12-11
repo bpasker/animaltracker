@@ -723,6 +723,38 @@ def _name_alternatives(common_name: str) -> List[List[str]]:
     return names
 
 
+# What the settings page calls a family that SPECIES_MAP has no name for; the
+# archive shows its clips as "Bird", "Rodent" and so on. Only a label: what a
+# typed name matches is ``_ALSO_CALLED``'s business. The families SpeciesNet
+# can name in the USA; any other shows its Latin name.
+_FAMILY_NAMES: Dict[str, str] = {
+    # Birds
+    "alaudidae": "Lark", "alcedinidae": "Kingfisher", "anatidae": "Duck/Goose", "anhingidae": "Anhinga",
+    "aramidae": "Limpkin", "ardeidae": "Heron", "bombycillidae": "Waxwing", "cacatuidae": "Cockatoo",
+    "calcariidae": "Longspur", "caprimulgidae": "Nighthawk", "cathartidae": "Vulture",
+    "charadriidae": "Plover", "ciconiidae": "Stork", "cracidae": "Chachalaca",
+    "cuculidae": "Cuckoo/Roadrunner", "falconidae": "Falcon", "gruidae": "Crane", "hirundinidae": "Swallow",
+    "laniidae": "Shrike", "laridae": "Gull", "motacillidae": "Pipit/Wagtail",
+    "muscicapidae": "Old World Flycatcher", "odontophoridae": "Quail", "passeridae": "House Sparrow",
+    "pelecanidae": "Pelican", "phalacrocoracidae": "Cormorant", "phasianidae": "Turkey/Pheasant",
+    "podicipedidae": "Grebe", "psittacidae": "Parrot", "ptiliogonatidae": "Silky-flycatcher",
+    "rallidae": "Rail/Coot", "recurvirostridae": "Avocet/Stilt", "regulidae": "Kinglet",
+    "scolopacidae": "Sandpiper", "sturnidae": "Starling", "thraupidae": "Tanager",
+    "threskiornithidae": "Ibis/Spoonbill", "trochilidae": "Hummingbird", "tyrannidae": "Flycatcher",
+    "tytonidae": "Barn Owl",
+    # Mammals
+    "antilocapridae": "Pronghorn", "aplodontiidae": "Mountain Beaver", "camelidae": "Llama/Camel",
+    "castoridae": "Beaver", "cricetidae": "Deer Mouse/Vole", "dipodidae": "Jumping Mouse",
+    "equidae": "Horse/Donkey", "erethizontidae": "Porcupine", "heteromyidae": "Kangaroo Rat",
+    "muridae": "House Mouse/Rat", "mustelidae": "Weasel/Otter", "myocastoridae": "Nutria",
+    "ochotonidae": "Pika", "soricidae": "Shrew", "suidae": "Pig", "tayassuidae": "Peccary",
+    # Reptiles and amphibians
+    "alligatoridae": "Alligator", "bufonidae": "Toad", "dactyloidae": "Anole", "emydidae": "Pond Turtle",
+    "helodermatidae": "Gila Monster", "iguanidae": "Iguana", "natricidae": "Garter Snake",
+    "phrynosomatidae": "Spiny Lizard", "testudinidae": "Tortoise",
+}
+
+
 def taxon_display_name(taxon: str) -> str:
     """What a taxon on a species list covers, for the settings page.
 
@@ -739,8 +771,10 @@ def taxon_display_name(taxon: str) -> str:
         if label in SPECIES_MAP or label in _common_names():
             return name
         return f"{species_lineage(label)[-1].title()} (genus)" if rank == FAMILY_RANK + 1 else name
-    if label not in SPECIES_MAP:     # the name is a broader group's
-        name = species_lineage(label)[-1].title()
+    class_, _, below = label.partition("_")
+    if f"{_MAP_CLASSES.get(class_, class_)}_{below}" not in SPECIES_MAP:     # the name is a broader group's
+        family = species_lineage(label)[-1]
+        name = _FAMILY_NAMES.get(family, family.title())
     return name if name.lower().endswith("family") else f"{name} family"
 
 

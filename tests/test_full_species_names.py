@@ -30,7 +30,7 @@ from animaltracker.notification import AlertTimes, cooldown_for, same_animal
 from animaltracker.pipeline import StreamWorker
 from animaltracker.postprocess import normalize_species_label, species_matches_exclude
 from animaltracker.species_names import (
-    COMMON_NAMES_FILE, family_label, get_common_name, labels_under, pick_species_by_lineage,
+    _FAMILY_NAMES, COMMON_NAMES_FILE, family_label, get_common_name, labels_under, pick_species_by_lineage,
     species_could_include, species_label, species_lineage, species_matches, species_rank, taxon_display_name,
 )
 from animaltracker.tracker import ObjectTracker, TrackInfo
@@ -319,9 +319,30 @@ def test_a_listed_animal_keeps_its_own_timer():
     ("mammalia carnivora canidae canis", "Canis (genus)"),
     ("mammalia carnivora procyonidae", "Raccoon Family"),
     ("bird galliformes phasianidae meleagris gallopavo", "Wild Turkey"),
+    ("bird galliformes phasianidae", "Turkey/Pheasant family"),       # in Latin on prod, 2026-12-11
+    ("mammalia artiodactyla suidae", "Pig family"),
+    ("mammalia carnivora mustelidae", "Weasel/Otter family"),
+    ("reptile squamata colubridae", "Snake (Colubrid) family"),       # the map says "reptilia"
+    ("mammalia carnivora hyaenidae", "Hyaenidae family"),             # not in any yard here
 ])
 def test_a_listed_taxon_says_what_it_covers(taxon, shown):
     assert taxon_display_name(taxon) == shown
+
+
+def test_the_family_names_are_for_families_the_model_has():
+    families = {species_lineage(line.split("\t")[0])[2]
+                for line in COMMON_NAMES_FILE.read_text(encoding="utf-8").splitlines()
+                if "_iguania_" not in line}
+    assert set(_FAMILY_NAMES) <= families
+
+
+def test_a_family_name_on_the_settings_page_does_not_change_what_is_ignored():
+    """"Turkey/Pheasant family" is only a label: ignoring "turkey" deletes turkeys,
+    not a clip the analysis could only call Phasianidae."""
+    phasianid = "bird_galliformes_phasianidae"
+    assert get_common_name(phasianid) == "Bird"
+    assert not species_matches_exclude(phasianid, {"turkey"})
+    assert species_matches_exclude(TURKEY, {normalize_species_label("bird galliformes phasianidae")})
 
 
 def test_every_animal_the_settings_page_offers_matches_only_animals_called_that():
@@ -362,6 +383,7 @@ def test_every_bird_is_coloured_as_a_bird():
         "Gray Wolf": "coyote", "Fox Squirrel": "squirrel", "Eastern Chipmunk": "squirrel", "Groundhog": "squirrel",
         "White-tailed Deer": "deer", "Moose": "deer", "Deer Mouse": "unknown", "American Mink": "opossum",
         "Eastern Cottontail": "rabbit", "Snowshoe Hare": "rabbit", "Raccoon": "raccoon",
+        "Turkey/Pheasant family": "bird", "Duck/Goose family": "bird", "Weasel/Otter family": "opossum",
         "Virginia Opossum": "opossum", "Dog/Canid": "coyote", "Squirrel": "squirrel", "Animal": "unknown",
     }
     if not shutil.which("node"):

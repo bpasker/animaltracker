@@ -44,6 +44,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 import yaml
 
 from .config import ENV_NAME_PATTERN, CameraConfig, RuntimeConfig
+from .species_names import species_rank, species_words, taxon_display_name
 
 LOGGER = logging.getLogger(__name__)
 
@@ -1052,6 +1053,11 @@ def describe(path: Path, runtime: Any, workers: Dict[str, Any],
     unapplied = unapplied_live_changes(cfg, runtime, workers)
     support = restart_support()
     spath = secrets_path(path)
+    # Names for the taxa on the species lists and among the recent detections;
+    # a plain word ("deer") is its own name.
+    taxa = set(cfg.general.exclusion_list or [])
+    for cam, entry in zip(cfg.cameras, cameras):
+        taxa.update(cam.include_species or [], cam.exclude_species or [], entry["recent_detections"])
     return {
         "config_path": str(path),
         "backup_dir": str(path.parent / BACKUP_DIR_NAME),
@@ -1061,6 +1067,8 @@ def describe(path: Path, runtime: Any, workers: Dict[str, Any],
         "secrets": {"file": str(spath), "exists": spath.exists(), "variables": env_references(cfg)},
         "defaults": {"camera": camera_defaults()},
         "fields": {"general": GENERAL_FIELDS, "camera": CAMERA_FIELDS},
+        "species_names": {taxon: taxon_display_name(taxon) for taxon in sorted(taxa)
+                          if len(species_words(taxon)) > 1 and species_rank("_".join(species_words(taxon))) > 1},
         "unapplied": {
             "count": len(unapplied),
             "keys": unapplied,

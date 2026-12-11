@@ -23,6 +23,8 @@ VEHICLE = "e2895ed5-780b-48f6-8a11-9e27cb594511;;;;;;vehicle"
 BLANK = "f1856211-cfb7-4a5b-9158-c0f72fd09ee6;;;;;;blank"
 DOG = "8f4c1e5a-0000-4000-8000-000000000001;mammalia;carnivora;canidae;canis;familiaris;domestic dog"
 DEER = "8f4c1e5a-0000-4000-8000-000000000002;mammalia;cetartiodactyla;cervidae;odocoileus;virginianus;white-tailed deer"
+DOG_LABEL = "mammalia_carnivora_canidae_canis_familiaris"
+DEER_LABEL = "mammalia_cetartiodactyla_cervidae_odocoileus_virginianus"
 
 W, H = 1600, 1200
 FRAME = np.zeros((H, W, 3), dtype=np.uint8)
@@ -140,7 +142,7 @@ def test_the_dog_beside_the_bike_is_judged_on_its_own_box():
 
     detections, filtered = _infer(det)
 
-    assert [(d.species, round(d.confidence, 2)) for d in detections] == [("mammalia_carnivora_canidae", 0.79)]
+    assert [(d.species, round(d.confidence, 2)) for d in detections] == [(DOG_LABEL, 0.79)]
     assert detections[0].bbox == pytest.approx(_pixels(DOG_BOX))
     # The bike is still reported, with its own box, for the person-shadow filter.
     assert [(d.species, r) for d, r in filtered] == [("vehicle", f"{NON_ANIMAL_REASON_PREFIX}vehicle")]
@@ -158,10 +160,10 @@ def test_every_animal_box_gets_its_own_verdict():
     detections, filtered = _infer(det)
 
     assert filtered == []
-    assert sorted(d.species for d in detections) == ["mammalia_carnivora_canidae", "mammalia_cetartiodactyla_cervidae"]
+    assert sorted(d.species for d in detections) == [DOG_LABEL, DEER_LABEL]
     by_species = {d.species: d for d in detections}
-    assert by_species["mammalia_carnivora_canidae"].bbox == pytest.approx(_pixels(DOG_BOX))
-    assert by_species["mammalia_cetartiodactyla_cervidae"].bbox == pytest.approx(_pixels(DEER_BOX))
+    assert by_species[DOG_LABEL].bbox == pytest.approx(_pixels(DOG_BOX))
+    assert by_species[DEER_LABEL].bbox == pytest.approx(_pixels(DEER_BOX))
     # One batched classifier call, and the ensemble saw each box alone.
     assert det._sn_classifier.calls == [[_key(DOG_BOX["bbox"]), _key(DEER_BOX["bbox"])]]
     (call,) = det._sn_ensemble.calls
@@ -176,7 +178,7 @@ def test_verdicts_keep_the_detector_order():
 
     detections, filtered = _infer(det)
 
-    assert [d.species for d in detections] == ["mammalia_carnivora_canidae", "mammalia_cetartiodactyla_cervidae"]
+    assert [d.species for d in detections] == [DOG_LABEL, DEER_LABEL]
     assert [d.species for d, _ in filtered] == ["vehicle"]
 
 
@@ -213,7 +215,7 @@ def test_the_classifier_may_overrule_a_mid_confidence_detector_class():
     detections, filtered = _infer(det)
 
     assert filtered == []
-    assert [d.species for d in detections] == ["mammalia_cetartiodactyla_cervidae"]
+    assert [d.species for d in detections] == [DEER_LABEL]
     assert detections[0].bbox == pytest.approx(_pixels(TRUCK))
 
 
@@ -248,7 +250,7 @@ def test_faint_boxes_do_not_get_their_own_verdict_next_to_a_real_one():
 
     detections, _ = _infer(det)
 
-    assert [d.species for d in detections] == ["mammalia_carnivora_canidae"]
+    assert [d.species for d in detections] == [DOG_LABEL]
     assert det._sn_classifier.calls == [[_key(DOG_BOX["bbox"])]]
 
 

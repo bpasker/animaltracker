@@ -57,7 +57,7 @@ def test_a_live_detector_that_names_animals_is_still_filtered():
     ("mammalia_artiodactyla", "deer", True), ("mammalia", DEER.replace("_", " "), True),
     ("bird", "deer", False), ("bird", DEER.replace("_", " "), False), ("mammalia_carnivora", "deer", False),
     (SQUIRREL, "deer", False), ("bird", "Cardinal", True),
-    # A label stops at the family: this is all a coyote or a moose ever is.
+    # A clip the analysis could not name below the family may be either.
     (CANID, "coyote", True), (CANID, "red fox", True), (DEER, "moose", True), (SQUIRREL, "fox", False),
     ("bird_galliformes_phasianidae", "wild turkey", True), ("mammalia", "turkey", False),
     # A name nothing knows: anything short of a family might be it.

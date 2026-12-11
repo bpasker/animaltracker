@@ -25,7 +25,8 @@ from .detector import BaseDetector, Detection, create_detector, cleanup_gpu_memo
 from .storage import write_json_atomically
 from .tracker import ObjectTracker, create_tracker
 from .species_names import (
-    get_common_name, pick_species_by_lineage, species_lineage, species_matches, species_rank,
+    AMBIGUOUS_GENERA, FAMILY_RANK, get_common_name, labels_under, pick_species_by_lineage, species_lineage,
+    species_matches, species_rank,
 )
 
 LOGGER = logging.getLogger(__name__)
@@ -50,7 +51,9 @@ def species_matches_exclude(species: str, excludes: set) -> bool:
     - Prefix match: "mammalia_rodentia_sciuridae_sciurus" matches "mammalia_rodentia_sciuridae"
     - Token match: "sciuridae" matches a label with token "sciuridae" (not arbitrary substrings)
     - Common name match: "squirrel" and "eastern gray squirrel" match
-      "mammalia_rodentia_sciuridae_sciurus_carolinensis" (``species_matches``)
+      "mammalia_rodentia_sciuridae_sciurus_carolinensis" (``species_matches``).
+      An animal's own name only: "dog" matches a domestic dog and a canid the
+      analysis could not name more closely, never a coyote
 
     A label broader than an exclusion is not excluded: "mammalia" or
     "mammalia_rodentia" beside an excluded squirrel could be any mammal or
@@ -75,7 +78,7 @@ def species_matches_exclude(species: str, excludes: set) -> bool:
 
         # Token match (was substring; substring matched too aggressively,
         # e.g. excluding "bear" would also drop "bearded_dragon").
-        if exclude_norm in norm_tokens:
+        if exclude_norm in norm_tokens and exclude_norm not in AMBIGUOUS_GENERA:
             return True
 
         if species_matches(species, exclude_norm):
@@ -1744,7 +1747,9 @@ class ClipPostProcessor:
         animal's own branch of the taxonomy ("animal", "mammal", "rodent"
         beside a squirrel) are set aside with it: the vote reads them as that
         animal, and left in they would name the squirrel's clip "Animal" and
-        alert.
+        alert. From the family down that takes the vote's word for it: thirty
+        "canidae" frames beside two of an excluded coyote are some canid, not
+        a coyote to delete.
 
         The animals that are left name the clip when they add up to
         ``min_detection_frames`` sampled frames (the live path's bar for a
@@ -1767,7 +1772,12 @@ class ClipPostProcessor:
 
         def generic_of_excluded(label: str) -> bool:
             lineage = species_lineage(label)
-            return any(branch[:len(lineage)] == lineage for branch in excluded_branches)
+            if not any(branch[:len(lineage)] == lineage for branch in excluded_branches):
+                return False
+            if species_rank(label) < FAMILY_RANK:
+                return True
+            under = {name: species_results[name] for name in labels_under(label, species_results)}
+            return species_matches_exclude(self._select_best_species(under)[0], excludes)
 
         def votes(label: str) -> bool:
             return not species_matches_exclude(label, excludes) and not generic_of_excluded(label)
@@ -2092,7 +2102,9 @@ class ClipPostProcessor:
            > animal), however few detections it has;
         2. labels that contradict each other are settled by detection count,
            then confidence: a deer seen in thirty frames beats a lid read as
-           a duck in four, whatever the duck's confidence.
+           a duck in four, whatever the duck's confidence;
+        3. a genus or species needs a clear majority. Without one the clip is
+           named for the family, which need not be in ``species_results``.
 
         Returns (species_name, confidence).
         """
@@ -2105,13 +2117,14 @@ class ClipPostProcessor:
         })
         if not best_species:
             return "", 0.0
-        best_result = species_results[best_species]
+        behind = [species_results[name] for name in labels_under(best_species, species_results)]
+        confidence = max(result.confidence for result in behind)
 
         LOGGER.debug("Selected '%s' (specificity=%d, count=%d, conf=%.2f) from %d candidates",
-                    best_species, best_result.specificity, best_result.count, 
-                    best_result.confidence, len(species_results))
+                    best_species, self._calculate_specificity(best_species),
+                    sum(result.count for result in behind), confidence, len(species_results))
         
-        return best_species, best_result.confidence
+        return best_species, confidence
     
     def _parse_species_from_filename(self, filename: str) -> str:
         """Extract species from clip filename."""

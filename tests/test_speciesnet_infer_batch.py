@@ -16,7 +16,7 @@ from test_postprocess_inference_failures import (
     DOG as DOG_LABEL, FRAMES, ScriptedDetector, dog, make_clip, processor,
 )
 from test_speciesnet_per_box import (
-    BIKE, DEER, DEER_BOX, DOG, DOG_BOX, FAINT_BOX, H, PERSON, TRUCK, VEHICLE, W,
+    BIKE, DEER, DEER_BOX, DOG, DOG_BOX, FAINT_BOX, H, PERSON, TRUCK, VEHICLE, W, DOG_LABEL as FULL_DOG_LABEL,
     _detector, _key,
 )
 
@@ -165,7 +165,7 @@ def test_a_batch_the_gpu_has_no_room_for_goes_frame_by_frame():
 
     answers = det.infer_batch([frame(0), frame(7)], **ASK)
 
-    assert [plain(a)[0][0][0] for a in answers] == [DOG_LABEL] * 2
+    assert [plain(a)[0][0][0] for a in answers] == [FULL_DOG_LABEL] * 2
 
 
 # --- every other backend -----------------------------------------------------------------
@@ -242,7 +242,7 @@ def test_a_bad_frame_in_a_chunk_is_one_error_in_the_result(tmp_path):
     result = processor(tmp_path, det).process_clip(make_clip(tmp_path))
 
     assert result.success and result.inference_errors == 1
-    assert result.new_species == DOG_LABEL and result.detection_frames == FRAMES - 1
+    assert result.new_species == FULL_DOG_LABEL and result.detection_frames == FRAMES - 1
 
 
 def test_a_detector_with_nothing_but_infer_still_works(tmp_path):

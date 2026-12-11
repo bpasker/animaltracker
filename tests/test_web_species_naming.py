@@ -525,7 +525,14 @@ def test_get_common_name_prefix_fallback_trims_from_the_right():
         == "Northern Cardinal"
     )
     assert get_common_name("bird_x_y_z") == "Bird"
-    assert get_common_name("mammalia_artiodactyla_cervidae_odocoileus_hemionus") == "Deer"
+    assert get_common_name("mammalia_artiodactyla_cervidae_odocoileus_unheardof") == "Deer"
+
+
+def test_get_common_name_knows_every_species_the_model_names():
+    """Not in SPECIES_MAP: the model's own name, from data/species_names.tsv."""
+    assert get_common_name("mammalia_artiodactyla_cervidae_odocoileus_hemionus") == "Mule Deer"
+    assert get_common_name("bird_galliformes_phasianidae_meleagris_gallopavo") == "Wild Turkey"
+    assert get_common_name("mammalia artiodactyla cervidae alces alces") == "Moose"
 
 
 def test_get_common_name_prefix_beats_partial_pattern():
@@ -551,7 +558,7 @@ def test_get_common_name_partial_pattern_matches_substrings_anywhere():
 
 def test_get_common_name_falls_back_to_last_meaningful_part():
     assert get_common_name("totally_made_up_thing") == "Thing"
-    assert get_common_name("aves_something") == "Something"
+    assert get_common_name("aves_something") == "Bird"      # "aves" is the map's "bird"
     assert get_common_name("x") == "X"
 
 
@@ -645,13 +652,16 @@ def test_get_species_icon_bird_check_wins_over_family_checks():
     assert get_species_icon("bird_felidae") == "\U0001f426"
 
 
-def test_get_species_icon_reptilia_prefix_needed_for_lizard_default():
-    """Reptile default is a lizard only under the reptilia/squamata branch."""
+def test_get_species_icon_knows_both_spellings_of_the_class():
+    """Labels start with "reptile" or "reptilia", "amphibian" or "amphibia"."""
     assert get_species_icon("reptilia_reptile") == "\U0001f98e"
-    # QUIRK: 'reptile' alone does not start with 'reptilia' and contains no
-    # 'squamata', so it falls through to the generic paw
-    # -- asserted as-is to detect rewrite drift.
-    assert get_species_icon("reptile") == "\U0001f43e"
+    assert get_species_icon("reptile") == "\U0001f98e"
+    assert get_species_icon("amphibian_anura_bufonidae_rhinella_marina") == "\U0001f438"
+
+
+def test_get_species_icon_is_not_fooled_by_a_word_inside_a_latin_name():
+    # "catenifer", the gophersnake, holds "cat".
+    assert get_species_icon("reptile_squamata_colubridae_pituophis_catenifer") == "\U0001f40d"
 
 
 def test_get_species_icon_defaults_to_paw_for_anything_unrecognized():

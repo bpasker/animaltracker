@@ -203,16 +203,31 @@ export function plural(n, one, many) {
    The stylesheet ships nine species token trios. Anything outside them lands
    on --unknown, which is italic and differently weighted, not merely a
    different hue. Matching is on the DISPLAY name the server already derived
-   (common names via get_common_name), lowercased. */
+   (common names via get_common_name), lowercased. The first rule that fits
+   wins, so a name made of two animals is settled by the order: a Fox Squirrel
+   is a squirrel and a Catbird a bird. */
 var SPECIES_RULES = [
-  ['deer', /deer|elk|moose|cervid/],
-  ['squirrel', /squirrel|chipmunk|marmot|sciurid|groundhog|woodchuck/],
-  ['rabbit', /rabbit|cottontail|hare|lagomorph/],
-  ['coyote', /coyote|wolf|dog|canid|domestic dog/],
-  ['raccoon', /raccoon|procyon/],
-  ['opossum', /opossum|possum|didelph|skunk|badger|weasel|mustelid/],
-  ['bird', /bird|cardinal|crow|jay|owl|hawk|robin|sparrow|finch|wren|dove|turkey|goose|duck|heron|aves/],
-  ['fox', /fox|vulpes|bobcat|lynx|cat|felid/]
+  ['squirrel', /squirrel(?!-)|chipmunk|marmot|sciurid|groundhog|woodchuck|prairie dog/],
+  ['deer', /\bdeer\b(?! mouse)|\belk\b|moose|caribou|reindeer|cervid/],
+  ['rabbit', /rabbit|cottontail|\bhare\b|lagomorph/],
+  ['bird', new RegExp('bird|aves|cardinal|crow|\\bjays?\\b|owl|hawk|robin|sparrow|finch|wren|\\bdove|' +
+    'turkey|goose|duck|heron|eagle|falcon|kestrel|harrier|buzzard|kite\\b|osprey|vulture|condor|' +
+    'mallard|\\bteal|pintail|wigeon|gadwall|merganser|bufflehead|goldeneye|swan|grebe|cormorant|pelican|' +
+    'loon\\b|coot\\b|moorhen|gallinule|limpkin|\\bsora\\b|\\brail\\b|crane|stork|\\bibis|egret|bittern|spoonbill|' +
+    'flamingo|gull\\b|\\btern\\b|plover|killdeer|avocet|stilt|oystercatcher|sandpiper|yellowlegs|willet|godwit|' +
+    'phalarope|dowitcher|snipe|woodcock|curlew|dunlin|turnstone|pheasant|grouse|partridge|quail|bobwhite|' +
+    'chukar|ptarmigan|prairie-chicken|chicken|peafowl|guineafowl|chachalaca|roadrunner|cuckoo|\\bani\\b|' +
+    'pigeon|parrot|parakeet|budgerigar|cockatiel|macaw|nighthawk|poorwill|will|nightjar|swift\\b(?! fox)|kingfisher|' +
+    'woodpecker|flicker|sapsucker|wryneck|nuthatch|creeper|chickadee|titmouse|bushtit|verdin|kinglet|' +
+    'thrush|veery|solitaire|fieldfare|thrasher|catbird|starling|myna|waxwing|phainopepla|pipit|wagtail|' +
+    'wheatear|lark|swallow|martin\\b|flycatcher|phoebe|pewee|kingbird|kiskadee|becard|shrike|vireo|raven|' +
+    'magpie|nutcracker|warbler|yellowthroat|redstart|ovenbird|waterthrush|parula|\\bchat\\b|tanager|grosbeak|' +
+    'dickcissel|towhee|junco|bunting|longspur|grackle|oriole|meadowlark|bobolink|redpoll|siskin|crossbill|' +
+    'caracara|anhinga|swamphen|noddy|shearwater|petrel|pauraque|bananaquit|grassquit|redwing|cockatoo')],
+  ['coyote', /coyote|wolf|\bdog\b|canid/],
+  ['raccoon', /raccoon|procyon|ringtail/],
+  ['opossum', /opossum|possum|didelph|skunk|badger|weasel|ermine|mink\b|otter|marten|fisher|wolverine|polecat|ferret|mustelid/],
+  ['fox', /\bfox\b|vulpes|bobcat|lynx|cougar|mountain lion|ocelot|jaguar|\bcat\b|felid/]
 ];
 
 var UNCLASSIFIED = /^(unknown|unclassified|animal|blank|empty|no cv result|manual clip)$/;

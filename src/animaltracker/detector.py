@@ -15,7 +15,7 @@ from contextlib import contextmanager
 import cv2
 import numpy as np
 
-from .species_names import NON_ANIMAL_LABELS
+from .species_names import NON_ANIMAL_LABELS, species_label
 
 LOGGER = logging.getLogger(__name__)
 
@@ -1464,7 +1464,12 @@ class SpeciesNetDetector(BaseDetector):
         - '1F689929-...;;;;;;Animal' (UUID + hierarchy)
         - 'B1352069-...;Aves;;;;;Bird' (UUID + taxonomy path)
         
-        This extracts clean, human-readable names.
+        A label that names a genus or species keeps every level
+        ('mammalia_carnivora_canidae_canis_latrans', see
+        ``species_names.species_label``). It used to be cut off at the family,
+        so a coyote, a fox and a dog all came out as "Dog/Canid". Broader
+        labels keep their class, order and family, or the common name they
+        end with.
         """
         import re
         
@@ -1561,6 +1566,14 @@ class SpeciesNetDetector(BaseDetector):
             
             # Split by semicolons - taxonomy levels are: Class;Order;Family;Genus;Species;CommonName
             segments = [s.strip() for s in part.split(";")]
+            
+            # Named down to the genus or species: all of it is the name. (The
+            # human label is one too, and is answered by its common name below.)
+            if len(segments) == 6 and all(segments[:4]) and segments[5].lower() not in SPECIES_MAP:
+                name = species_label(*segments[:5])
+                if name not in clean_names:
+                    clean_names.append(name)
+                continue
             
             # Filter out empty and useless values
             meaningful = []

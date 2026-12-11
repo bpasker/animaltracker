@@ -65,9 +65,10 @@ The system uses a two-stage detection approach:
   camera's port first and caps the open at `STREAM_OPEN_TIMEOUT_MS`.
   `include_species` / `exclude_species` never judge the live label "animal",
   the only one MegaDetector has. The include list decides the alert once the
-  analysis has named the clip (`_alerts_for`, `species_could_include`: labels
-  stop at the family, so "coyote" is any canid); the clip is kept either way.
-  The exclude list is exact, because it deletes.
+  analysis has named the clip (`_alerts_for`, `species_could_include`:
+  "coyote" takes a coyote and a clip the analysis could only call a canid, not
+  a dog); the clip is kept either way. The exclude list is exact, because it
+  deletes: "coyote" never takes a "Dog/Canid" clip.
   The live `ObjectTracker` is ticked through `_tick_live_tracker`, which
   forgets tracks ByteTrack has given up on, but only between events.
   `ObjectTracker` is not thread-safe: every use of `self.tracker` holds
@@ -135,7 +136,9 @@ The system uses a two-stage detection approach:
   nor do generic labels on its branch ("animal", "rodent" beside a squirrel):
   the clip is named for an excluded animal only when the rest of it falls
   short of `min_detection_frames`, and that name is what makes the live path
-  delete it. So every caller passes the clip's own camera's exclusions to
+  delete it. From the family down a broader label loses its vote only when
+  the vote itself calls it the excluded species: two coyote frames beside
+  thirty "canidae" ones are no coyote. So every caller passes the clip's own camera's exclusions to
   `build_processing_settings` (`excluded_species_for`), or a later analysis
   names the clip differently from the live one.
   Excluding "animal" means the clips the analysis could not name; it never
@@ -240,9 +243,28 @@ The system uses a two-stage detection approach:
   model's are poor at night.
 - `species_names.py` - display names, and the one specificity scale:
   `species_lineage` / `species_rank` read a label's taxonomy depth (0 animal,
-  1 class, 2 order, 3 family) and `pick_species_by_lineage` is the vote every
-  species choice goes through: a specific label beats its own generic
-  ancestors, labels that contradict each other are settled by their votes.
+  1 class, 2 order, 3 family, 4 genus, 5+ species) and `pick_species_by_lineage`
+  is the vote every species choice goes through: a specific label beats its own
+  generic ancestors, labels that contradict each other are settled by their
+  votes. Below the family the bar is higher (`SPECIES_MIN_VOTES`, `_SHARE`,
+  `_PRESENCE`), and frames that disagree there give the family or genus they
+  share, so the winner may be a label nobody voted for: look its votes up with
+  `labels_under`, never by key.
+  Labels carry genus and species since 2026-12-11 (`species_label`,
+  `mammalia_carnivora_canidae_canis_latrans`); clips from before stop at the
+  family and keep that name until they are reanalysed. Whether two sightings
+  are the same animal is still asked at the family (`family_label`,
+  `FAMILY_RANK`), because SpeciesNet wavers between a dog and a coyote from
+  frame to frame: track merging, the repeat-alert timer (`same_animal` in
+  `notification.py`: a family and a species in it share a wait, two species do
+  not) and the archive's filters (a clip's `species_group`, "Deer" for a
+  White-tailed Deer).
+  Names come from `SPECIES_MAP` first, then `data/species_names.tsv`, which
+  `scripts/build_species_names.py` writes from the model's own label list.
+  What people type is matched on an animal's own names (`species_matches`):
+  add everyday words to `_ALSO_CALLED` only if they fit every animal under the
+  taxon, since an ignore list that names one deletes the clip. Its colour in
+  the app goes by the display name (`SPECIES_RULES` in `core/format.js`).
   `TrackInfo`, `ObjectTracker` and the post-processor all rank through these;
   never add a keyword list of families or orders, an unlisted family then
   scores differently from a listed one at the same level.

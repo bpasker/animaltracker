@@ -13,7 +13,9 @@ from typing import Dict, List, Optional, Sequence
 import requests
 
 from .config import MAX_COOLDOWN_MINUTES, NotificationSettings, PushoverDestination
-from .species_names import get_common_name, species_match_depth, species_rank, species_words
+from .species_names import (
+    FAMILY_RANK, family_label, get_common_name, species_match_depth, species_rank, species_words,
+)
 
 LOGGER = logging.getLogger(__name__)
 PUSHOVER_ENDPOINT = "https://api.pushover.net/1/messages.json"
@@ -42,10 +44,36 @@ class Cooldown:
 
     ``animal`` keys the camera's timer: the species_cooldowns entry that
     matched, or else the common name, as lowercase words. A settings entry
-    named "squirrel" and the common name "Squirrel" share one timer.
+    named "squirrel" and the common name "Squirrel" share one timer. An animal
+    named more closely than its family carries the family in front ("dog canid
+    > coyote"), which is what ``same_animal`` goes by.
     """
     animal: str
     minutes: float
+
+
+# Between the family and the species in a timer's key.
+_WITHIN = " > "
+
+
+def _timer_key(species: str) -> str:
+    """The key of the camera's timer for a clip named ``species``."""
+    family = " ".join(species_words(get_common_name(family_label(species))))
+    own = " ".join(species_words(get_common_name(species)))
+    if species_rank(species) <= FAMILY_RANK + 1 or own == family:
+        return family if species_rank(species) >= FAMILY_RANK else own
+    return f"{family}{_WITHIN}{own}"
+
+
+def same_animal(one: str, other: str) -> bool:
+    """Whether two timer keys can be the same animal as far as the names tell.
+
+    SpeciesNet names the deer of one visit "White-tailed Deer" and that of the
+    next "Deer", so a family and a species in it share their wait; two species
+    of one family do not: a dog walked past at noon says nothing about the
+    coyote an hour later.
+    """
+    return one == other or one.startswith(other + _WITHIN) or other.startswith(one + _WITHIN)
 
 
 def cooldown_for(settings: NotificationSettings, species: str) -> Cooldown:
@@ -71,8 +99,7 @@ def cooldown_for(settings: NotificationSettings, species: str) -> Cooldown:
     if best is not None:
         return Cooldown(" ".join(species_words(best.species)), float(best.minutes))
     main = max(parts, key=species_rank)
-    return Cooldown(" ".join(species_words(get_common_name(main))),
-                    float(getattr(settings, "cooldown_minutes", 0.0) or 0.0))
+    return Cooldown(_timer_key(main), float(getattr(settings, "cooldown_minutes", 0.0) or 0.0))
 
 
 @dataclass(frozen=True)
@@ -83,6 +110,7 @@ class Claim:
     animal: str
     last: Optional[float]      # the alert time that held this one back, or the latest before it
     stamped: Optional[float]   # what the claim wrote (None when held back)
+    held_by: str = ""          # the name the alert that held it back went out under
 
 
 # How long a claim waits for an alert still being sent for the same animal
@@ -159,9 +187,9 @@ class AlertTimes:
               wait_s: float = PENDING_WAIT_S) -> Claim:
         """Take the alert for ``animal`` on ``camera_id`` for an event that started ``at``.
 
-        Allowed unless the camera alerted for this animal less than
-        ``minutes`` before or after ``at`` (an analysis can finish out of
-        order). An allowed claim writes its time at once, before the alert
+        Allowed unless the camera alerted for this animal (``same_animal``)
+        less than ``minutes`` before or after ``at`` (an analysis can finish
+        out of order). An allowed claim writes its time at once, before the alert
         is sent, so two analyses finishing together cannot both go out;
         ``settle`` confirms it once the alert reached someone and
         ``release`` takes it back when it reached nobody. A claim held back
@@ -172,22 +200,22 @@ class AlertTimes:
         deadline = time.monotonic() + max(0.0, wait_s)
         with self._cond:
             while True:
-                times = self._times.setdefault(camera_id, {}).setdefault(animal, [])
-                blocking = [t for t in times if minutes > 0 and abs(at - t) < minutes * 60]
+                animals = self._times.setdefault(camera_id, {})
+                alerts = [(name, t) for name, ts in animals.items() if same_animal(name, animal) for t in ts]
+                blocking = [(name, t) for name, t in alerts if minutes > 0 and abs(at - t) < minutes * 60]
                 if not blocking:
-                    last = max(times) if times else None
+                    last = max((t for _, t in alerts), default=None)
+                    times = animals.setdefault(animal, [])
                     times.append(at)
                     times.sort()
                     self._pending.add((camera_id, animal, at))
                     self._save_locked()
                     return Claim(True, camera_id, animal, last, at)
                 remaining = deadline - time.monotonic()
-                if (any((camera_id, animal, t) not in self._pending for t in blocking)
+                if (any((camera_id, name, t) not in self._pending for name, t in blocking)
                         or remaining <= 0):
-                    if not times:
-                        self._times[camera_id].pop(animal, None)
-                    nearest = min(blocking, key=lambda t: abs(at - t))
-                    return Claim(False, camera_id, animal, nearest, None)
+                    held_by, nearest = min(blocking, key=lambda alert: abs(at - alert[1]))
+                    return Claim(False, camera_id, animal, nearest, None, held_by.split(_WITHIN)[-1])
                 self._cond.wait(remaining)
 
     def settle(self, claim: Claim) -> None:
@@ -310,7 +338,7 @@ class PushoverNotifier:
             LOGGER.info(
                 "Holding back the %s alert from %s: its last %s alert was %.0f min from this one "
                 "and the cooldown is %g min. The clip is kept.",
-                common_name, ctx.camera_id, rule.animal,
+                common_name, ctx.camera_id, claim.held_by,
                 abs(ctx.event_started_at - claim.last) / 60, rule.minutes,
             )
             return 0

@@ -243,6 +243,7 @@ function normaliseDayClip(raw, date) {
     camera: raw.camera,
     species: raw.species,
     raw_species: raw.raw_species,
+    species_group: raw.species_group || null,
     date: date,
     time: date + 'T' + (raw.time || '00:00:00'),
     size_mb: raw.size_mb,
@@ -813,7 +814,9 @@ function renderCount() {
     : plural(total, 'clip') + (total > shown ? ' · ' + shown + ' loaded' : '');
   S.els.count.textContent = text;
 
-  var speciesCount = (S.universe.species || []).length;
+  /* A family listed beside its own species ("Deer", "White-tailed Deer") is
+     not one more animal. */
+  var speciesCount = (S.universe.species || []).filter(function (f) { return !f.group; }).length;
   store.setChrome({
     title: 'Recordings',
     subtitle: S.loading && !shown ? 'Loading…' : joinMeta(
@@ -2201,7 +2204,9 @@ function loadDay(date, quiet) {
   var f = S.filters;
   var q = {};
   /* The server matches one value per key and species as a substring, so a
-     multi-select is narrowed here rather than half-applied there. */
+     multi-select is narrowed here rather than half-applied there. A clip
+     carries its family's name as species_group when its own is closer, and
+     the family's chip finds it, as in /api/recordings. */
   if (f.cameras.length === 1 && !f.locations.length) q.camera = f.cameras[0];
   if (f.species.length === 1) q.species = f.species[0];
 
@@ -2212,10 +2217,12 @@ function loadDay(date, quiet) {
        Deer and opening a day showed everything. */
     clips = clips.filter(function (c) {
       if (!inScope(f, c.camera)) return false;
-      if (f.species.length && f.species.indexOf(c.species) < 0) return false;
+      if (f.species.length && f.species.indexOf(c.species) < 0 &&
+          f.species.indexOf(c.species_group) < 0) return false;
       if (f.q) {
         var meta = camMeta(c.camera);
-        var hay = [c.species, c.camera, c.filename, meta.name, meta.location].join(' ').toLowerCase();
+        var hay = [c.species, c.camera, c.filename, meta.name, meta.location, c.species_group]
+          .join(' ').toLowerCase();
         if (hay.indexOf(f.q.toLowerCase()) < 0) return false;
       }
       return true;

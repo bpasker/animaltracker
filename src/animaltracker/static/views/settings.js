@@ -286,7 +286,7 @@ var GENERAL_SECTIONS = [
       ] },
       { id: 'exclusions', legend: 'Global exclusions', fields: [
         { key: 'exclusion_list', kind: 'species',
-          label: 'Never alert for these species', hint: 'Applies to every camera, on top of its own exclude list. Their clips are deleted, not kept; to keep the clips and hear about them less, use Repeat alerts. The analysis names an animal by its family at best, so "dog" covers coyotes and foxes, while "coyote" or "fox" has no effect.',
+          label: 'Never alert for these species', hint: 'Applies to every camera, on top of its own exclude list. Their clips are deleted, not kept; to keep the clips and hear about them less, use Repeat alerts. "Coyote" deletes coyotes only; "dog" deletes dogs and the clips the analysis could only call "Dog/Canid".',
           emptyMeans: 'No global exclusions — every species alerts.' }
       ] },
       { id: 'secrets', legend: 'Secrets', custom: 'secrets', fields: [] }
@@ -457,11 +457,11 @@ var CAMERA_GROUPS = [
   { id: 'species', legend: 'Species filters', fields: [
     { key: 'include_species', kind: 'species',
       label: 'Alert only for these species',
-      hint: 'Applied once a clip has been analysed, and by family: picking "coyote" alerts on anything in the dog family, foxes and dogs included. A clip of something else is kept but sends no alert. A clip the analysis could not name still alerts.',
+      hint: 'Applied once a clip has been analysed. Picking "coyote" alerts for coyotes, and for a clip the analysis could not name closely enough to rule one out ("Dog/Canid", "Animal"). A clip of something else, a dog included, is kept but sends no alert.',
       emptyMeans: 'Nothing selected — every species alerts.' },
     { key: 'exclude_species', kind: 'species', recent: true,
       label: 'Always ignore these species',
-      hint: 'A clip the analysis names as one of these is deleted and sends no alert. It names an animal by its family at best, and a name narrower than that has no effect: a coyote, a fox and a dog all come out as "Dog/Canid", so "dog" deletes all three and "coyote" or "fox" deletes nothing. In the same way "bird" works and "turkey" or "duck" does not. Recent detections on this camera come first, with their clip counts.',
+      hint: 'A clip the analysis names as one of these is deleted and sends no alert. "Coyote" deletes coyotes only. "Dog" deletes dogs and the clips the analysis could only call "Dog/Canid", which may be a coyote or a fox. A chip that says "family" deletes every animal in that family. Recent detections on this camera come first, with their clip counts.',
       emptyMeans: 'Nothing excluded on this camera.' }
   ] },
   { id: 'notify', legend: 'Notifications', fields: [
@@ -582,6 +582,14 @@ function sameValue(spec, a, b) {
 function titleCase(s) {
   var str = String(s || '');
   return str.charAt(0).toUpperCase() + str.slice(1);
+}
+
+/* What a name on a species list covers. The lists keep taxa in words
+   ("mammalia rodentia sciuridae"), which the server translates: "Squirrel
+   family" takes in every squirrel, "Fox Squirrel" the one species. */
+function speciesLabel(name) {
+  var names = (S && S.speciesNames) || {};
+  return Object.prototype.hasOwnProperty.call(names, name) ? names[name] : titleCase(name);
 }
 
 function plural(n, one, many) { return n === 1 ? one : (many || one + 's'); }
@@ -1865,7 +1873,7 @@ function speciesField(o) {
       var visible = [];
       for (var i = 0; i < grp.items.length; i++) {
         var it = grp.items[i];
-        if (filter && it.name.toLowerCase().indexOf(filter) < 0) continue;
+        if (filter && (it.name + ' ' + speciesLabel(it.name)).toLowerCase().indexOf(filter) < 0) continue;
         visible.push(it);
       }
       shown += visible.length;
@@ -1874,7 +1882,7 @@ function speciesField(o) {
         key: function (item) { return item.name.toLowerCase(); },
         create: function (item) {
           return h('button.chip', {
-            type: 'button', 'class': speciesClass(item.name), dataset: { species: item.name }
+            type: 'button', 'class': speciesClass(speciesLabel(item.name)), dataset: { species: item.name }
           },
             h('span.chip__dot', { 'aria-hidden': 'true' }),
             h('span.chip__label'),
@@ -1883,10 +1891,10 @@ function speciesField(o) {
         },
         update: function (node, item) {
           var labelNode = node.querySelector('.chip__label');
-          if (labelNode) labelNode.textContent = titleCase(item.name);
+          if (labelNode) labelNode.textContent = speciesLabel(item.name);
           var on_ = !!set[item.name.toLowerCase()];
           node.setAttribute('aria-pressed', on_ ? 'true' : 'false');
-          node.setAttribute('aria-label', titleCase(item.name) + (on_ ? ' — in list' : ' — not in list'));
+          node.setAttribute('aria-label', speciesLabel(item.name) + (on_ ? ' — in list' : ' — not in list'));
         }
       });
     }
@@ -4116,6 +4124,7 @@ function applyServerMeta(raw) {
   S.unapplied = raw && raw.unapplied ? raw.unapplied : { count: 0, keys: [] };
   S.configPath = raw && raw.config_path ? String(raw.config_path) : '';
   S.backupDir = raw && raw.backup_dir ? String(raw.backup_dir) : '';
+  S.speciesNames = raw && raw.species_names && typeof raw.species_names === 'object' ? raw.species_names : {};
 }
 
 /* The form is on the page, not the skeleton or a load error in its place. */

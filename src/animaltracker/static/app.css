@@ -2002,8 +2002,14 @@ code,.code{
   line-height:var(--lh-snug);
   padding-inline:var(--s-1);
 }
+/* Three lines at most: beside a clip's buttons the column is one word wide,
+   and its camera, date and size ran to nine lines, half a phone's screen. The
+   page below gives them in full. */
 .topbar__title small{
-  display:block;
+  display:-webkit-box;
+  -webkit-box-orient:vertical;
+  -webkit-line-clamp:3;
+  overflow:hidden;
   font-size:var(--t-micro);
   font-weight:var(--w-regular);
   letter-spacing:var(--ls-normal);

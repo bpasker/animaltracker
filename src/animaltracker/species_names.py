@@ -4,8 +4,17 @@ This module provides human-readable common names for species detected by Species
 The mapping is hierarchical - it checks for full matches first, then partial matches.
 """
 
-from typing import Dict, List, Mapping, Optional, Tuple
+from functools import lru_cache
+from pathlib import Path
+from typing import Dict, FrozenSet, Iterable, List, Mapping, Optional, Tuple
+import logging
 import re
+
+LOGGER = logging.getLogger(__name__)
+
+# ``<label>\t<common name>`` for every species SpeciesNet can name. Written by
+# scripts/build_species_names.py; corrections belong in SPECIES_MAP below.
+COMMON_NAMES_FILE = Path(__file__).resolve().parent / "data" / "species_names.tsv"
 
 # Labels SpeciesNet emits for things that are not wildlife. They are never a
 # clip's species, but they are real observations: the post-processor keeps
@@ -16,8 +25,11 @@ NON_ANIMAL_LABELS = frozenset({"person", "human", "vehicle"})
 # --- How specific a label is, and which labels agree -------------------------
 #
 # The detector names an animal by the taxonomy levels SpeciesNet was sure of,
-# joined with "_": class, order, family ("mammalia_carnivora_canidae"). A
-# rollup stops early and ends with its common name instead
+# joined with "_": class, order, family, genus, species
+# ("mammalia_carnivora_canidae_canis_latrans"). It stops at the family
+# ("mammalia_carnivora_canidae") or the genus when SpeciesNet did; clips from
+# before 2026-12-11 all stop at the family, because the rest was cut off. A
+# rollup above the family ends with its common name instead
 # ("mammalia_carnivora_carnivorous mammal", "mammalia_mammal", "bird"), and
 # "animal" names no taxon at all. How specific a label is, and whether two
 # labels agree, follow from that path alone. Every consumer ranks labels
@@ -43,6 +55,45 @@ _CLASS_TOKENS = {
 
 # Every zoological family name ends this way (ICZN), and no common name does.
 _FAMILY_SUFFIX = "idae"
+
+# ``species_rank`` of a family. Everything that asks "is this the same animal?"
+# (stitching tracks, the repeat-alert timer, the archive's filters) asks it at
+# this level: SpeciesNet wavers between a dog and a coyote from one frame to
+# the next far more than between a dog and a cat.
+FAMILY_RANK = 3
+
+
+def species_label(class_: str, order: str = "", family: str = "", genus: str = "", species: str = "") -> str:
+    """The label for a taxon SpeciesNet named down to its genus or species.
+
+    ``("mammalia", "carnivora", "canidae", "canis", "lupus dingo")`` is
+    ``"mammalia_carnivora_canidae_canis_lupus_dingo"``: one lowercase token a
+    level, a subspecies one level further down, and the class under the name
+    every other label uses ("bird", not "aves").
+    """
+    classes = {"aves": "bird", "reptilia": "reptile", "amphibia": "amphibian"}
+    class_ = class_.strip().lower()
+    levels = [classes.get(class_, class_), order, family, genus, species]
+    return "_".join(token for level in levels
+                    for token in re.split(r"[^\w]+|_", level.strip().lower()) if token)
+
+
+def family_label(species: str) -> str:
+    """``species`` cut off at its family: the coyote's label becomes the dog family's.
+
+    A label that names no family is returned as it is, and one that joins
+    several animals with "+" is cut part by part.
+    """
+    parts: List[str] = []
+    for part in (species or "").split("+"):
+        tokens = part.split("_")
+        for i, token in enumerate(tokens):
+            if token.strip().lower().endswith(_FAMILY_SUFFIX):
+                part = "_".join(tokens[:i + 1])
+                break
+        if part not in parts:
+            parts.append(part)
+    return "+".join(parts)
 
 
 def species_lineage(species: str) -> Tuple[str, ...]:
@@ -90,7 +141,7 @@ def species_lineage(species: str) -> Tuple[str, ...]:
     # Family, or the order rollup's common name ("..._rodentia_rodent").
     if len(rest) > 1 and rest[1].endswith(_FAMILY_SUFFIX):
         lineage.append(rest[1])
-        lineage.extend(rest[2:])  # genus, species: not produced today
+        lineage.extend(rest[2:])  # genus, species, subspecies
     return tuple(lineage)
 
 
@@ -103,9 +154,17 @@ def species_rank(species: str) -> int:
     lineage = species_lineage(species)
     if not lineage:
         return 0
-    if len(lineage) < 3 and lineage[-1].endswith(_FAMILY_SUFFIX):
-        return 3  # a family named without its class or order
+    if len(lineage) < FAMILY_RANK and lineage[-1].endswith(_FAMILY_SUFFIX):
+        return FAMILY_RANK  # a family named without its class or order
     return len(lineage)
+
+
+# What it takes to name an animal more closely than its family: this many
+# votes, this share of the votes that went below the family at all, and this
+# share of everything the family got.
+SPECIES_MIN_VOTES = 2
+SPECIES_MIN_SHARE = 2 / 3
+SPECIES_MIN_PRESENCE = 1 / 10
 
 
 def pick_species_by_lineage(votes: Mapping[str, Tuple[float, float]]) -> str:
@@ -124,12 +183,25 @@ def pick_species_by_lineage(votes: Mapping[str, Tuple[float, float]]) -> str:
       frame, and forty dog frames beat one turkey frame, whatever the
       confidence of the stray.
 
+    Below the family the bar is higher, because that is where SpeciesNet
+    wavers and where a name matters most ("Coyote" in an alert, or on an
+    ignore list that deletes the clip). A genus or species needs
+    ``SPECIES_MIN_VOTES`` votes, ``SPECIES_MIN_SHARE`` of the votes that went
+    below the family and ``SPECIES_MIN_PRESENCE`` of all the family's: two
+    "wolf" frames among thirty "canidae" frames are a canid, five dog frames
+    against four coyote frames are a canid too, and four sure dog frames are
+    a dog although the twenty "canidae" frames beside them, further from the
+    camera, left it open. The label returned may then be one nobody voted
+    for, the family the votes have in common (``labels_under`` finds who
+    voted for it).
+
     Returns ``""`` for no votes. Exact ties go to the label seen first.
     """
     if not votes:
         return ""
     lineages: Dict[str, Tuple[str, ...]] = {label: species_lineage(label) for label in votes}
     prefix: Tuple[str, ...] = ()
+    family_votes: Optional[float] = None    # set once the walk reaches a family
     while True:
         depth = len(prefix)
         branches: Dict[str, List[float]] = {}
@@ -143,9 +215,31 @@ def pick_species_by_lineage(votes: Mapping[str, Tuple[float, float]]) -> str:
         if not branches:
             break
         best = max(branches, key=lambda token: (branches[token][0], branches[token][1]))
+        if any(token.endswith(_FAMILY_SUFFIX) for token in prefix):
+            count = branches[best][0]
+            named = sum(branch[0] for branch in branches.values())
+            if family_votes is None:
+                family_votes = sum(votes[label][0] for label, lineage in lineages.items()
+                                   if lineage[:len(prefix)] == prefix)
+            if (count < SPECIES_MIN_VOTES or count < SPECIES_MIN_SHARE * named
+                    or count < SPECIES_MIN_PRESENCE * family_votes):
+                break
         prefix = prefix + (best,)
     at_node = [label for label, lineage in lineages.items() if lineage == prefix]
-    return max(at_node, key=lambda label: (votes[label][0], votes[label][1]))
+    if at_node:
+        return max(at_node, key=lambda label: (votes[label][0], votes[label][1]))
+    # Stopped at a family or genus that only its own species were voted for.
+    # Such a label has one token a level, so it can be cut at any of them.
+    below = next(label for label, lineage in lineages.items() if lineage[:len(prefix)] == prefix)
+    tokens = [t.strip() for t in below.split("+", 1)[0].split("_") if t.strip()]
+    return "_".join(tokens[:len(prefix)])
+
+
+def labels_under(label: str, labels: Iterable[str]) -> List[str]:
+    """Those of ``labels`` that name ``label`` itself or something below it."""
+    prefix = species_lineage(label)
+    return [other for other in labels
+            if other == label or (prefix and species_lineage(other)[:len(prefix)] == prefix)]
 
 
 # Mapping from technical names to common names
@@ -202,6 +296,14 @@ SPECIES_MAP = {
     "bird_accipitriformes_accipitridae": "Hawk/Eagle",
     "bird_accipitriformes_accipitridae_buteo_jamaicensis": "Red-tailed Hawk",
     "bird_accipitriformes_accipitridae_accipiter_cooperii": "Cooper's Hawk",
+    "bird_accipitriformes_accipitridae_buteo_lagopus": "Rough-legged Hawk",
+    "bird_accipitriformes_accipitridae_circus_cyaneus": "Northern Harrier",
+
+    # Ducks
+    "bird_anseriformes_anatidae_mergus_merganser": "Common Merganser",
+
+    # Gulls
+    "bird_charadriiformes_laridae_larus_argentatus": "Herring Gull",
     
     # Owls
     "bird_strigiformes_strigidae": "Owl",
@@ -239,11 +341,13 @@ SPECIES_MAP = {
     "mammalia_carnivora_felidae": "Cat",
     "mammalia_carnivora_felidae_felis_catus": "Domestic Cat",
     "mammalia_carnivora_felidae_lynx_rufus": "Bobcat",
+    "mammalia_carnivora_felidae_puma_concolor": "Mountain Lion (Cougar)",
     
     # Dogs/Canids
     "mammalia_carnivora_canidae": "Dog/Canid",
     "mammalia_carnivora_canidae_canis_familiaris": "Domestic Dog",
     "mammalia_carnivora_canidae_canis_latrans": "Coyote",
+    "mammalia_carnivora_canidae_canis_lupus": "Gray Wolf",
     "mammalia_carnivora_canidae_vulpes_vulpes": "Red Fox",
     "mammalia_carnivora_canidae_urocyon_cinereoargenteus": "Gray Fox",
     
@@ -282,6 +386,9 @@ SPECIES_MAP = {
     "mammalia_rodentia_sciuridae_sciurus_niger": "Fox Squirrel",
     "mammalia_rodentia_sciuridae_tamias_striatus": "Eastern Chipmunk",
     "mammalia_rodentia_sciuridae_tamias": "Chipmunk",
+    "mammalia_rodentia_sciuridae_glaucomys_volans": "Southern Flying Squirrel",
+    "mammalia_rodentia_sciuridae_glaucomys_sabrinus": "Northern Flying Squirrel",
+    "mammalia_rodentia_sciuridae_glaucomys": "Flying Squirrel",
     
     # Generic rodent (order level)
     "mammalia_rodentia_rodent": "Rodent",
@@ -295,6 +402,15 @@ SPECIES_MAP = {
     # Opossums
     "mammalia_didelphimorphia_didelphidae": "Opossum",
     "mammalia_didelphimorphia_didelphidae_didelphis_virginiana": "Virginia Opossum",
+    # SpeciesNet allows its Central American cousin in the northern states,
+    # where only the Virginia opossum lives: say no more than is known.
+    "mammalia_didelphimorphia_didelphidae_didelphis_marsupialis": "Opossum",
+
+    # Weasels
+    "mammalia_carnivora_mustelidae_mustela_erminea": "Ermine (Short-tailed Weasel)",
+
+    # Mice
+    "mammalia_rodentia_cricetidae_peromyscus_maniculatus": "Deer Mouse",
     
     # Armadillos
     "mammalia_cingulata_dasypodidae": "Armadillo",
@@ -354,6 +470,22 @@ PARTIAL_PATTERNS = [
 ]
 
 
+@lru_cache(maxsize=1)
+def _common_names() -> Dict[str, str]:
+    """``COMMON_NAMES_FILE`` as a dict. A missing file costs the closer names only."""
+    try:
+        lines = COMMON_NAMES_FILE.read_text(encoding="utf-8").splitlines()
+    except OSError as err:
+        LOGGER.warning("No species names from %s (%s); species show under their family's name",
+                       COMMON_NAMES_FILE, err)
+        return {}
+    return dict(line.split("\t", 1) for line in lines if "\t" in line)
+
+
+# The class as SPECIES_MAP spells it, for the spellings a label may use.
+_MAP_CLASSES = {"reptile": "reptilia", "amphibian": "amphibia", "aves": "bird"}
+
+
 def get_common_name(species: str) -> str:
     """Get the common name for a species.
     
@@ -369,12 +501,16 @@ def get_common_name(species: str) -> str:
     # Normalize the input
     normalized = species.lower().replace(" ", "_").replace("-", "_")
     
-    # Try exact match first
+    # Try exact match first, then the model's own name for the species
     if normalized in SPECIES_MAP:
         return SPECIES_MAP[normalized]
+    if normalized in _common_names():
+        return _common_names()[normalized]
     
     # Try progressively shorter prefixes (most specific to least)
     parts = normalized.split("_")
+    if len(parts) > 1:
+        parts[0] = _MAP_CLASSES.get(parts[0], parts[0])
     for i in range(len(parts), 0, -1):
         prefix = "_".join(parts[:i])
         if prefix in SPECIES_MAP:
@@ -413,13 +549,65 @@ def species_matches(species: str, name: str) -> bool:
     squirrel" are an Eastern Gray Squirrel, "dog" is "Dog/Canid", "raccoon"
     is "Raccoon Family". The end, because that word says what the animal is:
     "fox" is a Red Fox but not a Fox Squirrel. Whole words only: "cat" is
-    not "Bobcat".
+    not "Bobcat". Where the name does not say it, ``_ALSO_CALLED`` does:
+    "rabbit" is an Eastern Cottontail.
+
+    The label's own names only, never its family's: the dog family is called
+    "Dog/Canid", and a coyote is still no "dog".
     """
     return species_match_depth(species, name) > 0
 
 
 # How specific a match by common name is: below any taxonomy level.
 _COMMON_NAME_DEPTH = 100
+
+# What people call the animals of a family, genus or order whose own names do
+# not say it: an Eastern Cottontail is a rabbit, a Mallard a duck, a Northern
+# Flicker a woodpecker. Only words that fit every animal under the taxon
+# belong here, because an ignore list that names one deletes the clip: not
+# "squirrel" for a chipmunk, "dog" for a coyote or "cat" for a bobcat.
+_ALSO_CALLED: Dict[str, Tuple[str, ...]] = {
+    # Mammals
+    "leporidae": ("rabbit",),
+    "marmota": ("groundhog", "woodchuck"),
+    "peromyscus": ("mouse",),
+    "neotoma": ("rat",),
+    "bos": ("cow",),
+    "sus": ("pig", "hog"),
+    "antilocapra": ("antelope",),
+    "tayassuidae": ("javelina", "peccary"),
+    "chiroptera": ("bat",),
+    # Birds
+    "picidae": ("woodpecker",),
+    "columbidae": ("dove", "pigeon"),
+    "odontophoridae": ("quail",),
+    "accipiter": ("hawk",),
+    "buteo": ("hawk",),
+    "circus": ("hawk",),
+    "falco": ("falcon",),
+    **{genus: ("duck",) for genus in (
+        "aix", "anas", "aythya", "bucephala", "cairina", "dendrocygna", "lophodytes",
+        "mareca", "mergus", "spatula")},
+    # Reptiles and amphibians
+    "testudines": ("turtle", "tortoise"),
+    **{family: ("snake",) for family in (
+        "boidae", "colubridae", "elapidae", "natricidae", "pythonidae", "viperidae")},
+    **{family: ("lizard",) for family in (
+        "agamidae", "dactyloidae", "gekkonidae", "helodermatidae", "iguanidae", "lacertidae",
+        "phrynosomatidae", "scincidae", "teiidae", "tropiduridae", "varanidae")},
+    "anura": ("frog",),
+}
+
+# Animals whose name ends in the word for another one.
+_NOT_CALLED: Dict[str, str] = {
+    "cynomys": "dog",           # prairie dogs
+    "nyctereutes": "dog",       # the raccoon dog
+    "aplodontiidae": "beaver",  # the mountain beaver
+}
+
+# Genera whose name is also the everyday name of one animal in them. Someone
+# who picks "lynx" means the lynx, not the bobcat (Lynx rufus) beside it.
+AMBIGUOUS_GENERA: FrozenSet[str] = frozenset({"lynx"})
 
 
 def species_match_depth(species: str, name: str) -> int:
@@ -440,8 +628,14 @@ def species_match_depth(species: str, name: str) -> int:
     if len(want) == 1:
         lineage = species_lineage(species)
         token = _CLASS_TOKENS.get(want[0], want[0])
-        if token in lineage:
+        if token in lineage and token not in AMBIGUOUS_GENERA:
             return lineage.index(token) + 1
+    taxa = species_lineage(species)
+    if len(want) == 1:
+        if any(_NOT_CALLED.get(token) == want[0] for token in taxa):
+            return 0
+        if any(want[0] in _ALSO_CALLED.get(token, ()) for token in taxa):
+            return _COMMON_NAME_DEPTH
     if any(words[-len(want):] == want
            for words in _name_alternatives(get_common_name(species))):
         return _COMMON_NAME_DEPTH
@@ -480,26 +674,35 @@ _ANIMALS_IN_GROUP = {
 }
 
 
+@lru_cache(maxsize=256)
+def _branches_named(name: str) -> FrozenSet[Tuple[str, ...]]:
+    """The lineages of every animal a person could mean by ``name``."""
+    words = species_words(name)
+    branches = {species_lineage(label) for label in (*SPECIES_MAP, *_common_names())
+                if species_matches(label, name)}
+    branches.update(species_lineage(group) for group, animals in _ANIMALS_IN_GROUP.items()
+                    if any(words[-len(a.split()):] == a.split() for a in animals))
+    named = species_lineage("_".join(words))        # a taxon, as the settings store it
+    if named and named[0] in _CLASS_TOKENS.values():
+        branches.add(named)
+    return frozenset(branches)
+
+
 def species_could_include(species: str, name: str) -> bool:
     """Whether a label leaves room for the animal a person named.
 
-    Labels stop at the family, or short of it: "canidae" could be the coyote
-    someone asked for, "mammalia" a deer and "animal" anything, but "bird"
-    could not be a deer. A name nothing here knows gets the benefit of the
-    doubt against any label above family level.
+    The analysis may only have got as far as the family, or short of it:
+    "canidae" could be the coyote someone asked for, "mammalia" a deer and
+    "animal" anything, but "bird" could not be a deer, nor a clip named for
+    the dog a coyote. A name nothing here knows gets the benefit of the doubt
+    against any label above family level.
     """
     lineage = species_lineage(species)
     if not lineage:
         return True
-    words = species_words(name)
-    branches = [species_lineage(label) for label in SPECIES_MAP if species_matches(label, name)]
-    branches += [species_lineage(group) for group, animals in _ANIMALS_IN_GROUP.items()
-                 if any(words[-len(a.split()):] == a.split() for a in animals)]
-    named = species_lineage("_".join(words))        # a taxon, as the settings store it
-    if named and named[0] in _CLASS_TOKENS.values():
-        branches.append(named)
+    branches = _branches_named(name)
     if not branches:
-        return species_rank(species) < 3
+        return species_rank(species) < FAMILY_RANK
     return any(branch[:len(lineage)] == lineage for branch in branches)
 
 
@@ -518,6 +721,27 @@ def _name_alternatives(common_name: str) -> List[List[str]]:
         if words:
             names.append(words)
     return names
+
+
+def taxon_display_name(taxon: str) -> str:
+    """What a taxon on a species list covers, for the settings page.
+
+    The lists store taxa in words ("mammalia rodentia sciuridae"), and how far
+    down one goes decides what it takes with it: "Squirrel family" is every
+    squirrel, chipmunk and groundhog, "Fox Squirrel" that one species.
+    """
+    label = "_".join(species_words(taxon))
+    name = get_common_name(label)
+    rank = species_rank(label)
+    if rank < FAMILY_RANK:
+        return name
+    if rank > FAMILY_RANK:
+        if label in SPECIES_MAP or label in _common_names():
+            return name
+        return f"{species_lineage(label)[-1].title()} (genus)" if rank == FAMILY_RANK + 1 else name
+    if label not in SPECIES_MAP:     # the name is a broader group's
+        name = species_lineage(label)[-1].title()
+    return name if name.lower().endswith("family") else f"{name} family"
 
 
 def format_species_display(species: str, include_scientific: bool = False) -> str:
@@ -552,6 +776,7 @@ def add_custom_mapping(technical_name: str, common_name: str) -> None:
     """
     normalized = technical_name.lower().replace(" ", "_").replace("-", "_")
     SPECIES_MAP[normalized] = common_name
+    _branches_named.cache_clear()
 
 
 def get_species_icon(species: str) -> str:
@@ -571,6 +796,17 @@ def get_species_icon(species: str) -> str:
     # Check for birds
     if normalized.startswith("bird") or "aves" in normalized:
         return "🐦"
+    
+    # Check for reptiles and amphibians. Before the mammals, whose words
+    # ("cat") turn up inside the Latin names of others ("catenifer").
+    if normalized.startswith("reptil") or "squamata" in normalized:
+        if "colubridae" in normalized or "viperidae" in normalized or "snake" in normalized:
+            return "🐍"
+        if "testudines" in normalized or "turtle" in normalized:
+            return "🐢"
+        return "🦎"
+    if "amphibia" in normalized or "frog" in normalized or "toad" in normalized:
+        return "🐸"
     
     # Check for specific mammal types
     if "felidae" in normalized or "cat" in normalized:
@@ -595,18 +831,6 @@ def get_species_icon(species: str) -> str:
         return "🐄"
     if "rodentia" in normalized:
         return "🐭"
-    
-    # Check for reptiles
-    if normalized.startswith("reptilia") or "squamata" in normalized:
-        if "colubridae" in normalized or "viperidae" in normalized or "snake" in normalized:
-            return "🐍"
-        if "testudines" in normalized or "turtle" in normalized:
-            return "🐢"
-        return "🦎"
-    
-    # Check for amphibians
-    if "amphibia" in normalized or "frog" in normalized or "toad" in normalized:
-        return "🐸"
     
     # Check for humans/primates
     if "primates" in normalized or "human" in normalized or "person" in normalized:

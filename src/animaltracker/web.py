@@ -8,12 +8,12 @@ import json
 import re
 import numpy as np
 from aiohttp import web
-from typing import Dict, TYPE_CHECKING
+from typing import Dict, Optional, TYPE_CHECKING
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 from urllib.parse import quote, urlsplit
 
-from .species_names import get_common_name, get_species_icon
+from .species_names import family_label, get_common_name, get_species_icon, species_rank
 from .analysis_recovery import has_analysis_sidecar, is_unclassified_clip
 from . import configstore
 
@@ -87,13 +87,15 @@ def primary_thumbnail(clip: dict):
 
     Thumbnails are one per track, in track order, and the first track is often
     a generic "Animal" fragment or a different visitor. Prefer the first track
-    that was classified as the clip's own species; fall back to the first.
+    that was classified as the clip's own species, then (for a clip named for
+    a family) one named for a species in it; fall back to the first.
     """
     thumbs = clip.get('thumbnails') or []
     species = clip.get('species')
-    for thumb in thumbs:
-        if thumb.get('species') == species and thumb.get('url'):
-            return thumb['url']
+    for level in ('species', 'species_group'):
+        for thumb in thumbs:
+            if thumb.get(level) == species and thumb.get('url'):
+                return thumb['url']
     return thumbs[0].get('url') if thumbs else None
 
 def _get_timezone(configured_tz: str = None):
@@ -1375,6 +1377,7 @@ class WebServer:
                 unfinished = is_unclassified_clip(clip_file) and not has_analysis_sidecar(clip_file)
 
                 when = clip_start_time(clip_file, stat)
+                group = self._species_group(species_display, clip_file.name)
                 clips.append({
                     'path': str(rel_path),
                     'camera': cam_dir.name,
@@ -1386,6 +1389,7 @@ class WebServer:
                     'raw_species': raw_species,
                     'thumbnails': thumbnails,
                     'unfinished': unfinished,
+                    **({'species_group': group} if group else {}),
                 })
 
         # Sort by time descending
@@ -1543,8 +1547,9 @@ class WebServer:
                 raw_species = re.sub(r'_\d+$', '', raw_species)
 
             species = get_common_name(raw_species)
+            group = get_common_name(family_label(raw_species))
         else:
-            species = "Unknown"
+            species = group = "Unknown"
 
         rel_path = thumb_file.relative_to(clips_dir)
         thumb_data = {
@@ -1552,9 +1557,27 @@ class WebServer:
             'species': species,
             'url': f"/clips/{rel_path}"
         }
+        if group != species:
+            thumb_data['species_group'] = group
         if track_index is not None:
             thumb_data['track_index'] = track_index
         return thumb_data
+
+    def _species_group(self, species_display: str, filename: str) -> Optional[str]:
+        """The name of the family a clip's species belongs to, when it is another name.
+
+        "Deer" for a White-tailed Deer. Clips were named by family alone until
+        2026-12-11, and still are when the analysis cannot tell the species,
+        so the species filter takes the family's name for all of them: a
+        "Deer" chip or saved view keeps finding every deer.
+        """
+        stem, dot, extension = filename.rpartition('.')
+        event, underscore, label = stem.partition('_')
+        if not underscore:
+            return None
+        group = self._parse_species_from_filename(
+            f"{event}_{family_label(label)}{dot}{extension}")[0]
+        return group if group != species_display else None
 
     def _parse_species_from_filename(self, filename: str) -> tuple:
         """Extract clean species name from clip filename.
@@ -1715,7 +1738,7 @@ class WebServer:
             clips: Full list of clips from _scan_recordings
             date_str: "YYYY-MM-DD" format
             camera: Optional camera filter
-            species: Optional species filter
+            species: Optional species filter (part of the species' name or its family's)
         
         Returns:
             Dict with clips list and summary stats
@@ -1738,13 +1761,15 @@ class WebServer:
             
             # Apply species filter
             clip_species = clip.get('species', 'Unknown')
-            if species and species.lower() not in clip_species.lower():
+            group = clip.get('species_group')
+            if species and species.lower() not in f"{clip_species}\n{group or ''}".lower():
                 continue
             
             # Build clip response object
             clip_hour = clip['time'].hour
             day_thumbs = [
-                {'url': f"/clips/{t['path']}", 'species': t['species']}
+                {'url': f"/clips/{t['path']}", 'species': t['species'],
+                 **({'species_group': t['species_group']} if t.get('species_group') else {})}
                 for t in clip.get('thumbnails', [])
             ]
             clip_data = {
@@ -1761,6 +1786,8 @@ class WebServer:
                 'thumbnails': day_thumbs,
                 'thumbnail': primary_thumbnail({'species': clip_species, 'thumbnails': day_thumbs}),
             }
+            if group:
+                clip_data['species_group'] = group
             analysis = self._analysis_state(clip['path'], clip.get('unfinished'))
             if analysis:
                 clip_data['analysis'] = analysis
@@ -1868,6 +1895,8 @@ class WebServer:
             'thumbnails': clip.get('thumbnails', []),
             'thumbnail': primary_thumbnail(clip),
         }
+        if clip.get('species_group'):
+            payload['species_group'] = clip['species_group']
         analysis = self._analysis_state(clip['path'], clip.get('unfinished'))
         if analysis:
             payload['analysis'] = analysis
@@ -1880,7 +1909,9 @@ class WebServer:
         camera configured there, and the two select their union, so
         ``camera=cam1&location=Otteson`` is cam1 plus the Otteson cameras. A
         location no camera carries matches nothing. Free text also matches a
-        camera's configured name and location.
+        camera's configured name and location. A species stands for itself
+        and, when it is a family's name, for every species in it ("Deer" finds
+        the White-tailed Deer too, see ``_species_group``); free text likewise.
         """
         cameras = {c for c in (query.get('camera') or '').split(',') if c}
         locations = {loc.strip() for loc in (query.get('location') or '').split(',') if loc.strip()}
@@ -1899,7 +1930,7 @@ class WebServer:
         for clip in clips:
             if scoped and clip['camera'] not in scope:
                 continue
-            if species and clip['species'] not in species:
+            if species and clip['species'] not in species and clip.get('species_group') not in species:
                 continue
             # 'Manual' clips have no calendar date; a date range excludes them.
             if date_from and (clip['date'] == 'Manual' or clip['date'] < date_from):
@@ -1910,7 +1941,7 @@ class WebServer:
                 meta = identity.get(clip['camera']) or {}
                 haystack = (
                     f"{clip['species']} {clip['camera']} {clip['filename']} "
-                    f"{meta.get('name', '')} {meta.get('location', '')}"
+                    f"{meta.get('name', '')} {meta.get('location', '')} {clip.get('species_group', '')}"
                 ).lower()
                 if text not in haystack:
                     continue
@@ -1990,15 +2021,21 @@ class WebServer:
         # Facets describe the whole match, not the current page, so counts stay
         # stable while paging. Each camera carries its configured name and
         # location so the client can group the chips by place; the location
-        # facet counts only clips from a camera that has one.
+        # facet counts only clips from a camera that has one. A clip counts
+        # for its species and for the family the species filter finds it under.
         identity = self._camera_identity()
         cameras: Dict[str, int] = {}
         locations: Dict[str, int] = {}
         species: Dict[str, int] = {}
+        families = set()
         for clip in matched:
             cam = clip['camera']
             cameras[cam] = cameras.get(cam, 0) + 1
-            species[clip['species']] = species.get(clip['species'], 0) + 1
+            for name in (clip['species'], clip.get('species_group')):
+                if name:
+                    species[name] = species.get(name, 0) + 1
+            if clip.get('species_group'):
+                families.add(clip['species_group'])
             location = (identity.get(cam) or {}).get('location') or ''
             if location:
                 locations[location] = locations.get(location, 0) + 1
@@ -2024,7 +2061,10 @@ class WebServer:
                     key=lambda x: x['value'],
                 ),
                 'species': sorted(
-                    ({'value': k, 'count': v} for k, v in species.items()),
+                    # ``group``: a family whose clips also count under a
+                    # closer name, so a count of species can leave it out.
+                    ({'value': k, 'count': v, **({'group': True} if k in families else {})}
+                     for k, v in species.items()),
                     key=lambda x: (-x['count'], x['value']),
                 ),
             },
@@ -3233,7 +3273,11 @@ class WebServer:
                 'buffer_max_seconds': round(
                     getattr(worker.clip_buffer, 'capacity_seconds', worker.clip_buffer.max_seconds), 1),
                 'event_active': worker.event_state is not None,
-                'event_species': list(worker.event_state.species) if worker.event_state else [],
+                # Closest name first: the live page shows only that one.
+                'event_species': list(dict.fromkeys(
+                    get_common_name(s) for s in sorted(
+                        worker.event_state.species, key=lambda s: (-species_rank(s), s))
+                )) if worker.event_state else [],
                 'event_duration': round(worker.event_state.duration, 1) if worker.event_state else 0,
                 'event_confidence': round(worker.event_state.max_confidence, 3) if worker.event_state else 0,
                 'tracking_enabled': worker.tracking_enabled,
@@ -3677,7 +3721,7 @@ class WebServer:
         result = {}
         for cam_id, species_counts in detections.items():
             sorted_species = sorted(species_counts.items(), key=lambda x: x[1], reverse=True)
-            result[cam_id] = {sp: count for sp, count in sorted_species[:20]}  # Top 20
+            result[cam_id] = {sp: count for sp, count in sorted_species[:40]}  # Top 40
         
         return result
 

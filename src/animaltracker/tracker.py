@@ -20,7 +20,9 @@ except ImportError:
     SUPERVISION_AVAILABLE = False
 
 from .detector import Detection
-from .species_names import pick_species_by_lineage, species_lineage, species_rank
+from .species_names import (
+    FAMILY_RANK, family_label, labels_under, pick_species_by_lineage, species_lineage, species_rank,
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -94,6 +96,8 @@ class TrackInfo:
         (canidae > carnivorous mammal > mammal > animal), while labels that
         contradict each other are settled by their votes. Ranking on
         specificity alone let one misread frame rename a track of forty.
+        Where the frames disagree only below the family (dog or coyote), the
+        answer is that family, even when no frame stopped there.
 
         Returns:
             (species, confidence, taxonomy) tuple
@@ -131,13 +135,13 @@ class TrackInfo:
         })
 
         LOGGER.debug("Track %d selected '%s' (specificity=%d) from %d candidates: %s",
-                    self.track_id, best_species, species_data[best_species]['specificity'],
+                    self.track_id, best_species, self._calculate_specificity(best_species),
                     len(species_data), list(species_data.keys()))
 
         return (
             best_species,
-            species_data[best_species]['max_confidence'],
-            species_data[best_species]['taxonomy']
+            max(species_data[s]['max_confidence'] for s in labels_under(best_species, species_data)),
+            species_data.get(best_species, {}).get('taxonomy'),
         )
     
     def get_best_frame(self) -> Optional[Tuple[np.ndarray, float, List[float]]]:
@@ -163,9 +167,11 @@ class TrackInfo:
         Returns:
             (frame, confidence, bbox) tuple or None if no matching frame stored
         """
-        # Check species_best_frames first (preferred)
-        if target_species in self.species_best_frames:
-            return self.species_best_frames[target_species]
+        # Check species_best_frames first (preferred). A family's frames
+        # include those that named one of its species.
+        matching = labels_under(target_species, self.species_best_frames)
+        if matching:
+            return max((self.species_best_frames[s] for s in matching), key=lambda best: best[1])
         
         # Fall back to overall best frame if species not found
         if self.best_frame is not None:
@@ -458,10 +464,10 @@ class ObjectTracker:
         Returns:
             (category, specificity) where category is 'bird', 'mammal',
             'reptile', 'amphibian' or 'animal' (no class known), and
-            specificity is the label's taxonomy depth, on the scale
-            ``TrackInfo`` and the post-processor use
+            specificity is the label's taxonomy depth
             (``species_names.species_rank``): 0 "animal", 1 class, 2 order,
-            3 family, 4+ below family.
+            3 family. It stops there: a species named in three frames is no
+            better reason to absorb a fragment than a family named in forty.
 
         The scale used to come from keyword lists of its own, which scored a
         listed family (felidae) above an unlisted one at the same level
@@ -475,7 +481,7 @@ class ObjectTracker:
             'reptile': 'reptile', 'amphibian': 'amphibian',
         }
         category = categories.get(lineage[0], 'animal') if lineage else 'animal'
-        return (category, species_rank(species))
+        return (category, min(species_rank(species), FAMILY_RANK))
 
     @staticmethod
     def _is_lineage_ancestor(generic: str, specific: str) -> bool:
@@ -511,7 +517,9 @@ class ObjectTracker:
         """Merge tracks that likely represent the same animal.
         
         Tracks are merged if they:
-        1. Have the same best species classification
+        1. Have the same best species classification, to the family: the dog
+           SpeciesNet called a coyote for a few frames is one animal, and the
+           merged votes decide what it is
         2. Don't have overlapping frame ranges (not two animals at once)
         3. Are temporally close (within max_frame_gap of each other)
         
@@ -525,10 +533,10 @@ class ObjectTracker:
         if len(self.tracks) <= 1:
             return 0
         
-        # Group tracks by their best species
+        # Group tracks by the family of their best species
         species_tracks: Dict[str, List[int]] = {}
         for track_id, track_info in self.tracks.items():
-            species, _, _ = track_info.get_best_species()
+            species = family_label(track_info.get_best_species()[0])
             if species:
                 if species not in species_tracks:
                     species_tracks[species] = []

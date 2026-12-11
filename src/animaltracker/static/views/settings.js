@@ -164,7 +164,7 @@ var GENERAL_SECTIONS = [
       { id: 'buffer', legend: 'Clip buffer', fields: [
         { key: 'clip.pre_seconds', kind: 'number', min: 1, max: 60, step: 1, int: true,
           label: 'Pre-event buffer (seconds)',
-          hint: 'Video kept from before the trigger. The in-memory buffer is sized at startup to at least 30 s, so a larger value needs a restart to be fully honoured.' },
+          hint: 'Video kept from before the trigger, as far back as the in-memory buffer reaches: 450 frames, which is 30 s at 15 frames a second, 22 s at 20 and 15 s at 30. Anything longer is cut to that. The buffer grows only when this and the next field add up to more than 30 s, and is sized at startup.' },
         { key: 'clip.post_seconds', kind: 'number', min: 1, max: 60, step: 1, int: true,
           label: 'Post-event buffer (seconds)', hint: 'Recording continues this long after the last detection.' },
         { key: 'clip.max_event_seconds', kind: 'number', min: 30, max: 600, step: 10, int: true,
@@ -174,10 +174,10 @@ var GENERAL_SECTIONS = [
       ] },
       { id: 'postprocess', legend: 'Post-processing', hint: 'Each saved clip is re-analysed for its species label.', fields: [
         { key: 'clip.post_analysis', kind: 'switch',
-          label: 'Post-analysis', hint: 'Re-run the post-processing detector on saved clips.' },
+          label: 'Post-analysis', hint: 'Re-run the post-processing detector on saved clips. Off leaves each clip with the live detector’s label, usually just "animal".' },
         { key: 'clip.unified_post_processing', kind: 'switch',
           label: 'Analyse the saved file',
-          hint: 'Recommended. Read frames back from the MP4 rather than from memory, so results match a later reprocess exactly.' },
+          hint: 'Leave this on: it is the only way a clip is analysed now. Off does the same as turning Post-analysis off: no species, no false-positive deletion, and interrupted analyses are not finished.' },
         { key: 'clip.recover_unfinished_clips', kind: 'switch',
           label: 'Finish interrupted analyses',
           hint: 'A restart mid-analysis leaves a clip unclassified with no key frames. Shortly after startup and every half hour, such clips are analysed in the background, newest first, whenever no live event needs the post-processor.' },
@@ -188,9 +188,9 @@ var GENERAL_SECTIONS = [
         { key: 'clip.sample_rate', kind: 'number', min: 1, max: 30, step: 1, int: true,
           label: 'Sample every Nth frame', hint: '1 analyses every frame; higher is faster and coarser.' },
         { key: 'clip.post_analysis_frames', kind: 'number', min: 0, max: 1000, step: 10, int: true, advanced: true,
-          label: 'Frames to analyse', hint: '0 picks about one frame per second of clip automatically.' },
+          label: 'Frames to analyse', hint: 'A ceiling. A clip that would need more is sampled more coarsely to stay under it. 0 sets no ceiling: "Sample every Nth frame" alone decides.' },
         { key: 'clip.max_concurrent_postprocess', kind: 'number', min: 1, max: 8, step: 1, int: true, restart: true, advanced: true,
-          label: 'Concurrent jobs', hint: 'Clips processed at once. Each job holds a model on the GPU; the pool is sized at startup.' }
+          label: 'Concurrent jobs', hint: 'Clips processed at once. The jobs share one model and take turns on the GPU. The pool is sized at startup.' }
       ] },
       { id: 'falsepos', legend: 'False positives', fields: [
         { key: 'clip.delete_if_no_animal', kind: 'switch',
@@ -210,7 +210,9 @@ var GENERAL_SECTIONS = [
           label: 'Model', placeholder: 'qwen3.5:4b',
           hint: 'An Ollama vision model already pulled on this machine.' },
         { key: 'clip.review_url', kind: 'text', mono: true, required: true, advanced: true,
-          label: 'Ollama server', placeholder: 'http://127.0.0.1:11434' },
+          pattern: /^https?:\/\/[^\s\/]+\/?$/, patternHint: 'an address such as http://127.0.0.1:11434, with no path after it',
+          label: 'Ollama server', placeholder: 'http://127.0.0.1:11434',
+          hint: 'Address and port only, no path.' },
         { key: 'clip.review_timeout_seconds', kind: 'number', min: 10, max: 600, step: 10, int: true, advanced: true,
           label: 'Timeout (seconds)', hint: 'Give up on one clip after this long; the clip is kept either way.' }
       ] },
@@ -284,7 +286,7 @@ var GENERAL_SECTIONS = [
       ] },
       { id: 'exclusions', legend: 'Global exclusions', fields: [
         { key: 'exclusion_list', kind: 'species',
-          label: 'Never alert for these species', hint: 'Applies to every camera, on top of its own exclude list. Their clips are deleted, not kept; to keep the clips and hear about them less, use Repeat alerts.',
+          label: 'Never alert for these species', hint: 'Applies to every camera, on top of its own exclude list. Their clips are deleted, not kept; to keep the clips and hear about them less, use Repeat alerts. The analysis names an animal by its family at best, so "dog" covers coyotes and foxes, while "coyote" or "fox" has no effect.',
           emptyMeans: 'No global exclusions — every species alerts.' }
       ] },
       { id: 'secrets', legend: 'Secrets', custom: 'secrets', fields: [] }
@@ -296,8 +298,9 @@ var GENERAL_SECTIONS = [
     groups: [
       { id: 'process', legend: 'Process', fields: [
         { key: 'metrics_port', kind: 'number', min: 1, max: 65535, step: 1, int: true, restart: true,
-          label: 'Metrics port', hint: 'Prometheus metrics endpoint.' },
+          label: 'Metrics port', hint: 'Has no effect today: the service does not publish metrics, so nothing listens on this port.' },
         { key: 'timezone', kind: 'text', nullable: true, restart: true,
+          pattern: { test: usableTimezone }, patternHint: 'an IANA name, spelled like America/Chicago',
           label: 'Timezone', placeholder: 'America/Chicago',
           hint: 'IANA zone for clip times in the UI and alerts. Empty uses the server clock.' }
       ] }
@@ -324,7 +327,7 @@ var CAMERA_GROUPS = [
     { key: 'rtsp.hwaccel', kind: 'switch', restart: true,
       label: 'Hardware decoding (CUDA)', hint: 'Has no effect today: the OpenCV build the service uses cannot hardware-decode, so every stream is decoded on the CPU whatever this says (checked on the production host, 2026-09-23).' },
     { key: 'rtsp.latency_ms', kind: 'number', min: 0, max: 5000, step: 100, int: true, restart: true,
-      label: 'Latency buffer (ms)', hint: 'Jitter buffer for the stream reader.' },
+      label: 'Latency buffer (ms)', hint: 'Has no effect today: the stream reader has no jitter buffer to size.' },
     { key: 'rtsp.frame_skip', kind: 'number', min: 0, max: 30, step: 1, int: true, restart: true,
       label: 'Frame skip', hint: 'Run detection on every Nth frame. 0 or 1 analyses every frame; 3 analyses one in three.' },
     { key: 'inference_max_width', kind: 'number', min: 0, max: 4096, step: 160, int: true,
@@ -453,11 +456,12 @@ var CAMERA_GROUPS = [
   ] },
   { id: 'species', legend: 'Species filters', fields: [
     { key: 'include_species', kind: 'species',
-      label: 'Detect only these species', hint: 'Leave empty to detect everything.',
-      emptyMeans: 'Nothing selected — every species is detected.' },
+      label: 'Alert only for these species',
+      hint: 'Applied once a clip has been analysed, and by family: picking "coyote" alerts on anything in the dog family, foxes and dogs included. A clip of something else is kept but sends no alert. A clip the analysis could not name still alerts.',
+      emptyMeans: 'Nothing selected — every species alerts.' },
     { key: 'exclude_species', kind: 'species', recent: true,
       label: 'Always ignore these species',
-      hint: 'Ignored even when detected. Recent detections on this camera come first, with their clip counts.',
+      hint: 'A clip the analysis names as one of these is deleted and sends no alert. It names an animal by its family at best, and a name narrower than that has no effect: a coyote, a fox and a dog all come out as "Dog/Canid", so "dog" deletes all three and "coyote" or "fox" deletes nothing. In the same way "bird" works and "turkey" or "duck" does not. Recent detections on this camera come first, with their clip counts.',
       emptyMeans: 'Nothing excluded on this camera.' }
   ] },
   { id: 'notify', legend: 'Notifications', fields: [
@@ -553,6 +557,26 @@ function eqValue(a, b) {
   if (typeof a === 'boolean' || typeof b === 'boolean') return !!a === !!b;
   if (typeof a === 'number' || typeof b === 'number') return Number(a) === Number(b);
   return String(a) === String(b);
+}
+
+/* A name the server's zoneinfo will find. It falls back to the machine's own
+   zone on one it cannot, so every clip time would be off with nothing said.
+   The browser also takes an offset ("+05:00") and any letter case, and the
+   server takes neither. What the file already says passes: an older browser
+   may not know a newer zone, and that must not block every other save. */
+function usableTimezone(name) {
+  if (S && S.baseline && name === String(S.baseline.general.timezone || '')) return true;
+  if (!/^[A-Z]/.test(name)) return false;
+  var known;
+  try { known = new Intl.DateTimeFormat('en-US', { timeZone: name }).resolvedOptions().timeZone; } catch (e) { return false; }
+  return known === name || String(known).toLowerCase() !== name.toLowerCase();
+}
+
+/* A typed list (patrol presets) is an itinerary: its order counts, and so
+   does its letter case. The species lists are sets, which eqValue compares. */
+function sameValue(spec, a, b) {
+  if (spec.kind === 'list') return JSON.stringify(strList(a)) === JSON.stringify(strList(b));
+  return eqValue(a, b);
 }
 
 function titleCase(s) {
@@ -1119,6 +1143,8 @@ function newSession() {
     refreshAbort: null,
     saving: false,
     saveToast: null,     /* the last "not saved" toast; the next save closes it */
+    loadToast: null,     /* the last "could not load" toast; the next load that works closes it */
+    loadCut: false,      /* the page was hidden before its form had loaded */
     restarting: !!store.get('restarting'),  /* a restart begun before this mount may still run */
     destroyed: false,
     leaveDialog: null,   /* the "discard unsaved changes?" dialog, while open */
@@ -1247,7 +1273,8 @@ function numberField(o) {
   var displayStep = Math.pow(10, -decimals);
   var inputId = uid('num');
   var input = h('input.input#' + inputId, {
-    type: 'number', inputmode: 'decimal',
+    /* The decimal keypad on a phone has no minus key. */
+    type: 'number', inputmode: o.min < 0 ? null : 'decimal',
     min: String(o.min), max: String(o.max), step: String(o.step),
     placeholder: o.nullable ? 'empty' : null,
     'aria-describedby': shell.hintId
@@ -1277,9 +1304,11 @@ function numberField(o) {
     return isFinite(m) ? toDisplay(m) : null;
   }
 
+  var shown = '';   /* the text this field last put in the box itself */
   function render() {
     var v = currentDisplay();
-    input.value = v === null ? '' : String(v);
+    shown = v === null ? '' : String(v);
+    input.value = shown;
     dec.disabled = v !== null && v <= o.min;
     inc.disabled = v !== null && v >= o.max;
   }
@@ -1328,6 +1357,9 @@ function numberField(o) {
     commit(input.value, true);
   }));
   track(on(input, 'blur', function () {
+    /* Passing through is not an edit: the box shows the value rounded (7.5 as
+       8), and committing that wrote the rounding into the draft. */
+    if (shown && input.value === shown) { ctl.setError(null); return; }
     if (input.value === '') { if (o.nullable) commit('', false); else render(); ctl.setError(null); return; }
     var n = toNumber(input.value);
     if (!isFinite(n)) { render(); ctl.setError(null); return; }
@@ -1782,7 +1814,11 @@ function speciesField(o) {
   var k;
   if (o.recent) {
     var recentKeys = [];
-    for (k in o.recent) if (Object.prototype.hasOwnProperty.call(o.recent, k)) recentKeys.push(k);
+    /* "animal" is what a clip is called before it has a name of its own:
+       excluding it would delete every clip the analysis could not name. */
+    for (k in o.recent) {
+      if (Object.prototype.hasOwnProperty.call(o.recent, k) && k.toLowerCase() !== 'animal') recentKeys.push(k);
+    }
     recentKeys.sort(function (a, b) { return (o.recent[b] || 0) - (o.recent[a] || 0); });
     for (var r = 0; r < recentKeys.length; r++) {
       recentItems.push({ name: recentKeys[r], count: o.recent[recentKeys[r]] });
@@ -2134,19 +2170,30 @@ function destinationsField(o) {
     if (!gone) return;
     cur.splice(idx, 1);
     /* Cameras that picked it by id lose the tick; a saved reference to a
-       destination that no longer exists is refused by the server. */
+       destination that no longer exists is refused by the server. One that
+       loses its last tick sends no alerts from then on, so it is named. With
+       no destination left there is nothing to tick again: such a camera goes
+       back to "every destination", which is the fallback key. */
     var touched = 0;
+    var silent = [];
     for (var c = 0; c < S.draft.order.length; c++) {
       var cam = S.draft.cameras[S.draft.order[c]];
       var sel = cam && cam.notification ? cam.notification.destinations : null;
       if (!isArray(sel)) continue;
       var at = sel.indexOf(gone.id);
-      if (at >= 0) { sel.splice(at, 1); touched += 1; }
+      if (at < 0) continue;
+      sel.splice(at, 1);
+      touched += 1;
+      if (sel.length) continue;
+      if (cur.length) silent.push(cam.name || cam.id);
+      else cam.notification.destinations = null;
     }
     render();
     onModelChanged();
     toast.info(titleFor(gone) + ' removed from the draft', {
-      detail: (touched ? 'Unticked on ' + touched + ' ' + plural(touched, 'camera') + '. ' : '') + 'Save to write the change.'
+      detail: (touched ? 'Unticked on ' + touched + ' ' + plural(touched, 'camera') + '. ' : '') +
+        (silent.length ? silent.join(', ') + (silent.length === 1 ? ' has' : ' have') + ' no destination left and will send no alerts. ' : '') +
+        'Save to write the change.'
     });
     addBtn.focus();
   }
@@ -2485,10 +2532,23 @@ function recipientsField(o) {
     goBtn = null;
     var dests = destinationList();
     if (!dests.length) {
+      /* An empty pick still means nobody, the fallback key included. */
+      var muted = value() !== null;
       goBtn = h('button.btn.btn--secondary.btn--sm', { type: 'button' }, h('span.btn__label', 'Define destinations'));
       track(on(goBtn, 'click', function () { selectSection('general.notifications'); }));
-      body.appendChild(h('p.field__hint', { text: 'No destinations are defined yet, so alerts from this camera go to the fallback user key variable.' }));
-      body.appendChild(h('div.row.row--wrap', goBtn));
+      body.appendChild(h('p.field__hint', { 'class': muted ? 'field__hint--warn' : null, text: muted
+        ? 'This camera is set to alert no one, so it sends no alerts. No destinations are defined; let it alert again and they go to the fallback user key variable.'
+        : 'No destinations are defined yet, so alerts from this camera go to the fallback user key variable.' }));
+      var unmuteBtn = null;
+      if (muted) {
+        unmuteBtn = h('button.btn.btn--secondary.btn--sm', { type: 'button' }, h('span.btn__label', 'Let it alert again'));
+        track(on(unmuteBtn, 'click', function () {
+          commit(null);
+          render();
+          goBtn.focus();
+        }));
+      }
+      body.appendChild(h('div.row.row--wrap', unmuteBtn, goBtn));
       refresh();
       return;
     }
@@ -3118,7 +3178,7 @@ function computeChanges() {
   for (i = 0; i < GENERAL_SPECS.length; i++) {
     spec = GENERAL_SPECS[i];
     path = ['general'].concat(spec.parts);
-    if (!eqValue(getAt(S.draft, path), getAt(S.baseline, path))) {
+    if (!sameValue(spec, getAt(S.draft, path), getAt(S.baseline, path))) {
       k = pathKey(path);
       map[k] = 1;
       list.push({ path: path, key: k, section: GENERAL_SECTION_BY_KEY[spec.key], restart: !!spec.restart, kind: 'field', label: spec.label });
@@ -3137,7 +3197,7 @@ function computeChanges() {
       spec = CAMERA_SPECS[i];
       if (spec.when && !blockOn(dcam, spec.when) && !blockOn(bcam, spec.when)) continue;
       path = ['cameras', id].concat(spec.parts);
-      if (!eqValue(getAt(S.draft, path), getAt(S.baseline, path))) {
+      if (!sameValue(spec, getAt(S.draft, path), getAt(S.baseline, path))) {
         k = pathKey(path);
         map[k] = 1;
         list.push({ path: path, key: k, section: id, restart: !!spec.restart, kind: 'field', label: spec.label });
@@ -3314,6 +3374,11 @@ function save(opts) {
   var restarts = 0;
   for (var r = 0; r < changed.length; r++) if (changed[r].restart) restarts += 1;
 
+  /* The write outlives the page: leaving must neither cut it off nor leave
+     its toast spinning, and what it finds may be another visit's session. */
+  var mine = S;
+  function here() { return S === mine && !S.destroyed; }
+
   var prevBaseline = clone(S.baseline);
   S.saving = true;
   setSaveBusy(true);
@@ -3329,27 +3394,29 @@ function save(opts) {
       : 'Nothing to write; taking the settings already in the file.'
   });
 
-  return api.saveConfig(payload, { timeout: 30000, signal: S.abort.signal }).then(function (res) {
-    if (!S || S.destroyed) return false;
+  return api.saveConfig(payload, { timeout: 30000 }).then(function (res) {
     progress.close();
-    S.saving = false;
-    setSaveBusy(false);
+    var restart = res && res.restart ? res.restart : mine.restart;
+    if (here()) {
+      S.saving = false;
+      setSaveBusy(false);
 
-    for (var i = 0; i < changed.length; i++) {
-      var ctl = S.fieldByKey[changed[i].key];
-      if (ctl && ctl.setStatus) ctl.setStatus('saved', 'Saved');
+      for (var i = 0; i < changed.length; i++) {
+        var ctl = S.fieldByKey[changed[i].key];
+        if (ctl && ctl.setStatus) ctl.setStatus('saved', 'Saved');
+      }
+      for (var id in S.draft.cameras) if (Object.prototype.hasOwnProperty.call(S.draft.cameras, id)) delete S.draft.cameras[id].isNew;
+
+      S.restart = restart;
+      /* The save applied every live setting the file held, this one included. */
+      S.unapplied = { count: 0, keys: [] };
+      renderBanner();
     }
-    for (var id in S.draft.cameras) if (Object.prototype.hasOwnProperty.call(S.draft.cameras, id)) delete S.draft.cameras[id].isNew;
-
-    S.restart = res && res.restart ? res.restart : S.restart;
-    /* The save applied every live setting the file held, this one included. */
-    S.unapplied = { count: 0, keys: [] };
-    renderBanner();
     var live = res && isArray(res.applied_live) ? res.applied_live.length : 0;
     var detail;
-    if (S.restart && S.restart.required) {
+    if (restart && restart.required) {
       detail = (restarts ? restarts + ' ' + plural(restarts, 'change') + ' ' + plural(restarts, 'waits', 'wait') + ' for a restart' : 'A restart is pending') +
-        (live ? '; ' + live + ' applied to the running process' : '') + '. See the banner above.';
+        (live ? '; ' + live + ' applied to the running process' : '') + (here() ? '. See the banner above.' : '.');
     } else {
       detail = live ? 'Applied to the running process immediately' : 'Written to disk';
     }
@@ -3363,18 +3430,22 @@ function save(opts) {
         ? applied + ' ' + plural(applied, 'setting') + ' from the file applied to the running process'
         : 'The running process already matches the file', { detail: null });
     }
-    refreshDirty();
     /* Pick up the server's normalised copy (schema defaults for a new camera,
        runtime annotations) without disturbing anything the operator typed
-       since — the quiet reload declines when the draft is dirty. */
-    load({ quiet: true, force: true });
+       since: the reload keeps unsaved edits. A later visit to this page gets
+       one too, for it may have read the file before this write. */
+    if (here()) refreshDirty();
+    if (S && !S.destroyed) load({ quiet: true, force: here() });
+    if (!here()) return false;   /* already left: nothing for the caller to leave */
     return true;
   }, function (err) {
-    if (!S || S.destroyed) return false;
     progress.close();
+    if (!here()) {
+      toast.error(NOT_SAVED, { detail: api.describe(err) + ' The edits went with the page.' });
+      return false;
+    }
     S.saving = false;
     setSaveBusy(false);
-    if (api.isAbort(err)) return false;
 
     /* Roll the baseline back: every edit becomes dirty again, still in the
        controls, still editable. A failed write must never eat work. */
@@ -3560,10 +3631,17 @@ function addCameraDialog() {
   var onvifCheck = h('input.check__box', { type: 'checkbox' });
   var hostInput = h('input.input.input--mono', { type: 'text', placeholder: '192.168.1.50', autocomplete: 'off', spellcheck: 'false' });
   var portInput = h('input.input.input--mono', { type: 'number', min: '1', max: '65535', step: '1', value: '80', inputmode: 'numeric' });
+  /* The variables are named after the id, so this follows it. */
+  var credsHint = h('p.field__hint');
+  function showCreds() {
+    var id = f.id.trim();
+    credsHint.textContent = 'Credentials are read from ' + envName(id, 'USER') + ' and ' + envName(id, 'PASS') + ' in config/secrets.env; you can rename them after adding.';
+  }
+  showCreds();
   var onvifBlock = h('div.stack', { hidden: true },
     field('host', 'ONVIF host', 'Defaults to the host in the stream address.', hostInput),
     field('port', 'ONVIF port', 'Usually 80, 8000 or 8899.', portInput),
-    h('p.field__hint', { text: 'Credentials are read from ' + envName(f.id, 'USER') + ' and ' + envName(f.id, 'PASS') + ' in config/secrets.env; you can rename them after adding.' }));
+    credsHint);
 
   var probe = probeRow('Test stream', 'live', function () {
     return api.probeCamera({ rtsp: { uri: f.uri.trim(), transport: f.transport } }, { signal: S.abort.signal }).then(function (res) {
@@ -3582,6 +3660,7 @@ function addCameraDialog() {
       field('uri', 'RTSP URI', 'Passed to FFmpeg as-is; include user:password@ if the camera needs it.', uriInput),
       field('transport', 'Transport', 'TCP unless the camera needs UDP.', h('div.select', transportSel, h('span.select__chevron', icon('chevron-down', { size: 'sm' })))),
       h('label.check', hwCheck, h('span.check__label', 'Decode on the GPU (CUDA)')),
+      h('p.field__hint', { text: 'Has no effect today: every stream is decoded on the CPU whatever this says.' }),
       probe),
     h('fieldset.fieldset', h('legend.fieldset__legend', { text: 'Detection & alerts' }),
       field('copyFrom', 'Start from', 'Thresholds, species filters and notification settings are copied from this camera.',
@@ -3598,6 +3677,7 @@ function addCameraDialog() {
     });
   }
   bind(idInput, 'id');
+  idInput.addEventListener('input', showCreds);
   bind(nameInput, 'name');
   bind(locInput, 'location');
   bind(uriInput, 'uri');
@@ -3803,21 +3883,15 @@ function restartSettled() {
 function waitForServer(progress, oldProcess) {
   var started = Date.now();
   var sawDown = false;
+  var missed = 0;       /* probes in a row without an answer */
   function tick() {
     var elapsed = Math.round((Date.now() - started) / 1000);
-    if (elapsed > 300) {
-      progress.close();
-      restartSettled();
-      toast.error('The service has not come back', {
-        detail: 'Five minutes after the restart. Check it with: journalctl -u animaltracker -n 100'
-      });
-      return;
-    }
     api.cameras({ timeout: 3000 }).then(function (res) {
       /* The server names the process that answers: the same one as before
          means the restart has not happened (or was refused: systemd said no
          and the unit has no restart policy to fall back on). Without a name
          to compare, an outage or 20 s is the best evidence there is. */
+      missed = 0;
       var process = res && res.process;
       var restarted = oldProcess && process ? process !== oldProcess : (sawDown || elapsed > 20);
       if (oldProcess && process === oldProcess && elapsed > 60) {
@@ -3832,13 +3906,25 @@ function waitForServer(progress, oldProcess) {
         progress.close();
         restartSettled();
         toast.success('Animal Tracker is back', { detail: 'Restarted in about ' + elapsed + ' s' });
-        if (S && !S.destroyed) load({});
+        if (S && !S.destroyed) load({ quiet: true, force: true });
         return;
       }
       progress.update({ detail: 'Waiting for the old process to stop… ' + elapsed + ' s' });
       window.setTimeout(tick, 2000);
     }, function () {
       sawDown = true;
+      missed += 1;
+      /* Only an unanswered probe can say the service is not there, and not
+         the first one: a phone that slept through the restart wakes with the
+         five minutes gone and its network still coming up. */
+      if (elapsed > 300 && missed >= 5) {
+        progress.close();
+        restartSettled();
+        toast.error('The service has not come back', {
+          detail: 'Five minutes after the restart. Check it with: journalctl -u animaltracker -n 100'
+        });
+        return;
+      }
       progress.update({ detail: 'Waiting for the service to come back… ' + elapsed + ' s' });
       window.setTimeout(tick, 2000);
     });
@@ -4032,6 +4118,46 @@ function applyServerMeta(raw) {
   S.backupDir = raw && raw.backup_dir ? String(raw.backup_dir) : '';
 }
 
+/* The form is on the page, not the skeleton or a load error in its place. */
+function formShown() { return !!(S.panelEl && S.panelEl.isConnected); }
+
+/**
+ * Take a newer copy of the file. What the operator has changed stays theirs
+ * and unsaved; everything else shows the server's value. Replacing the draft
+ * outright is how a restart, or a glance at another tab, used to eat edits.
+ */
+function takeServerModel(model) {
+  var mine = S.baseline ? computeChanges().list : [];
+  var next = clone(model);
+  var gone = {};
+  for (var i = 0; i < mine.length; i++) {
+    var ch = mine[i];
+    var id = ch.path[0] === 'cameras' ? ch.path[1] : null;
+    if (ch.kind === 'added') {
+      var cam = S.draft.cameras[id];
+      /* In the file after all: a save that timed out may still have landed. */
+      if (next.cameras[id]) { cam.runtime = next.cameras[id].runtime; delete cam.isNew; }
+      else next.order.push(id);
+      next.cameras[id] = cam;
+    } else if (ch.kind === 'removed') {
+      delete next.cameras[id];
+      next.order = next.order.filter(function (o) { return o !== id; });
+    } else if (id && !next.cameras[id]) {
+      gone[id] = S.draft.cameras[id].name || id;
+    } else {
+      setAt(next, ch.path, getAt(S.draft, ch.path));
+    }
+  }
+  S.baseline = model;
+  S.draft = next;
+  for (var g in gone) {
+    if (Object.prototype.hasOwnProperty.call(gone, g)) {
+      toast.info(gone[g] + ' is no longer in cameras.yml', { detail: 'Its unsaved changes went with it.' });
+    }
+  }
+  if (!findGeneralSection(S.section) && !S.draft.cameras[S.section]) S.section = DEFAULT_SECTION;
+}
+
 function load(opts) {
   var o = opts || {};
   if (!o.quiet) {
@@ -4039,6 +4165,7 @@ function load(opts) {
     S.contentEl.appendChild(skeleton());
   }
   if (S.refreshAbort) { try { S.refreshAbort.abort(); } catch (e) {} S.refreshAbort = null; }
+  S.loadCut = false;
   var ctrl = null;
   if (typeof AbortController === 'function') {
     ctrl = new AbortController();
@@ -4048,30 +4175,31 @@ function load(opts) {
     if (!S || S.destroyed) return;
     S.refreshAbort = null;
     var model = normalize(raw);
-    if (o.quiet) {
-      /* A background refresh must never overwrite work in progress: a
-         dirty draft, a focused control, or a dialog whose callback still
-         points at the controls it was opened from. */
-      if (computeChanges().list.length) return;
-      if (!S.panelEl) return;
-      if (!o.force && (S.panelEl.contains(document.activeElement) || isOverlayOpen())) return;
+    if (formShown()) {
+      /* While a save is out the form reads as saved, so this copy, which may
+         predate the write, would replace edits the save can still hand back.
+         The save reloads when it is done. */
+      if (S.saving) return;
+      /* A background refresh must never pull the form from under work in
+         progress: a focused control, or a dialog whose callback still points
+         at the controls it was opened from. */
+      var busy = S.panelEl.contains(document.activeElement) || isOverlayOpen();
+      if (busy && !o.force) return;
       applyServerMeta(raw);
-      S.baseline = model;
-      S.draft = clone(model);
-      if (S.section.indexOf('general.') !== 0 && !S.draft.cameras[S.section]) S.section = DEFAULT_SECTION;
       renderBanner();
+      if (busy && computeChanges().list.length) return;
+      takeServerModel(model);
       renderSection();
       return;
     }
     applyServerMeta(raw);
-    S.baseline = model;
-    S.draft = clone(model);
-    if (!findGeneralSection(S.section) && !S.draft.cameras[S.section]) S.section = DEFAULT_SECTION;
+    takeServerModel(model);
+    if (S.loadToast) { S.loadToast.close(); S.loadToast = null; }
     buildBody();
   }, function (err) {
     if (!S || S.destroyed || api.isAbort(err)) return;
     S.refreshAbort = null;
-    if (o.quiet) {
+    if (formShown()) {
       /* A background reload: it blocks nothing, so it drains, and a server
          that is gone is the app-wide toast's to report. */
       if (!api.isDisconnected(err)) {
@@ -4081,7 +4209,9 @@ function load(opts) {
     }
     clear(S.contentEl);
     S.contentEl.appendChild(errorState(err, function () { load({}); }));
+    if (S.loadToast) S.loadToast.close();
     var lt = toast.error('Could not load settings', { detail: api.describe(err), retry: function () { load({}); } });
+    S.loadToast = lt;
     track(function () { lt.close(); });
   });
 }
@@ -4157,11 +4287,12 @@ function installGuards() {
   track(on(document, 'visibilitychange', function () {
     if (!S || S.destroyed) return;
     if (document.hidden) {
-      if (S.refreshAbort) { S.refreshAbort.abort(); S.refreshAbort = null; }
+      if (S.refreshAbort) { S.refreshAbort.abort(); S.refreshAbort = null; S.loadCut = !formShown(); }
       return;
     }
-    if (!S.baseline || S.restarting) return;
-    if (computeChanges().list.length) return;   /* never clobber pending edits */
+    /* Nothing else would start the first load again: the skeleton stayed up. */
+    if (S.loadCut) { load({}); return; }
+    if (!formShown() || S.restarting || S.saving) return;
     load({ quiet: true });
   }));
 }

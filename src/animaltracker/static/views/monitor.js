@@ -25,7 +25,8 @@
    compatible with the old page.
 
    POLLING
-   Monitor every 2s, logs every 5s, countdown every 1s. All three stop dead on
+   Monitor every 2s, logs every 5s, countdown every 1s; a tick is skipped
+   while the last request is still out. All three stop dead on
    visibilitychange (via store.state.visible, which app.js maintains) and
    resume with an immediate refresh. There is no MJPEG on this screen, so
    there is no stream to detach.
@@ -58,6 +59,9 @@ var CAP_FULL_AT = 92;
 var CAM_MIN_CHECK_FPS = 1;
 var GPU_AVG_N = 30;        /* one minute of polls */
 var TZ_KEY = 'logTimezone';
+/* The one switch stops both polls, so its name covers the gauges too. */
+var AUTO_PAUSE = 'Auto-refresh page: pause the figures and the log';
+var AUTO_RESUME = 'Auto-refresh page: resume the figures and the log';
 
 /* --- Filter option tables (verbatim from the old Monitor page) ------------ */
 
@@ -113,7 +117,13 @@ var TZ_OPTS = [
 
 /* --- Small pure helpers --------------------------------------------------- */
 
-function num(v) { var n = Number(v); return isFinite(n) ? n : null; }
+/** null when there is no figure: the server sends null for one it could not
+    read, and Number(null) is 0, which read as an idle CPU and an empty disk. */
+function num(v) {
+  if (v === null || v === undefined || v === '') return null;
+  var n = Number(v);
+  return isFinite(n) ? n : null;
+}
 
 /** Percentages here arrive as 0-100 already; format.pct() would rescale a
     sub-1% CPU reading to 90%, so this screen formats its own. */
@@ -125,6 +135,11 @@ function fmtPct(v) {
 function fmtGb(v) {
   var n = num(v);
   return n === null ? '--' : (n >= 100 ? Math.round(n) : Math.round(n * 10) / 10) + '';
+}
+
+/** '29.3 of 64 GB', or nothing when the figures could not be read. */
+function usedOf(used, total) {
+  return num(used) === null ? '' : fmtGb(used) + ' of ' + fmtGb(total) + ' GB';
 }
 
 /** 'animaltracker.pipeline' -> 'pipeline'; 'ptz.decisions' stays as is. The
@@ -349,6 +364,8 @@ export const view = {
     var renderedKeys = Object.create(null);
     var countdown = Math.round(LOG_MS / 1000);
     var autoRefresh = true;
+    var serverMinute = '';     /* the server's clock, '2026-12-11T06:31' */
+    var logsSettled = false;   /* the log shown is a past range: it cannot change */
     var syncingQuery = false;
 
     var q = ctx && ctx.query ? ctx.query : {};
@@ -518,8 +535,8 @@ export const view = {
     var btnCopy = button('Copy', 'layers', 'secondary');
     var btnAuto = h('button.btn.btn--ghost', {
       type: 'button', 'aria-pressed': 'true',
-      'aria-label': 'Pause automatic log refresh'
-    }, h('span.btn__label', { text: 'Auto' }));
+      'aria-label': AUTO_PAUSE, title: AUTO_PAUSE
+    }, h('span.btn__label', { text: 'Auto-refresh page' }));
 
     /* The countdown rides INSIDE the head, in normal flow, so it can never
        cover a control the way the old fixed badge did. */
@@ -601,8 +618,7 @@ export const view = {
       c = gCpu.set(sys.cpu_percent, '', {});
       if (c) crossed.push('CPU');
 
-      c = gMem.set(sys.memory_percent,
-        joinMeta(fmtGb(sys.memory_used_gb) + ' of ' + fmtGb(sys.memory_total_gb) + ' GB'), {});
+      c = gMem.set(sys.memory_percent, usedOf(sys.memory_used_gb, sys.memory_total_gb), {});
       if (c) crossed.push('Memory');
 
       /* Recordings the pipeline could not save yet sit on the local disk (or
@@ -615,14 +631,14 @@ export const view = {
       var diskName = rec ? 'Archive disk' : 'Disk';
       gDisk.rename(diskName);
       c = gDisk.set(sys.disk_percent,
-        joinMeta(fmtGb(sys.disk_used_gb) + ' of ' + fmtGb(sys.disk_total_gb) + ' GB',
-          rec ? '' : unsavedText), {});
+        joinMeta(usedOf(sys.disk_used_gb, sys.disk_total_gb), rec ? '' : unsavedText), {});
       if (c) crossed.push(diskName);
 
       gRec.el.hidden = !rec;
       gaugeRow.classList.toggle('gaugerow--four', !!rec);
       if (rec) {
-        c = gRec.set(rec.percent, joinMeta(fmtGb(rec.free_gb) + ' GB free', unsavedText), {});
+        c = gRec.set(rec.percent,
+          joinMeta(num(rec.free_gb) === null ? '' : fmtGb(rec.free_gb) + ' GB free', unsavedText), {});
         if (c) crossed.push('Local disk');
       }
 
@@ -648,7 +664,8 @@ export const view = {
         });
       }
       /* Reset the latch once the reading recovers, so a second excursion
-         raises a second toast, and take the first one down. */
+         raises a second toast, and take the first one down. A reading that
+         is missing says nothing about recovery and leaves the alarm up. */
       [['CPU', sys.cpu_percent], ['Memory', sys.memory_percent], [diskName, sys.disk_percent],
         ['Local disk', rec ? rec.percent : null]]
         .forEach(function (reading) {
@@ -709,8 +726,13 @@ export const view = {
 
       renderCapacityCameras(data.cameras || []);
 
-      var running = (data.analysis_active || []).length;
-      var waiting = cap.analysis_waiting == null ? null : num(cap.analysis_waiting);
+      /* The registry lists every claimed clip: the ones still waiting for a
+         worker are counted beside these, and a second opinion (review) is
+         not species analysis. */
+      var waiting = num(cap.analysis_waiting);
+      var running = Math.max(0, (data.analysis_active || []).filter(function (job) {
+        return !job || job.source !== 'review';
+      }).length - (waiting || 0));
       capAnalysis.textContent = 'Species analysis: ' + (running
         ? plural(running, 'clip', 'clips') + ' in progress'
         : 'idle') + (waiting ? ' · ' + waiting + ' waiting' : (waiting === 0 ? ' · none waiting' : ''));
@@ -917,7 +939,8 @@ export const view = {
           p.meterSr.textContent = 'Buffer ' + Math.round(fill * 100) + '% full' +
             (down ? ', last frame ' + shortAgo(frameAge) + ' ago' : '');
 
-          p.buffer.textContent = (Math.round(seconds * 10) / 10) + ' / ' + maxSeconds + ' s';
+          p.buffer.textContent = (Math.round(seconds * 10) / 10) + ' / ' +
+            (Math.round(maxSeconds * 10) / 10) + ' s';
           if (frames !== null && maxFrames !== null) {
             p.buffer.textContent += '  (' + frames + '/' + maxFrames + 'f)';
           }
@@ -1038,6 +1061,7 @@ export const view = {
           /* Only clear the slot if it is still OUR controller — a newer poll
              may already have claimed it, and unmount must still abort that. */
           if (aborts.monitor === ctrl) aborts.monitor = null;
+          serverMinute = String(data.timestamp || '').slice(0, 16);
           systemError.hidden = true;
           if (monitorFailing) {
             monitorFailing = false;
@@ -1069,7 +1093,12 @@ export const view = {
        poll never clobbers an open dropdown or the current choice. */
     function syncCameraOptions(cams) {
       var ids = cams.map(function (c) { return String(c.id); });
-      var sig = ids.join(',');
+      /* Two cameras can share a name; the id then says which is which. */
+      var names = cams.map(function (c) { return c.name ? String(c.name) : String(c.id); });
+      var labels = names.map(function (n, at) {
+        return names.indexOf(n) === names.lastIndexOf(n) ? n : n + ' · ' + ids[at];
+      });
+      var sig = JSON.stringify([ids, labels]);
       if (sig === cameraOptionSig) return;
       cameraOptionSig = sig;
 
@@ -1078,8 +1107,8 @@ export const view = {
       selCamera.select.appendChild(h('option', { value: '', text: 'All cameras' }));
       for (var i = 0; i < cams.length; i++) {
         selCamera.select.appendChild(h('option', {
-          value: String(cams[i].id),
-          text: cams[i].name ? String(cams[i].name) : String(cams[i].id)
+          value: ids[i],
+          text: labels[i]
         }));
       }
       var want = filters.camera || current;
@@ -1116,6 +1145,13 @@ export const view = {
       return query;
     }
 
+    /* A custom range that ended, by the server's clock (which the range is
+       written in). Every read of it is the same, and an expensive one. */
+    function rangeIsPast() {
+      return filters.range === 'custom' && !!filters.start && !!filters.end &&
+        !!serverMinute && filters.end < serverMinute;
+    }
+
     function keyOf(entry, tally) {
       var base = String(entry.timestamp) + '|' + levelKey(entry.level) + '|' +
         String(entry.camera || '') + '|' + String(entry.message || '');
@@ -1129,11 +1165,15 @@ export const view = {
       if (aborts.logs) aborts.logs.abort();
       var ctrl = typeof AbortController === 'function' ? new AbortController() : null;
       aborts.logs = ctrl;
+      logsSettled = false;
+      var past = rangeIsPast();
 
       return api.logs(logQuery(), { signal: ctrl ? ctrl.signal : undefined, timeout: 15000 })
         .then(function (data) {
           if (dead) return;
           if (aborts.logs === ctrl) aborts.logs = null;
+          logsSettled = past;
+          paintCountdown();
           if (logsFailing) {
             logsFailing = false;
             closePollToast('logs');
@@ -1364,8 +1404,8 @@ export const view = {
     disposers.push(on(btnAuto, 'click', function () {
       autoRefresh = !autoRefresh;
       btnAuto.setAttribute('aria-pressed', autoRefresh ? 'true' : 'false');
-      btnAuto.setAttribute('aria-label', autoRefresh
-        ? 'Pause automatic log refresh' : 'Resume automatic log refresh');
+      btnAuto.setAttribute('aria-label', autoRefresh ? AUTO_PAUSE : AUTO_RESUME);
+      btnAuto.title = autoRefresh ? AUTO_PAUSE : AUTO_RESUME;
       btnAuto.className = 'btn ' + (autoRefresh ? 'btn--ghost' : 'btn--secondary');
       if (autoRefresh) startTimers(); else stopTimers();
       paintCountdown();
@@ -1449,6 +1489,7 @@ export const view = {
     function paintCountdown() {
       if (!autoRefresh) { countdownEl.textContent = 'paused'; return; }
       if (!store.state.visible) { countdownEl.textContent = 'idle'; return; }
+      if (logsSettled) { countdownEl.textContent = 'past range'; return; }
       countdownEl.textContent = 'refresh in ' + countdown + 's';
     }
 
@@ -1463,10 +1504,15 @@ export const view = {
       stopTimers();
       countdown = Math.round(LOG_MS / 1000);
       if (!autoRefresh || !store.state.visible) { paintCountdown(); return; }
-      timers.monitor = window.setInterval(function () { loadMonitor(false); }, MONITOR_MS);
+      /* A tick waits for the answer still on its way. Each one used to abort
+         the request before it, so an answer slower than the interval never
+         showed, and neither did the timeout that would have said so. */
+      timers.monitor = window.setInterval(function () {
+        if (!aborts.monitor) loadMonitor(false);
+      }, MONITOR_MS);
       timers.logs = window.setInterval(function () {
         countdown = Math.round(LOG_MS / 1000);
-        loadLogs(false);
+        if (!aborts.logs && !logsSettled) loadLogs(false);
       }, LOG_MS);
       timers.tick = window.setInterval(function () {
         countdown = countdown > 1 ? countdown - 1 : Math.round(LOG_MS / 1000);
@@ -1487,8 +1533,8 @@ export const view = {
       if (state.visible) { startTimers(); refreshAll(false); }
       else {
         stopTimers();
-        if (aborts.monitor) aborts.monitor.abort();
-        if (aborts.logs) aborts.logs.abort();
+        if (aborts.monitor) { aborts.monitor.abort(); aborts.monitor = null; }
+        if (aborts.logs) { aborts.logs.abort(); aborts.logs = null; }
         paintCountdown();
       }
     }));

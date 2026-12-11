@@ -3610,6 +3610,7 @@ body.is-locked{
   position:relative;display:flex;flex-direction:column;gap:var(--s-3);
   border-radius:var(--r-md);
   -webkit-touch-callout:none;           /* long-press enters selection mode */
+  -webkit-user-select:none;user-select:none;   /* …and must not select the hidden link text */
   transition:transform var(--dur-fast) var(--ease-out),
              opacity var(--dur) var(--ease-out);
 }
@@ -4630,6 +4631,9 @@ body.is-locked{
   -webkit-overflow-scrolling:touch;
   background:var(--c-surface-sunken);
 }
+/* On the clip page it sits in the page's own flow, which a full log would
+   make dozens of phone screens long. */
+#at-clip-log .logview{ max-height:60vh; }
 /* Virtualisation spacers keep the scrollbar honest above 500 rows. */
 .logview__spacer{ display:block;width:100%; }
 

@@ -257,6 +257,14 @@ export var api = {
     return request('GET', '/api/clip/' + encodePath(path), opts);
   },
 
+  /** The clips before and after this one in the list `query` describes (the
+      filters and sort of /api/recordings): { prev, next, index, total }.
+      All null but the total when the clip is not in that list. */
+  neighbors: function (path, query, opts) {
+    return request('GET', '/api/recordings/neighbors' +
+      qs(Object.assign({ path: path }, query || {})), opts);
+  },
+
   calendar: function (opts) {
     return request('GET', '/api/recordings/calendar', opts);
   },
@@ -316,9 +324,11 @@ export var api = {
       .then(function () { return true; });
   },
 
+  /* No timeout: the server removes hundreds of clips one at a time, and
+     giving up on the answer reported a failure while it carried on. */
   bulkDelete: function (paths, opts) {
     return request('POST', '/recordings/bulk_delete',
-      Object.assign({ body: { paths: paths } }, opts || {}));
+      Object.assign({ body: { paths: paths }, timeout: 0 }, opts || {}));
   },
 
   reprocess: function (path, settings, opts) {

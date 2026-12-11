@@ -133,6 +133,7 @@ export function createStore(initial) {
      route        { path, params }
      chrome       see above
      savedViews   [{ id, name, query, count }] — persisted in localStorage
+     deletingClips { path: 'pending' | 'gone' } — see markClipDeleting below
      visible      document visibility, so pollers can consult it
    ------------------------------------------------------------------------- */
 export var store = createStore({
@@ -148,8 +149,24 @@ export var store = createStore({
   route: null,
   visible: true,
   savedViews: [],
+  deletingClips: {},
   chrome: {}
 });
+
+/**
+ * A clip deleted from its own page: 'pending' while the Undo is still up,
+ * 'gone' once the server has removed it, null when it was put back. The page
+ * that deletes is not the page that lists, so the mark lives here; without
+ * it the archive kept showing the clip, and opening it was a 404. 'gone'
+ * stays, because a list fetched before the delete may still arrive, and a
+ * clip's path is never used twice.
+ */
+export function markClipDeleting(path, state) {
+  var next = Object.assign({}, store.get('deletingClips'));
+  if (state) next[path] = state;
+  else delete next[path];
+  store.set({ deletingClips: next });
+}
 
 /* --- localStorage helpers --------------------------------------------------
    Storage throws in a private window on iOS; every access is guarded and the

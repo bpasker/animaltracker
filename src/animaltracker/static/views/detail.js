@@ -13,8 +13,8 @@
      alert(). POST /recordings/reprocess is a long request that resolves when
      the post-processor is finished; we do not await it for the UI. We show an
      indeterminate meter, an elapsed clock and a live inline log, and we poll
-     GET /api/clip (its `reprocessing` flag) and GET /recordings/log for the
-     sidecar as it lands. A 409 means somebody else already started the job —
+     GET /api/clip (its `reprocessing` flag); GET /recordings/log is read once,
+     when the job ends. A 409 means somebody else already started the job —
      the server hands back that job's start time, so we adopt it and keep
      polling instead of showing an error.
    · Delete is deferred, not soft. The server has no undo window, so the UNDO
@@ -32,7 +32,7 @@ import { api } from '../core/api.js';
 import { toast } from '../core/toast.js';
 import { dialog, sheet, isOverlayOpen } from '../core/overlay.js';
 import { router } from '../core/router.js';
-import { store } from '../core/store.js';
+import { store, markClipDeleting } from '../core/store.js';
 import {
   clockTime, longDate, dayKey, fileSize, durationClock, speciesClass,
   isUnclassified, pct, confidenceSegments, joinMeta, filmClass, parseServerTime,
@@ -47,6 +47,7 @@ var TICK_MS = 1000;
 var LANES = 3;                    /* .scrub__lanes is 12px tall @ 5px pitch */
 var SEEK_STEP = 5;                /* arrow keys */
 var PAGE_STEP = 30;               /* PageUp / PageDown */
+var LOG_ROWS = 200;               /* a long clip's sidecar has thousands of entries */
 
 /* Query keys that describe the filtered result set this clip was opened from.
    They ride along on every navigation so prev/next and Back stay inside the
@@ -402,7 +403,7 @@ function copyText(text, okMessage) {
 /** The archive's URL query as the list API wants it: `cameras` is `camera`
     there, and an open day in the month view is that day. */
 function neighborsQuery(query) {
-  var q = { limit: 500, offset: 0 };
+  var q = {};
   var cameras = query.cameras || query.camera;
   if (cameras) q.camera = cameras;
   ['location', 'species', 'from', 'to', 'q', 'sort'].forEach(function (k) {
@@ -413,30 +414,25 @@ function neighborsQuery(query) {
 }
 
 function loadNeighbors() {
-  var q = neighborsQuery(S.query);
-  api.recordings(q, { signal: signal() }).then(function (payload) {
+  api.neighbors(S.path, neighborsQuery(S.query), { signal: signal() }).then(function (payload) {
     if (!S || S.dead) return;
-    var clips = (payload && payload.clips) || [];
-    var idx = -1;
-    for (var i = 0; i < clips.length; i++) {
-      if (clips[i].path === S.path) { idx = i; break; }
-    }
-    if (idx < 0 && S.els.live) {
-      S.els.live.textContent =
-        'This clip is outside the first 500 results, so previous and next are unavailable.';
-    }
+    var n = payload || {};
     S.neighbors = {
-      list: clips,
-      index: idx,
-      total: num(payload && payload.total, clips.length),
-      prev: idx > 0 ? clips[idx - 1] : null,
-      next: idx >= 0 && idx < clips.length - 1 ? clips[idx + 1] : null
+      prev: n.prev || null,
+      next: n.next || null,
+      index: typeof n.index === 'number' ? n.index : null,
+      total: num(n.total, 0)
     };
+    if (S.neighbors.index === null && S.els.live) {
+      S.els.live.textContent =
+        'This clip is not among these results, so previous and next are unavailable.';
+    }
     paintNeighbors();
   }, function (err) {
     if (!S || S.dead || api.isAbort(err)) return;
     S.neighbors = null;
     paintNeighbors();
+    if (err && err.status === 404) return;   /* a server from before this call */
     /* Rule 8: a failed fetch is never silent. This one blocks nothing, so
        it drains rather than waiting to be dismissed. */
     toast.error('Could not load the previous and next clips', {
@@ -463,15 +459,15 @@ function paintNeighbors() {
       : 'Next clip in this result set');
   }
   if (S.els.position) {
-    S.els.position.textContent = n && n.index >= 0
-      ? (n.index + 1) + ' of ' + n.list.length
+    S.els.position.textContent = n && n.index !== null
+      ? (n.index + 1) + ' of ' + n.total
       : '';
   }
 }
 
 function step(dir) {
   var n = S.neighbors;
-  if (!n) return;
+  if (!n || n.index === null) return;
   var target = dir < 0 ? n.prev : n.next;
   if (!target) {
     toast.info(dir < 0 ? 'This is the first clip in the set' : 'This is the last clip in the set');
@@ -692,6 +688,9 @@ function togglePlay() {
     var p = v.play();
     if (p && p.catch) {
       p.catch(function (err) {
+        /* Leaving the page, or pausing before the first frame, ends the
+           play() promise too; nothing was blocked. */
+        if (!S || S.dead || v !== S.els.video || (err && err.name === 'AbortError')) return;
         showNotice('The browser blocked playback. Press play again.');
         toast.error('Could not start playback', {
           detail: (err && err.message) || 'The browser blocked it.', timeout: 6000
@@ -1164,7 +1163,7 @@ function paintJobState() {
 
   var elapsed = Math.max(0, Math.round((Date.now() - job.startedAt) / 1000));
   st.hidden = false;
-  st.textContent = (job.adopted
+  st.textContent = (job.adopted && !job.lost
     ? 'An analysis of this clip was already running (started ' + job.startedLabel + ').'
     : 'Reanalyzing with SpeciesNet.') +
     ' Elapsed ' + durationClock(elapsed) + '. ' +
@@ -1370,8 +1369,9 @@ function startReanalyze(overrides) {
   var species = (S.clip && S.clip.species) || 'this clip';
   S.job = {
     startedAt: Date.now(),
-    startedLabel: clockTime(new Date().toISOString()),
+    startedLabel: clockTime(Date.now() / 1000),
     adopted: false,
+    overrides: overrides,
     note: 'Sent to the post-processor.',
     lines: []
   };
@@ -1449,6 +1449,20 @@ function onReanalyzeFail(err) {
     return;
   }
 
+  if (err && err.status === 0 && S.job) {
+    /* The connection ended, not the job: a phone that locks drops the
+       request and the server carries on. The polling finds out, as it does
+       for a job somebody else started. */
+    S.job.adopted = true;
+    S.job.lost = true;
+    S.job.note = 'The connection dropped. Checking whether the server is still on it.';
+    if (S.job.toast) S.job.toast.update({ detail: S.job.note });
+    jobLog('Connection lost: ' + api.describe(err), 'warn');
+    paintJobState();
+    startJobPolling();
+    return;
+  }
+
   if (S.job && S.job.toast) S.job.toast.close();
   S.job = null;
   stopJobPolling();
@@ -1484,9 +1498,9 @@ function stopJobPolling() {
 }
 
 /**
- * While a job runs we watch two things: the clip payload's `reprocessing`
- * flag (the server's own truth about whether a job is in flight) and the
- * sidecar log, which appears when the post-processor writes it.
+ * While a job runs we watch the clip payload's `reprocessing` flag, the
+ * server's own truth about whether a job is in flight. The sidecar is
+ * written once, at the end, and can be megabytes: it is read once, then.
  */
 function pollJob() {
   api.clip(S.path, { signal: signal(), timeout: 10000 }).then(function (payload) {
@@ -1498,7 +1512,8 @@ function pollJob() {
          were waiting for it. */
       S.job = adoptedJob('Picked up by the post-processor while this page was open.');
     }
-    if (S.job && payload && payload.reprocessing && S.job.note !== 'Running on the server.') {
+    if (S.job && payload && payload.reprocessing) {
+      S.job.seen = true;
       S.job.note = 'Running on the server.';
     }
     if (S.job && S.job.adopted && payload && !payload.reprocessing) {
@@ -1507,13 +1522,17 @@ function pollJob() {
          clear it, and a clip that keeps its name sends no rename to follow.
          Left alone, the page polled every two seconds for as long as it
          stayed open, counting "Elapsed" upwards with Reanalyze disabled. */
+      var lost = S.job.lost ? S.job : null;
       dropJob();
-      jobLog('The analysis has finished.', 'info');
+      if (lost) reportLostJob(lost);
+      else jobLog('The analysis has finished.', 'info');
     } else if (S.job && wasReprocessing && !payload.reprocessing) {
       S.job.note = 'Finishing up — writing thumbnails and the log.';
     }
     if (!S.job && payload && !payload.reprocessing && payload.analysis !== 'queued') {
-      /* Nothing left to wait for: analysed in place, or no longer queued. */
+      /* Nothing left to wait for: analysed in place, or no longer queued.
+         No poller means the job's own answer came first and read the log. */
+      if (S.jobPoller) loadProcessingLog(true);
       stopJobPolling();
     }
     paintJobState();
@@ -1530,7 +1549,23 @@ function pollJob() {
     if (S.job) S.job.note = 'Progress check failed: ' + api.describe(err);
     paintJobState();
   });
-  loadProcessingLog(true);
+}
+
+/** The job whose answer was lost with the connection is not running now. */
+function reportLostJob(job) {
+  if (job.seen) {
+    jobLog('The reanalysis has ended.', 'info');
+    toast.info('Reanalysis ended', {
+      detail: 'The connection dropped while it ran. This page shows what the server has now.'
+    });
+    return;
+  }
+  /* Never seen running: it may have been quick, or never have arrived. */
+  jobLog('The server is not working on this clip.', 'warn');
+  closeWithPage(toast.error('Could not confirm the reanalysis', {
+    detail: 'The connection dropped before the server was seen working on this clip.',
+    retry: function () { startReanalyze(job.overrides); }
+  }));
 }
 
 /** Forget the job and close its progress toast. Progress toasts have no
@@ -1545,7 +1580,7 @@ function dropJob() {
 function adoptedJob(note) {
   return {
     startedAt: Date.now(),
-    startedLabel: clockTime(new Date().toISOString()),
+    startedLabel: clockTime(Date.now() / 1000),
     adopted: true,
     note: note
   };
@@ -1579,6 +1614,7 @@ function buildLogSection() {
     S.logOpen = !S.logOpen;
     toggle.setAttribute('aria-expanded', S.logOpen ? 'true' : 'false');
     S.els.logRegion.hidden = !S.logOpen;
+    paintProcessingLog();
     if (S.logOpen && S.log === null && !S.logMissing) loadProcessingLog(false);
   }));
 
@@ -1640,6 +1676,62 @@ function loadProcessingLog(quiet) {
   });
 }
 
+/** What the post-processor and the PTZ tracker noted along the way. */
+function entryRows(data) {
+  var rows = [];
+  var i;
+  var fps = num(data.video && data.video.fps, 0);
+  var sum = data.analysis_summary;
+  if (sum) {
+    rows.push({ key: 'summary', level: 'info', ts: 'summary', msg: joinMeta(
+      plural(num(sum.frames_analyzed, 0), 'frame') + ' analyzed',
+      num(sum.frames_with_detections, 0) + ' with detections',
+      num(sum.frames_with_no_animal, 0) + ' with no animal',
+      num(sum.frames_filtered_other, 0) + ' filtered') });
+  }
+
+  var entries = Array.isArray(data.log_entries) ? data.log_entries : [];
+  for (i = 0; i < entries.length; i++) {
+    var e = entries[i] || {};
+    /* One for every empty frame, most of a clip; the summary counts them. */
+    if (e.reason === 'no_animal_detected') continue;
+    var event = String(e.event || 'entry');
+    rows.push({
+      key: 'entry-' + i,
+      level: /error/.test(event) ? 'error' : (/filtered/.test(event) ? 'debug' : 'info'),
+      /* -1: about the whole clip, not one frame. */
+      ts: !(e.frame_idx >= 0) ? 'clip'
+        : (fps ? (e.frame_idx / fps).toFixed(1) + ' s' : 'frame ' + e.frame_idx),
+      msg: joinMeta(
+        event.replace(/_/g, ' '),
+        e.track_id === null || e.track_id === undefined ? null : 'track ' + e.track_id,
+        e.species || null,
+        e.confidence ? pct(e.confidence) : null,
+        e.reason || null)
+    });
+  }
+
+  var moves = Array.isArray(data.ptz_decisions) ? data.ptz_decisions : [];
+  for (i = 0; i < moves.length; i++) {
+    var m = moves[i] || {};
+    rows.push({
+      key: 'ptz-' + i,
+      level: 'debug',
+      ts: clockTime(m.timestamp, { seconds: true }),
+      msg: joinMeta('PTZ ' + String(m.event || 'decision').replace(/_/g, ' '), m.mode || null,
+        m.details && Object.keys(m.details).length ? JSON.stringify(m.details) : null)
+    });
+  }
+
+  if (rows.length > LOG_ROWS) {
+    var more = rows.length - LOG_ROWS;
+    rows = rows.slice(0, LOG_ROWS);
+    rows.push({ key: 'more', level: 'info', ts: '',
+      msg: plural(more, 'more line') + '. Copy JSON has them all.' });
+  }
+  return rows;
+}
+
 /** Turn the sidecar JSON plus this session's own events into log rows. */
 function logRows() {
   var rows = [];
@@ -1682,24 +1774,7 @@ function logRows() {
         });
       }
     }
-    /* Some deployments write a flat event array; render it if present. */
-    var events = data.log || data.events;
-    if (Array.isArray(events)) {
-      for (i = 0; i < events.length; i++) {
-        var e = events[i];
-        if (e === null || e === undefined) continue;
-        if (typeof e === 'string') {
-          rows.push({ key: 'ev-' + i, level: 'info', ts: '', msg: e });
-        } else {
-          rows.push({
-            key: 'ev-' + i,
-            level: String(e.level || 'info').toLowerCase(),
-            ts: e.time || e.timestamp || '',
-            msg: String(e.message || e.msg || JSON.stringify(e))
-          });
-        }
-      }
-    }
+    rows = rows.concat(entryRows(data));
   } else if (S.logMissing && !S.logError) {
     rows.push({ key: 'none', level: 'warn', ts: '', msg: S.logNote || 'No processing log on disk.' });
   }
@@ -1709,7 +1784,7 @@ function logRows() {
     rows.push({
       key: 'job-' + i,
       level: lines[i].level,
-      ts: clockTime(lines[i].at.toISOString(), { seconds: true }),
+      ts: clockTime(lines[i].at.getTime() / 1000, { seconds: true }),
       msg: lines[i].message
     });
   }
@@ -1718,7 +1793,7 @@ function logRows() {
 
 function paintProcessingLog() {
   var body = S.els.logBody;
-  if (!body) return;
+  if (!body || !S.logOpen) return;      /* opening it paints it */
   var rows = logRows();
 
   if (!rows.length) {
@@ -1776,7 +1851,8 @@ function confirmDelete() {
 
   /* Optimistic + undo, per the reversibility rule. We leave for the grid at
      once; the toast (which lives in the shell, not in this view) holds the
-     DELETE until its deadline. */
+     DELETE until its deadline, and the mark keeps the clip off the grid. */
+  markClipDeleting(path, 'pending');
   toast('1 clip deleted', {
     kind: 'danger',
     detail: label,
@@ -1784,13 +1860,16 @@ function confirmDelete() {
       label: 'Undo',
       onUndo: function () {
         cancelled = true;
+        markClipDeleting(path, null);
         toast.info('Delete cancelled', { detail: species + ' is still on disk.' });
       },
       onExpire: function () {
         if (cancelled) return;
         api.deleteClip(path).then(function () {
+          markClipDeleting(path, 'gone');
           toast.success('1 clip removed from disk', { detail: species + ' · ' + fileSize(clip.size) + ' freed' });
         }, function (err) {
+          markClipDeleting(path, null);
           toast.error('Could not delete 1 clip', {
             detail: api.describe(err) + ' It is still on disk.',
             action: {
@@ -1811,6 +1890,7 @@ function confirmDelete() {
 function installKeys() {
   keep(on(document, 'keydown', function (ev) {
     if (!S || S.dead) return;
+    if (ev.defaultPrevented) return;      /* a menu or the player used it */
     if (isOverlayOpen()) return;
     if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
     var t = ev.target;

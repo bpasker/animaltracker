@@ -39,6 +39,7 @@ import {
 
 var PAGE = 60;                 /* clips per append */
 var MAX_PAGE = 500;            /* the server's hard cap */
+var MONTH_PAGES = 4;           /* of MAX_PAGE, at most, to count a filtered month */
 var SKEL_FIRST = 12;           /* skeleton cards on first paint */
 var SKEL_TAIL = 4;             /* skeleton cards while appending */
 var UNDO_MS = 6000;
@@ -389,6 +390,13 @@ function reportError(where, err, retry) {
   if (api.isAbort(err)) return;
   var t = toast.error(where, { detail: api.describe(err), retry: retry });
   if (S) track(function () { t.close(); });
+  return t;
+}
+
+/** The archive answered: whatever said it did not comes down. */
+function archiveAnswered() {
+  S.error = null;
+  if (S.errorToast) { S.errorToast.close(); S.errorToast = null; }
 }
 
 /* ============================================================================
@@ -661,16 +669,25 @@ function gridEmpty() {
    GRID
    ========================================================================= */
 
+/** Deleted on its own page, where the Undo may still be up (core/store.js). */
+function deletedElsewhere(path) {
+  return !!store.get('deletingClips')[path];
+}
+
+/** Off the screen, though the model still holds it. */
+function isMasked(path) {
+  if (deletedElsewhere(path)) return true;
+  /* A clip being deleted stays in the list for one animation frame set, so
+     the collapse is seen; then the mask takes it out. */
+  return S.pendingDelete.has(path) && !S.collapsing.has(path);
+}
+
+function unmasked(clips) {
+  return clips.filter(function (c) { return !isMasked(c.path); });
+}
+
 function visibleClips() {
-  var out = [];
-  for (var i = 0; i < S.clips.length; i++) {
-    var path = S.clips[i].path;
-    /* A clip being deleted stays in the list for one animation frame set, so
-       the collapse is seen; then the mask takes it out. */
-    if (S.pendingDelete.has(path) && !S.collapsing.has(path)) continue;
-    out.push(S.clips[i]);
-  }
-  return out;
+  return unmasked(S.clips);
 }
 
 function groupByDay(clips) {
@@ -783,19 +800,24 @@ function renderGrid() {
 
   renderCount();
   renderSelbar();
+  /* The open day's cards carry the same selection and pending deletes. */
+  if (S.view === 'month' && S.day.clips) renderDayPanel();
 }
 
 function renderCount() {
   var shown = visibleClips().length;
+  /* The server still counts a clip whose delete, from its own page, is in
+     its Undo window; this view's own deletes are taken off S.total already. */
+  var total = S.total - S.clips.filter(function (c) { return deletedElsewhere(c.path); }).length;
   var text = S.loading && !shown ? 'Loading the archive…'
-    : plural(S.total, 'clip') + (S.total > shown ? ' · ' + shown + ' loaded' : '');
+    : plural(total, 'clip') + (total > shown ? ' · ' + shown + ' loaded' : '');
   S.els.count.textContent = text;
 
   var speciesCount = (S.universe.species || []).length;
   store.setChrome({
     title: 'Recordings',
     subtitle: S.loading && !shown ? 'Loading…' : joinMeta(
-      plural(S.total, 'clip'),
+      plural(total, 'clip'),
       speciesCount ? plural(speciesCount, 'species', 'species') : '',
       S.total < S.archiveTotal ? 'of ' + S.archiveTotal : ''),
     actions: S.chromeActions,
@@ -812,6 +834,10 @@ function renderCount() {
 function loadGrid(force) {
   if (!alive()) return;
   var signal = abortRequest('grid');
+  /* Both still carry the filters of before; landing after this answer they
+     put other clips, and another total, under the filter now showing. */
+  abortRequest('refresh');
+  abortRequest('more');
   S.loading = true;
   S.loadingMore = false;
   S.error = null;
@@ -821,6 +847,7 @@ function loadGrid(force) {
   var q = apiQuery(S.filters, { limit: PAGE, offset: 0 });
   api.recordings(q, { signal: signal }).then(function (data) {
     if (!alive()) return;
+    archiveAnswered();
     S.loading = false;
     S.clips = data.clips || [];
     S.total = data.total || 0;
@@ -836,7 +863,8 @@ function loadGrid(force) {
     S.loading = false;
     S.error = err;
     renderGrid();
-    reportError('Could not load the archive', err, function () { loadGrid(true); });
+    if (S.errorToast) S.errorToast.close();      /* one at a time */
+    S.errorToast = reportError('Could not load the archive', err, function () { loadGrid(true); });
   });
 }
 
@@ -891,7 +919,6 @@ function loadUniverse() {
     });
 }
 
-/** A silent refresh: new clips are merged in; scroll, selection and focus stay. */
 /** Selection, focus and the delete queue are keyed by path; a renamed clip
     keeps its place in them. */
 function followRename(oldPath, newPath) {
@@ -908,17 +935,45 @@ function followRename(oldPath, newPath) {
   });
 }
 
-function refreshGrid() {
+/** Remember what the reader is looking at; the returned function puts it back
+    where it was. Safari does not do this itself, so clips landing at the top
+    pushed the list down under the finger. At the top of the list there is
+    nothing to hold: new clips are meant to be seen arriving. */
+function holdPlace() {
+  var seen = [];
+  if (S.els.groups.getBoundingClientRect().top < 0) {
+    var tiles = S.els.groups.querySelectorAll('.cliptile');
+    for (var i = 0; i < tiles.length; i++) {
+      var box = tiles[i].getBoundingClientRect();
+      if (box.bottom <= 0) continue;
+      if (box.top > window.innerHeight) break;
+      seen.push({ el: tiles[i], top: box.top });
+    }
+  }
+  return function () {
+    for (var j = 0; j < seen.length; j++) {
+      if (!S.els.groups.contains(seen[j].el)) continue;   /* deleted meanwhile */
+      var moved = seen[j].el.getBoundingClientRect().top - seen[j].top;
+      if (Math.abs(moved) > 1) window.scrollBy(0, moved);
+      return;
+    }
+  };
+}
+
+/** A silent refresh: new clips are merged in; scroll, selection and focus stay.
+    `limit` is its own second try, with a longer page (see below). */
+function refreshGrid(limit) {
   if (!alive()) return;
   if (S.loading || S.loadingMore || !store.get('visible')) return;
   var signal = abortRequest('refresh');
-  api.recordings(apiQuery(S.filters, { limit: PAGE, offset: 0 }), { signal: signal })
+  api.recordings(apiQuery(S.filters, { limit: limit || PAGE, offset: 0 }), { signal: signal })
     .then(function (data) {
       if (!alive()) return;
       var incoming = data.clips || [];
       var known = {};
       for (var i = 0; i < S.clips.length; i++) known[clipKey(S.clips[i])] = S.clips[i];
       var fresh = [];
+      var page = [];              /* this page, with the objects the cards hold */
       var seen = {};
       var oldest = Infinity;
       for (var j = 0; j < incoming.length; j++) {
@@ -927,6 +982,7 @@ function refreshGrid() {
         seen[key] = true;
         if (typeof inc.epoch === 'number' && inc.epoch < oldest) oldest = inc.epoch;
         var cur = known[key];
+        page.push(cur || inc);
         if (!cur) { fresh.push(inc); continue; }
         if (cur.path !== inc.path) followRename(cur.path, inc.path);
         /* The server sends `analysis` only while there is something to say
@@ -938,12 +994,29 @@ function refreshGrid() {
         if (!('analysis' in inc)) cur.analysis = null;
         Object.assign(cur, inc);
       }
+      var complete = !data.has_more;
+      /* Nothing here is known: more clips arrived than the page holds (the
+         tab was away for a day). Merged, the ones in between would never
+         load, and paging would ask for an offset inside what is already
+         here, get only known clips back, and never move again. So ask once
+         more for a page that reaches the list; when even that cannot, the
+         new page replaces it. The selection is by path and stays. */
+      if (S.filters.sort === 'newest' && !complete && S.clips.length &&
+          fresh.length && fresh.length === incoming.length) {
+        var reach = Math.min(MAX_PAGE, Math.max(0, (data.total || 0) - S.total) + PAGE * 2);
+        if (!limit) { refreshGrid(reach); return; }
+        abortRequest('more');
+        S.loadingMore = false;
+        S.clips = [];
+      }
+      var newest = S.clips.reduce(function (top, c) {
+        return typeof c.epoch === 'number' && c.epoch > top ? c.epoch : top;
+      }, -Infinity);
       /* This page is the newest slice of the archive (or all of it when there
          is no more), so a known clip inside its window that the server no
          longer lists is gone: deleted, or a false positive the
          post-processor removed. Older pages were not refreshed and stay. */
       var before = S.clips.length;
-      var complete = !data.has_more;
       /* An empty page still answers: with no more to come it means nothing
          matches any more, and every card on screen is stale. Only an empty
          page that claims more behind it is uninformative — there is no
@@ -956,9 +1029,14 @@ function refreshGrid() {
         });
       }
       var pruned = before - S.clips.length;
-      if (fresh.length) {
-        if (S.filters.sort === 'newest') S.clips = fresh.concat(S.clips);
-        else S.clips = S.clips.concat(fresh);
+      if (S.filters.sort === 'newest') {
+        /* In the server's order, and what is left outside the page is older.
+           "Not here yet" is not "new": a delete pulls the next older clip
+           onto the page, and putting those first set an older day above
+           Today. */
+        S.clips = page.concat(S.clips.filter(function (c) { return !seen[clipKey(c)]; }));
+      } else if (fresh.length) {
+        S.clips = S.clips.concat(fresh);
       }
       if (fresh.length || pruned) {
         S.offset = S.clips.length;
@@ -977,9 +1055,16 @@ function refreshGrid() {
       S.archiveTotal = typeof data.archive_total === 'number'
         ? data.archive_total : S.archiveTotal;
       S.facets = data.facets || S.facets;
+      /* The first load may have failed, and this is the one that worked. */
+      var recovered = !!S.error;
+      archiveAnswered();
+      S.hasMore = !complete && (S.hasMore || S.clips.length < S.total);
+      var putBack = fresh.length || pruned ? holdPlace() : null;
       renderGrid();
-      if (fresh.length) {
-        S.els.live.textContent = plural(fresh.length, 'new clip') + ' added';
+      if (putBack) putBack();
+      var arrived = recovered ? 0 : fresh.filter(function (c) { return c.epoch > newest; }).length;
+      if (arrived) {
+        S.els.live.textContent = plural(arrived, 'new clip') + ' added';
       }
     }).catch(function (err) {
       if (!alive() || api.isAbort(err)) return;
@@ -1192,11 +1277,14 @@ function commitDelete(batch, restoreTotal) {
     S.deleteBatches.delete(batch);
     /* Success: drop them from the model for good. Refused ones come back. */
     S.clips = S.clips.filter(function (c) { return deleted.indexOf(c.path) < 0; });
+    if (S.day.clips) {
+      S.day.clips = S.day.clips.filter(function (c) { return deleted.indexOf(c.path) < 0; });
+    }
     paths.forEach(function (p) { S.pendingDelete.delete(p); S.collapsing.delete(p); });
     if (refused.length && typeof restoreTotal === 'number') S.total = restoreTotal - deleted.length;
     S.offset = S.clips.length;
     renderGrid();
-    if (S.view === 'month') loadMonth(true);
+    if (S.view === 'month') refreshMonth();
   }).catch(function (err) {
     /* Failure returns every card to its exact position. */
     if (S) {
@@ -1783,8 +1871,8 @@ function calendarMonthData(year, month) {
   return m || null;
 }
 
-function loadCalendar() {
-  if (S.calendar || S.calendarLoading) return;
+function loadCalendar(force) {
+  if (S.calendarLoading || (S.calendar && !force)) return;
   S.calendarLoading = true;
   var signal = abortRequest('calendar');
   api.calendar({ signal: signal }).then(function (data) {
@@ -1796,6 +1884,9 @@ function loadCalendar() {
     if (!alive()) return;
     S.calendarLoading = false;
     if (api.isAbort(err)) return;
+    /* The figures it was meant to renew are still up, and the month request
+       that goes with it reports the failure. */
+    if (S.calendar) return;
     S.calendarError = err;
     if (S.view === 'month') renderMonth();
     reportError('Could not load the calendar', err, function () { S.calendarError = null; loadCalendar(); });
@@ -1806,14 +1897,18 @@ function loadCalendar() {
  * The calendar endpoint takes no filters, so filtered cell counts are derived
  * from the month's own clips. "18 clips" therefore always means 18 MATCHING
  * clips, which is what the month view promises.
+ *
+ * `quiet` renews a month already on screen without blanking it.
  */
-function loadMonth(force) {
+function loadMonth(quiet) {
   if (!alive()) return;
   var b = monthBounds(S.year, S.month);
   var token = S.year + '-' + S.month + '|' + JSON.stringify(S.filters);
-  if (!force && S.monthToken === token && S.monthClips) return;
+  /* Another month, or the same one under other filters: not to be shown. */
+  if (S.monthToken !== token) { S.monthClips = null; S.monthTruncated = false; }
+  quiet = !!(quiet && S.monthClips);
   S.monthToken = token;
-  S.monthLoading = true;
+  S.monthLoading = !quiet;
   S.monthError = null;
   renderMonth();
 
@@ -1823,26 +1918,54 @@ function loadMonth(force) {
     sort: 'oldest',
     from: f.from && f.from > b.from ? f.from : b.from,
     to: f.to && f.to < b.to ? f.to : b.to
-  }), { limit: MAX_PAGE, offset: 0 });
+  }), { limit: MAX_PAGE });
 
-  api.recordings(q, { signal: signal }).then(function (data) {
-    if (!alive()) return;
+  /* Unfiltered, the calendar has every day's count and one page is enough
+     for the pictures. Filtered, only the clips themselves can be counted, so
+     a busy month takes more than one. */
+  function page(got) {
+    return api.recordings(Object.assign({}, q, { offset: got.length }), { signal: signal })
+      .then(function (data) {
+        if (!alive()) return null;
+        var add = data.clips || [];
+        var clips = got.concat(add);
+        if (data.has_more && add.length && filtersActive(f) &&
+            clips.length < MAX_PAGE * MONTH_PAGES) return page(clips);
+        return { clips: clips, truncated: !!data.has_more };
+      });
+  }
+
+  page([]).then(function (month) {
+    if (!alive() || !month) return;
     S.monthLoading = false;
-    S.monthClips = data.clips || [];
-    S.monthTruncated = !!data.has_more;
+    S.monthClips = month.clips;
+    S.monthTruncated = month.truncated;
     renderMonth();
   }).catch(function (err) {
     if (!alive() || api.isAbort(err)) return;
+    if (quiet) {
+      if (api.isDisconnected(err)) return;
+      toast.error('Could not refresh this month', { detail: api.describe(err), timeout: 6000 });
+      return;
+    }
     S.monthLoading = false;
     S.monthError = err;
     renderMonth();
-    reportError('Could not load this month', err, function () { loadMonth(true); });
+    reportError('Could not load this month', err, function () { loadMonth(); });
   });
+}
+
+/** The month, its calendar and the open day again, in place: on coming back
+    to the view or the tab, and after a delete. */
+function refreshMonth() {
+  loadCalendar(true);
+  loadMonth(true);
+  if (S.day.clips) loadDay(S.day.date, true);
 }
 
 function monthDayIndex() {
   var index = {};
-  (S.monthClips || []).forEach(function (c) {
+  unmasked(S.monthClips || []).forEach(function (c) {
     var key = c.date;
     if (!index[key]) index[key] = { count: 0, species: [], thumbs: [] };
     var slot = index[key];
@@ -1862,17 +1985,32 @@ function renderMonth() {
   var index = monthDayIndex();
   var unfiltered = calendarMonthData(S.year, S.month);
   var filtered = filtersActive(S.filters);
+  /* Without every clip of the month in hand, a day counted from the clips is
+     short; the calendar has them all, but knows nothing of filters. */
+  var days = !filtered && unfiltered && unfiltered.days && (S.monthTruncated || !S.monthClips)
+    ? unfiltered.days : null;
 
   /* --- head --- */
   S.els.monthBtn.textContent = monthLabel(S.year, S.month);
 
   /* --- summary --- */
   var total = 0, speciesSet = {}, busiest = null, busiestCount = 0;
-  for (var k in index) {
-    if (!Object.prototype.hasOwnProperty.call(index, k)) continue;
-    total += index[k].count;
-    index[k].species.forEach(function (s) { speciesSet[s] = 1; });
-    if (index[k].count > busiestCount) { busiestCount = index[k].count; busiest = k; }
+  function tally(key, count, species) {
+    total += count;
+    species.forEach(function (s) { speciesSet[s] = 1; });
+    if (count > busiestCount) { busiestCount = count; busiest = key; }
+  }
+  if (days) {
+    for (var n in days) {
+      if (!Object.prototype.hasOwnProperty.call(days, n)) continue;
+      tally(keyFromDate(new Date(S.year, S.month - 1, parseInt(n, 10))),
+        days[n].count || 0, days[n].species || []);
+    }
+  } else {
+    for (var k in index) {
+      if (!Object.prototype.hasOwnProperty.call(index, k)) continue;
+      tally(k, index[k].count, index[k].species);
+    }
   }
   var speciesCount = Object.keys(speciesSet).length;
   S.els.monthStats.textContent = S.monthLoading ? 'Counting this month…'
@@ -1882,7 +2020,7 @@ function renderMonth() {
       busiest ? 'busiest ' + longDate(busiest).replace(/,.*/, '') + ' ' +
         dateFromKey(busiest).getDate() + ' (' + busiestCount + ')' : '',
       filtered ? 'filtered' : '',
-      S.monthTruncated ? 'first ' + MAX_PAGE + ' only' : '');
+      S.monthTruncated && !days ? 'first ' + S.monthClips.length + ' only' : '');
 
   /* --- grid --- */
   var first = new Date(S.year, S.month - 1, 1);
@@ -1894,11 +2032,11 @@ function renderMonth() {
   for (var d = 1; d <= daysInMonth; d++) {
     var key = keyFromDate(new Date(S.year, S.month - 1, d));
     var slot = index[key];
-    var base = unfiltered && unfiltered.days ? unfiltered.days[String(d)] : null;
+    var base = days ? days[String(d)] : null;
     cells.push({
       key: key, day: d, date: key,
-      count: slot ? slot.count : (filtered ? 0 : (base ? base.count : 0)),
-      species: slot ? slot.species : (base ? (base.species || []) : []),
+      count: days ? (base ? base.count : 0) : (slot ? slot.count : 0),
+      species: base ? (base.species || []) : (slot ? slot.species : []),
       thumbs: slot ? slot.thumbs : [],
       future: key > today,
       loading: S.monthLoading
@@ -1968,7 +2106,7 @@ function renderMonth() {
   }
 
   /* --- empty month --- */
-  var noCells = !total && !S.monthLoading;
+  var noCells = !S.monthLoading && (!total || (!!S.monthError && !S.monthClips));
   S.els.monthEmpty.hidden = !noCells;
   if (noCells) {
     clear(S.els.monthEmpty).appendChild(S.monthError
@@ -1977,7 +2115,7 @@ function renderMonth() {
         title: 'This month did not load',
         body: api.describe(S.monthError),
         endpoint: '/api/recordings',
-        actions: [{ label: 'Retry', variant: 'primary', onClick: function () { loadMonth(true); } }]
+        actions: [{ label: 'Retry', variant: 'primary', onClick: function () { loadMonth(); } }]
       })
       : emptyState({
         icon: 'calendar',
@@ -2043,11 +2181,21 @@ function closeDay() {
   router.setQuery({ date: null });
 }
 
-function loadDay(date) {
-  if (!date) { S.day = { date: '', clips: null, loading: false, error: null }; return; }
-  if (S.day.date === date && (S.day.clips || S.day.loading)) return;
-  S.day = { date: date, clips: null, loading: true, error: null };
-  renderDayPanel();
+/** No day open, and no answer for one still on its way: it used to land
+    after the sheet was dismissed and open it again. */
+function resetDay() {
+  abortRequest('day');
+  S.day = { date: '', clips: null, loading: false, error: null };
+}
+
+/** `quiet` renews the day already open without blanking it. */
+function loadDay(date, quiet) {
+  if (!date) { resetDay(); return; }
+  if (!quiet) {
+    if (S.day.date === date && (S.day.clips || S.day.loading)) return;
+    S.day = { date: date, clips: null, loading: true, error: null };
+    renderDayPanel();
+  }
 
   var signal = abortRequest('day');
   var f = S.filters;
@@ -2058,7 +2206,7 @@ function loadDay(date) {
   if (f.species.length === 1) q.species = f.species[0];
 
   api.day(date, q, { signal: signal }).then(function (data) {
-    if (!alive()) return;
+    if (!alive() || S.day.date !== date) return;
     var clips = (data.clips || []).map(function (c) { return normaliseDayClip(c, date); });
     /* THE FIX: the old UI ignored the active filters here, so filtering to
        Deer and opening a day showed everything. */
@@ -2075,11 +2223,12 @@ function loadDay(date) {
     S.day = { date: date, clips: clips, loading: false, error: null, summary: data.summary || null };
     renderDayPanel();
   }).catch(function (err) {
-    if (!alive() || api.isAbort(err)) return;
+    if (!alive() || api.isAbort(err) || S.day.date !== date) return;
+    if (quiet) return;             /* the month request with it reports this */
     S.day = { date: date, clips: null, loading: false, error: err };
     renderDayPanel();
     reportError('Could not load ' + longDate(date), err, function () {
-      S.day = { date: '', clips: null, loading: false, error: null };
+      resetDay();
       loadDay(date);
     });
   });
@@ -2097,6 +2246,7 @@ function buildDayPanel() {
   var panel = h('aside.daypanel', { role: 'region', 'aria-label': 'Clips for the selected day' },
     h('div.daypanel__head', title, count, closeBtn), body, foot);
 
+  wireCards(panel);
   track(on(closeBtn, 'click', closeDay));
   track(on(openGrid, 'click', function () {
     var date = S.day.date;
@@ -2111,8 +2261,9 @@ function buildDayPanel() {
 function renderDayPanelInto(panel) {
   var p = panel._parts;
   var d = S.day;
+  var clips = d.clips ? unmasked(d.clips) : null;
   p.title.textContent = d.date ? longDate(d.date) : 'No day selected';
-  p.count.textContent = d.loading ? '…' : (d.clips ? plural(d.clips.length, 'clip') : '');
+  p.count.textContent = d.loading ? '…' : (clips ? plural(clips.length, 'clip') : '');
   p.foot.hidden = !d.date;
 
   if (d.loading) {
@@ -2131,13 +2282,13 @@ function renderDayPanelInto(panel) {
       body: api.describe(d.error),
       endpoint: '/api/recordings/day/' + d.date,
       actions: [{ label: 'Retry', variant: 'primary', onClick: function () {
-        var date = d.date; S.day = { date: '', clips: null, loading: false, error: null }; loadDay(date);
+        var date = d.date; resetDay(); loadDay(date);
       } }]
     }));
     return;
   }
 
-  if (!d.clips || !d.clips.length) {
+  if (!clips || !clips.length) {
     clear(p.body).appendChild(emptyState({
       icon: 'filter',
       title: 'Nothing on this day matches',
@@ -2159,7 +2310,7 @@ function renderDayPanelInto(panel) {
     p.body.appendChild(list);
   }
   list.className = 'clipgrid clipgrid--compact' + (S.selectMode ? ' clipgrid--select' : '');
-  keyedList(list, d.clips, {
+  keyedList(list, clips, {
     key: function (c) { return c.path; },
     create: buildCard,
     update: updateCard
@@ -2486,27 +2637,7 @@ function wireShell() {
     if (d) S.monthFocus = d;
   }));
 
-  /* --- card interaction: one delegated handler per event ---------------- */
-  track(delegate(els.groups, 'click', '.clip__open', function (ev, link) {
-    var path = link.getAttribute('data-path');
-    if (S.suppressClick) { ev.preventDefault(); S.suppressClick = false; return; }
-    if (S.selectMode) { ev.preventDefault(); toggleSelection(path, ev.shiftKey); return; }
-    if (ev.shiftKey) { ev.preventDefault(); toggleSelection(path, false); return; }
-    S.focusKey = path;   /* cmd-click and middle-click fall through to the browser */
-  }));
-
-  track(delegate(els.groups, 'change', '.clip__check', function (ev, box) {
-    var path = box.getAttribute('data-path');
-    if (box.checked) { S.selected.add(path); S.anchor = path; }
-    else S.selected.delete(path);
-    renderGrid();
-  }));
-
-  track(delegate(els.groups, 'click', '[data-play]', function (ev, btn) {
-    ev.preventDefault();
-    ev.stopPropagation();
-    quickPlay(btn.getAttribute('data-play'));
-  }));
+  wireCards(els.groups);
 
   track(delegate(els.groups, 'click', '.dayhead__toggle', function (ev, btn) {
     var key = btn.getAttribute('data-day');
@@ -2551,13 +2682,41 @@ function wireShell() {
   track(on(els.groups, 'pointermove', cancelPress));
   track(on(window, 'scroll', function () { cancelPress(null); }, { passive: true }));
 
-  /* Day-panel cards live outside .groups; give them the same handlers. */
-  track(delegate(document.body, 'click', '.daypanel .clip__open', function (ev, link) {
-    if (!S.selectMode) return;
-    ev.preventDefault();
-    toggleSelection(link.getAttribute('data-path'), ev.shiftKey);
+  /* A clip deleted from its own page leaves the list now, comes back on
+     Undo, and once it is off the disk the counts are fetched again. */
+  track(store.select('deletingClips', function (state) {
+    if (!alive()) return;
+    var gone = S.clips.some(function (c) { return state.deletingClips[c.path] === 'gone'; });
+    renderGrid();
+    if (gone) refreshGrid();
+    if (S.view === 'month') { if (gone) refreshMonth(); else renderMonth(); }
   }));
-  track(delegate(document.body, 'click', '.daypanel [data-play]', function (ev, btn) {
+}
+
+/** What a card does, in the grid or in the day panel: one delegated handler
+    per event, on the list itself. On <body> they ran after the app's own
+    link handler, which had already opened the clip being selected. */
+function wireCards(root) {
+  /* The click to swallow is the long press's own. iOS never sends one, so
+     without this the next tap on a card was the one that went missing. */
+  track(on(root, 'pointerdown', function () { S.suppressClick = false; }));
+
+  track(delegate(root, 'click', '.clip__open', function (ev, link) {
+    var path = link.getAttribute('data-path');
+    if (S.suppressClick) { ev.preventDefault(); S.suppressClick = false; return; }
+    if (S.selectMode) { ev.preventDefault(); toggleSelection(path, ev.shiftKey); return; }
+    if (ev.shiftKey) { ev.preventDefault(); toggleSelection(path, false); return; }
+    S.focusKey = path;   /* cmd-click and middle-click fall through to the browser */
+  }));
+
+  track(delegate(root, 'change', '.clip__check', function (ev, box) {
+    var path = box.getAttribute('data-path');
+    if (box.checked) { S.selected.add(path); S.anchor = path; }
+    else S.selected.delete(path);
+    renderGrid();
+  }));
+
+  track(delegate(root, 'click', '[data-play]', function (ev, btn) {
     ev.preventDefault();
     ev.stopPropagation();
     quickPlay(btn.getAttribute('data-play'));
@@ -2581,6 +2740,7 @@ function installVisibility() {
     if (visible) {
       startRefresh();
       refreshGrid();
+      if (S.view === 'month') refreshMonth();
     } else {
       stopRefresh();
       /* No MJPEG lives in this view, but any <video> a quick-play opened is
@@ -2622,7 +2782,7 @@ function applyCtx(ctx, first) {
     S.selected.clear();
     S.anchor = null;
     /* The day panel is filtered too, so its payload is no longer valid. */
-    S.day = { date: '', clips: null, loading: false, error: null };
+    resetDay();
   }
 
   renderMode();
@@ -2636,7 +2796,10 @@ function applyCtx(ctx, first) {
     else renderGrid();
   } else {
     loadCalendar();
-    if (filtersChanged || monthChanged) loadMonth(true);
+    if (filtersChanged || monthChanged) loadMonth();
+    /* Coming from the grid, where this month was never fetched, or was some
+       time ago. The grid's own month and year say nothing changed. */
+    else if (viewChanged) refreshMonth();
     else renderMonth();
     /* The grid model still backs the counts and the selection bar. */
     if (filtersChanged) loadGrid(true);
@@ -2644,7 +2807,7 @@ function applyCtx(ctx, first) {
 
   if (S.view !== 'month' || !S.date) {
     /* Leaving the month view (or the day) closes the panel and its sheet. */
-    if (S.day.date) S.day = { date: '', clips: null, loading: false, error: null };
+    if (S.day.date) resetDay();
     renderDayPanel();
   } else if (dateChanged || filtersChanged) {
     loadDay(S.date);
@@ -2687,6 +2850,7 @@ export const view = {
       loading: true,
       loadingMore: false,
       error: null,
+      errorToast: null,           /* …the toast that says so */
       facets: emptyFacets(),
       universe: emptyFacets(),
 

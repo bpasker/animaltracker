@@ -41,7 +41,7 @@ import { router } from '../core/router.js';
 import { api } from '../core/api.js';
 import { toast } from '../core/toast.js';
 import { dialog, sheet, requiredField } from '../core/overlay.js';
-import { shortAgo, plural } from '../core/format.js';
+import { shortAgo, plural, joinMeta } from '../core/format.js';
 
 /* --- tuning -------------------------------------------------------------- */
 
@@ -369,7 +369,9 @@ function newState() {
     fullApi: false,        /* ...and the Fullscreen API holds it too */
     mode: 'focus',         /* 'focus' | 'grid' */
     desktop: false,
-    hidden: false,
+    /* Opened in a background tab it is hidden from the start, and no
+       visibilitychange says so. */
+    hidden: document.visibilityState === 'hidden',
     dead: false,
     jog: null,
     speed: 'normal',
@@ -691,7 +693,7 @@ function buildCard(cam) {
   /* --- save clip ------------------------------------------------------- */
   card.saveBtn = h('button.btn.btn--secondary.btn--lg.btn--block', { type: 'button' },
     icon('download', { 'class': 'btn__icon' }),
-    h('span.btn__label', 'Save last 30 s'),
+    h('span.btn__label', 'Save recent video'),
     h('span.btn__spinner', h('span.spinner')));
   card.saveBtn.addEventListener('click', function () { saveClip(card); });
 
@@ -1085,12 +1087,14 @@ function applyTrackBanner(card, on) {
 
 function saveClip(card) {
   busy(card.saveBtn, true);
-  var t = toast.progress('Saving the last 30 s from ' + card.name + '…', { timeout: 0 });
+  /* How far back it reaches depends on what the buffer holds; only the
+     answer knows. */
+  var t = toast.progress('Saving recent video from ' + card.name + '…', { timeout: 0 });
   api.saveClip(card.id, { signal: signal() })
     .then(function (res) {
       t.close();
       busy(card.saveBtn, false);
-      /* The server answers {filename, path} once the file exists; the
+      /* The server answers {filename, path, seconds} once the file exists; the
          plain-text "Clip saved: <name>" it used to send is still read in
          case an older server is behind this page. */
       var filename = res && typeof res === 'object' ? (res.filename || null) : null;
@@ -1098,14 +1102,16 @@ function saveClip(card) {
         var m = /Clip saved:\s*(.+)$/.exec(String(res || ''));
         filename = m ? m[1].trim() : null;
       }
+      var secs = num(res && res.seconds);
+      var held = secs === null ? '' : 'The last ' + Math.max(1, Math.round(secs)) + ' s';
       toast.success('Clip saved from ' + card.name, {
-        detail: filename || '',
+        detail: joinMeta(held, filename),
         action: filename ? {
           label: 'View', variant: 'secondary',
           onClick: function () { router.go('/recordings', { q: filename }); }
         } : null
       });
-      announce('Clip saved from ' + card.name);
+      announce('Clip saved from ' + card.name + (held ? '. ' + held : ''));
     })
     .catch(function (err) {
       t.close();
@@ -2480,7 +2486,7 @@ export const view = {
     }
 
     S.tickTimer = every(tick, TICK_MS);
-    startPolling();
+    if (!S.hidden) startPolling();      /* else syncVisibility does, once shown */
 
     return true;
   },

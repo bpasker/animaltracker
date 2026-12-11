@@ -564,7 +564,12 @@ export function menu(anchor, items, opts) {
     offs.push(on(document, 'pointerdown', function (ev) {
       if (!el.contains(ev.target) && ev.target !== anchor) close();
     }, true));
-    offs.push(on(window, 'scroll', close, true));
+    offs.push(on(window, 'scroll', function (ev) {
+      /* Capturing, so this also hears the menu's own list scrolling: a long
+         one closed the moment it was scrolled, its end out of reach. */
+      if (el.contains(ev.target)) return;
+      close();
+    }, true));
     offs.push(on(window, 'resize', close));
   }, 0);
 

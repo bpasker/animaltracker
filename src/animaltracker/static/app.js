@@ -56,7 +56,7 @@ import { router } from './core/router.js';
 import { api } from './core/api.js';
 import { toast } from './core/toast.js';
 import { sheet, dialog, palette, closeTop, isOverlayOpen, requiredField } from './core/overlay.js';
-import { shortAgo } from './core/format.js';
+import { shortAgo, joinMeta } from './core/format.js';
 import { view as recordingsView } from './views/recordings.js';
 import { view as liveView } from './views/live.js';
 import { view as monitorView } from './views/monitor.js';
@@ -269,23 +269,35 @@ function buildShell(root) {
     if (searchTimer) clearTimeout(searchTimer);
     searchTimer = window.setTimeout(function () {
       var q = searchInput.value.trim();
+      /* A search from another page opens Recordings with the rest of the word
+         still to be typed, so that navigation must leave the caret here. */
+      shell.searching = true;
       if (router.current && router.current.path.indexOf('/recordings') === 0) {
         router.setQuery({ q: q || null }, { replace: true });
       } else {
         router.go('/recordings', q ? { q: q } : {});
       }
+      shell.searching = false;
     }, 260);
   });
-  on(searchInput, 'keydown', function (ev) {
-    if (ev.key === 'Escape') { searchInput.value = ''; searchInput.blur(); }
-  });
-  on(searchClear, 'click', function () {
+  /* Emptying the field takes the filter with it, and a search still waiting
+     out its pause: that would open Recordings from any other page. */
+  function clearSearch() {
+    if (searchTimer) { clearTimeout(searchTimer); searchTimer = null; }
     searchInput.value = '';
     searchField.classList.remove('search--filled');
-    searchInput.focus();
     if (router.current && router.current.path.indexOf('/recordings') === 0) {
       router.setQuery({ q: null }, { replace: true });
     }
+  }
+  on(searchInput, 'keydown', function (ev) {
+    if (ev.key !== 'Escape') return;
+    clearSearch();
+    searchInput.blur();
+  });
+  on(searchClear, 'click', function () {
+    clearSearch();
+    searchInput.focus();
   });
 
   return shell;
@@ -413,6 +425,14 @@ function renderRailFoot(shell) {
   clear(shell.railFoot);
   if (!sys) {
     shell.railFoot.appendChild(h('p.savedviews__empty', 'Disk usage loading…'));
+    return;
+  }
+  if (sys.disk_percent === null || sys.disk_percent === undefined) {
+    /* The archive could not be read. That is not an empty disk. */
+    shell.railFoot.appendChild(h('div.readout',
+      h('span.readout__label', 'Disk'),
+      h('span.readout__value', { text: '--' })));
+    shell.railFoot.appendChild(h('p.t-micro.t-3', { text: 'unavailable' }));
     return;
   }
   var pct = Math.max(0, Math.min(100, Number(sys.disk_percent) || 0));
@@ -585,6 +605,7 @@ function refreshSavedCounts() {
 function openCameraSheet() {
   var cams = store.get('cameras') || [];
   var body = h('div.stack');
+  var panel = null;
   if (!cams.length) {
     body.appendChild(h('p.t-sm.t-3', store.get('camerasLoaded')
       ? 'No cameras are configured, so nothing can produce clips. Add one in Settings.'
@@ -596,9 +617,11 @@ function openCameraSheet() {
       h('span.camrow__dot', { 'class': 'camrow__dot--' + w.dot }),
       h('span.camrow__name', { text: c.name || c.id }),
       h('span.camrow__meta', { text: w.meta + ' · ' + w.word }));
+    /* The link opens Live under the sheet, so the sheet has to go. */
+    row.addEventListener('click', function () { panel.close(); });
     body.appendChild(row);
   });
-  sheet({ title: 'Camera health', snap: 'half', content: body });
+  panel = sheet({ title: 'Camera health', snap: 'half', content: body });
 }
 
 /* ==========================================================================
@@ -626,7 +649,7 @@ function paletteItems() {
   var places = [];
   (store.get('cameras') || []).forEach(function (c) {
     items.push({
-      name: 'Save the last 30 s from ' + cameraTitle(c), group: 'Cameras',
+      name: 'Save recent video from ' + cameraTitle(c), group: 'Cameras',
       icon: 'film', scope: c.id,
       run: function () { saveClipFrom(c); }
     });
@@ -658,16 +681,19 @@ function paletteItems() {
   return items;
 }
 
-/* The same words as the Live card's own Save button (live.js saveClip). */
+/* The same words as the Live card's own Save button (live.js saveClip). How
+   much the buffer held is known once the clip exists: at most 30 s, less from
+   a camera that sends more than 15 frames a second. */
 function saveClipFrom(cam) {
   var name = cam.name || cam.id;
-  var t = toast.progress('Saving the last 30 s from ' + name + '…');
+  var t = toast.progress('Saving recent video from ' + name + '…');
   api.saveClip(cam.id).then(function (res) {
     t.close();
-    /* The server answers {filename, path} once the file exists. */
+    /* The server answers {filename, path, seconds} once the file exists. */
     var filename = res && typeof res === 'object' ? res.filename : null;
+    var seconds = res && typeof res === 'object' ? Math.round(Number(res.seconds)) : 0;
     toast.success('Clip saved from ' + name, {
-      detail: filename || '',
+      detail: joinMeta(seconds > 0 ? 'The last ' + seconds + ' s' : '', filename),
       action: filename ? { label: 'View', variant: 'secondary', onClick: function () {
         router.go('/recordings', { q: filename });
       } } : null
@@ -693,13 +719,17 @@ function createPoller(fn, intervalMs) {
   var timer = null;
   var stopped = false;
   var running = false;
-  function tick() {
+  /* Which start() a chain of ticks belongs to. A request that outlives a
+     stop() and the start() after it must not schedule the next tick as well:
+     every hide and show during a poll used to add a chain for good. */
+  var run = 0;
+  function tick(mine) {
     if (stopped) { running = false; return; }
     timer = null;
     var p = fn();
     var next = function () {
-      if (stopped || !running) return;
-      timer = window.setTimeout(tick, intervalMs);
+      if (stopped || !running || mine !== run) return;
+      timer = window.setTimeout(function () { tick(mine); }, intervalMs);
     };
     if (p && p.then) p.then(next, next);
     else next();
@@ -708,7 +738,8 @@ function createPoller(fn, intervalMs) {
     start: function () {
       if (running || stopped) return;
       running = true;
-      tick();
+      run += 1;
+      tick(run);
     },
     stop: function () {
       running = false;
@@ -869,12 +900,19 @@ function boot() {
 
     renderSavedViews(shell);
 
-    /* Focus lands on the view's heading; the shell announces the surface. */
+    /* Focus lands on a new view's heading; the shell announces the surface.
+       A query the view took in place (a filter, a settings section) leaves
+       focus on the control that set it: moving it there took the caret out
+       of a search after its first letters, and the blur cleared the error a
+       save had just put on a settings field. A control that went with the
+       filter it cleared has left focus on <body>, which is nowhere. */
+    var arrived = ctx.first !== false && !shell.searching;
     window.setTimeout(function () {
       var heading = shell.main.querySelector('h1');
       var target = heading || shell.main;
       if (!target.hasAttribute('tabindex')) target.setAttribute('tabindex', '-1');
-      if (!isOverlayOpen()) {
+      var lost = !document.activeElement || document.activeElement === document.body;
+      if ((arrived || lost) && !isOverlayOpen()) {
         try { target.focus({ preventScroll: true }); } catch (e) { target.focus(); }
       }
       shell.live.textContent = (store.get('chrome') || {}).title || '';

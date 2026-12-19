@@ -773,12 +773,19 @@ def build_parser() -> argparse.ArgumentParser:
     review_cmd.set_defaults(func=cmd_review)
 
     pets_cmd = sub.add_parser("pets", help="Teach a camera to tell your own dog from other animals")
-    pets_cmd.add_argument("action", choices=["list", "learn", "forget"])
-    pets_cmd.add_argument("clips", nargs="*",
-                          help="learn: clips that show only this dog, by the number their names start with")
-    pets_cmd.add_argument("--camera", help="The camera that sees the dog")
-    pets_cmd.add_argument("--name", help="What to call it, e.g. 'Spotted dog'")
     pets_cmd.set_defaults(func=cmd_pets)
+    # A parser for each, and clips that cannot be none: the server's Python
+    # (3.12.3) takes an optional list as empty when options come before it.
+    pets_actions = pets_cmd.add_subparsers(dest="action", required=True)
+    for action, what in (("list", "Show the dogs each camera knows"),
+                         ("learn", "Learn a dog from clips that show nothing else"),
+                         ("forget", "Forget a dog")):
+        action_cmd = pets_actions.add_parser(action, help=what)
+        action_cmd.add_argument("--camera", help="The camera that sees the dog")
+        if action != "list":
+            action_cmd.add_argument("--name", help="What to call it, e.g. 'Spotted dog'")
+        if action == "learn":
+            action_cmd.add_argument("clips", nargs="+", help="The number each clip's name starts with")
 
     zoom_cal_cmd = sub.add_parser(
         "zoom-calibrate",

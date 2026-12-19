@@ -516,6 +516,12 @@ cameras:
     said = run("learn", "--camera", "cam1", "--name", "Spotted dog", "1797000001", "1797000002", "1797000003",
                "1797000004")[1]
     assert "Replaced cam1: Spotted dog" in said
+    # The clips may come first, too; either way there must be some.
+    args = cli.build_parser().parse_args(["pets", "learn", "1", "2", "--camera", "cam1", "--name", "x"])
+    assert (args.clips, args.camera, args.name) == (["1", "2"], "cam1", "x")
+    with pytest.raises(SystemExit):
+        run("learn", "--camera", "cam1", "--name", "x")
+    capsys.readouterr()
     assert run("learn", "--camera", "cam9", "--name", "x", "1797000001")[0] == 1
     assert run("learn", "--name", "x", "1797000001")[0] == 1
     assert run("forget", "--camera", "cam1", "--name", "Spotted dog")[0] == 0

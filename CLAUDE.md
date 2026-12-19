@@ -59,6 +59,12 @@ The system uses a two-stage detection approach:
   restarts after a growing pause while the others carry on. Never gather
   `worker.run()` bare; one camera's exception then ends the whole process.
   The web server is deliberately not supervised (a second instance must fail).
+  `_memory_watchdog` judges held memory (the cgroup's total less its file
+  cache) against the lowest of `MemoryHigh`, `MemoryMax` and the machine's own
+  size. Never judge `memory.current` or systemd's "memory peak": file cache
+  fills both up to the limit on any long run. The limits live in
+  `systemd/animaltracker.service.d/memory.conf`, sized for a 32 GB VM, and
+  `git pull` does not install them.
   Open a camera's stream only through `open_stream`: OpenCV holds a lock of
   its own for the whole of an open (30 s against a camera that never
   answers), so every other open, clips included, waits behind it. It asks the

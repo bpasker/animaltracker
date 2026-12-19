@@ -232,108 +232,136 @@ def pick_notification_thumbnail(saved: List[Path], clip_path: Path, species: str
     return present[0]
 
 
+# Share of the memory limit at which the watchdog warns, then raises the alarm.
+MEMORY_WARN_FRACTION = 0.85
+MEMORY_DANGER_FRACTION = 0.95
+
+
+@dataclass
+class MemoryReading:
+    """One look at the service's memory, in bytes; None is "could not be read".
+
+    ``held`` is what the kernel cannot simply take back: the service's memory
+    less its file cache. ``limit`` is the lowest ceiling that applies.
+    """
+    rss: int
+    held: int
+    cache: Optional[int] = None
+    high: Optional[int] = None
+    max: Optional[int] = None
+    limit: Optional[int] = None
+
+    @property
+    def state(self) -> str:
+        if not self.limit:
+            return "ok"
+        if self.held >= MEMORY_DANGER_FRACTION * self.limit:
+            return "danger"
+        if self.held >= MEMORY_WARN_FRACTION * self.limit:
+            return "warn"
+        return "ok"
+
+    def __str__(self) -> str:
+        parts = [("held", self.held), ("rss", self.rss), ("cache", self.cache),
+                 ("high", self.high), ("max", self.max), ("limit", self.limit)]
+        return " ".join(f"{name}={value / 1024 ** 3:.1f}G"
+                        for name, value in parts if value is not None)
+
+
+def _own_cgroup_dir() -> Optional[Path]:
+    """This process's cgroup v2 directory; None without one (macOS, a container)."""
+    try:
+        for line in Path("/proc/self/cgroup").read_text().splitlines():
+            # cgroup v2 reads "0::/system.slice/animaltracker.service"
+            if line.startswith("0::"):
+                found = Path("/sys/fs/cgroup") / line[3:].strip().lstrip("/")
+                return found if found.is_dir() else None
+    except OSError:
+        pass
+    return None
+
+
+def _host_memory_bytes() -> Optional[int]:
+    try:
+        return os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def _read_memory(cgroup_dir: Optional[Path],
+                 status_path: Path = Path("/proc/self/status")) -> MemoryReading:
+    """Read our own memory and the ceilings it is judged against."""
+
+    def _read_int(name: str) -> Optional[int]:
+        if cgroup_dir is None:
+            return None
+        try:
+            return int((cgroup_dir / name).read_text())
+        except (OSError, ValueError):   # absent, or "max" for no limit
+            return None
+
+    rss = 0
+    try:
+        for line in status_path.read_text().splitlines():
+            if line.startswith("VmRSS:"):
+                rss = int(line.split()[1]) * 1024
+                break
+    except (OSError, ValueError, IndexError):
+        pass
+
+    cache = None
+    if cgroup_dir is not None:
+        try:
+            stat = dict(line.split() for line in
+                        (cgroup_dir / "memory.stat").read_text().splitlines())
+            # Not "file": that counts shared memory too, which is not cache.
+            cache = int(stat["active_file"]) + int(stat["inactive_file"])
+        except (OSError, ValueError, KeyError):
+            pass
+
+    current = _read_int("memory.current")
+    # Read moments apart, so the difference can dip below our own RSS.
+    held = max(rss, current - cache) if current is not None and cache is not None else rss
+    high, ceiling = _read_int("memory.high"), _read_int("memory.max")
+    # The host's own size is a ceiling too: limits sized for a bigger machine
+    # than the one we run on would never be reached.
+    limits = [value for value in (high, ceiling, _host_memory_bytes()) if value]
+    return MemoryReading(rss=rss, held=held, cache=cache, high=high, max=ceiling,
+                         limit=min(limits) if limits else None)
+
+
 async def _memory_watchdog(
     stop_event: asyncio.Event,
     interval_seconds: float = 30.0,
-    warn_gb: float = 40.0,
-    danger_gb: float = 55.0,
 ) -> None:
-    """Log periodic memory pressure warnings.
+    """Log memory pressure before the kernel has to act on it.
 
-    Reads our own ``/proc/self/status`` (no extra deps) and the cgroup
-    ``memory.current`` / ``memory.high`` / ``memory.max`` if present.
-    Logs WARNING once we cross ``warn_gb`` and ERROR above ``danger_gb``
-    so an operator gets a heads-up in the journal *before* the cgroup
-    OOM-kills us. The 2026-05-02 incident silently grew to 56 GB RSS
-    over 18 hours with no log line until the kill -- this is what
-    closes that visibility gap.
+    The 2026-05-02 incident silently grew to 56 GB RSS over 18 hours with no
+    log line until the OOM kill -- this is what closes that visibility gap.
+
+    Only held memory counts. The kernel lets the service's file cache (the
+    clips it writes and reads back) grow up to MemoryHigh and drops it when
+    memory is wanted, so ``memory.current`` reaches the limit on any long run:
+    in November 2026 that logged 42 MEMORY DANGER lines while the process
+    held 17.7 GB of a 58 GB limit.
     """
-    GB = 1024 ** 3
-
-    def _read_int(path: str) -> Optional[int]:
-        try:
-            with open(path, "r") as fh:
-                val = fh.read().strip()
-            if not val or val == "max":
-                return None
-            return int(val)
-        except (OSError, ValueError):
-            return None
-
-    def _self_rss_bytes() -> int:
-        try:
-            with open("/proc/self/status", "r") as fh:
-                for line in fh:
-                    if line.startswith("VmRSS:"):
-                        kb = int(line.split()[1])
-                        return kb * 1024
-        except (OSError, ValueError, IndexError):
-            pass
-        return 0
-
-    # Find our cgroup v2 memory dir (best-effort)
-    cgroup_dir: Optional[str] = None
-    try:
-        with open("/proc/self/cgroup", "r") as fh:
-            for line in fh:
-                # cgroup v2 line looks like "0::/system.slice/animaltracker.service"
-                if line.startswith("0::"):
-                    rel = line.strip().split("::", 1)[1]
-                    candidate = "/sys/fs/cgroup" + rel
-                    if os.path.isdir(candidate):
-                        cgroup_dir = candidate
-                    break
-    except OSError:
-        pass
-
+    cgroup_dir = _own_cgroup_dir()
     last_state = "ok"  # ok / warn / danger
     while not stop_event.is_set():
         try:
-            rss = _self_rss_bytes()
-            cg_current = _read_int(f"{cgroup_dir}/memory.current") if cgroup_dir else None
-            cg_high = _read_int(f"{cgroup_dir}/memory.high") if cgroup_dir else None
-            cg_max = _read_int(f"{cgroup_dir}/memory.max") if cgroup_dir else None
-
-            rss_gb = rss / GB
-            cg_gb = (cg_current / GB) if cg_current else rss_gb
-
-            new_state = "ok"
-            if cg_max and cg_current and cg_current >= 0.90 * cg_max:
-                new_state = "danger"
-            elif rss_gb >= danger_gb:
-                new_state = "danger"
-            elif cg_high and cg_current and cg_current >= cg_high:
-                new_state = "warn"
-            elif rss_gb >= warn_gb:
-                new_state = "warn"
-
-            extras = []
-            if cg_current is not None:
-                extras.append(f"cgroup={cg_gb:.1f}G")
-            if cg_high is not None:
-                extras.append(f"high={cg_high / GB:.0f}G")
-            if cg_max is not None:
-                extras.append(f"max={cg_max / GB:.0f}G")
-            extra_str = (" " + " ".join(extras)) if extras else ""
-
-            if new_state == "danger":
+            reading = _read_memory(cgroup_dir)
+            state = reading.state
+            if state == "danger":
                 LOGGER.error(
-                    "MEMORY DANGER: rss=%.1fGB%s -- approaching cgroup limit; "
-                    "expect cgroup OOM-kill if this keeps climbing",
-                    rss_gb, extra_str,
+                    "MEMORY DANGER: %s -- approaching the memory limit; "
+                    "expect an OOM kill if this keeps climbing", reading,
                 )
-            elif new_state == "warn":
-                LOGGER.warning(
-                    "Memory pressure: rss=%.1fGB%s -- above warn threshold (%.0fGB)",
-                    rss_gb, extra_str, warn_gb,
-                )
+            elif state == "warn":
+                LOGGER.warning("Memory pressure: %s -- above %.0f%% of the limit",
+                               reading, 100 * MEMORY_WARN_FRACTION)
             elif last_state != "ok":
-                LOGGER.info(
-                    "Memory recovered: rss=%.1fGB%s (back below warn threshold)",
-                    rss_gb, extra_str,
-                )
-
-            last_state = new_state
+                LOGGER.info("Memory recovered: %s", reading)
+            last_state = state
         except Exception as e:  # never let the watchdog kill the orchestrator
             LOGGER.debug("memory watchdog tick failed: %s", e)
 
@@ -3186,8 +3214,8 @@ class PipelineOrchestrator:
         StreamWorker.set_postprocess_limit(postprocess_limit)
 
         # Spawn periodic memory watchdog; it just logs WARNING/ERROR so
-        # operators see RSS climbing toward the cgroup MemoryHigh/Max
-        # ceilings *before* the kernel has to kill us.
+        # operators see the memory we hold climbing toward the cgroup
+        # MemoryHigh/Max ceilings *before* the kernel has to kill us.
         asyncio.create_task(_memory_watchdog(stop_event))
 
         # Check if tracking is enabled in config

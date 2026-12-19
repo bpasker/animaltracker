@@ -5,6 +5,8 @@ objects, accumulating classifications to pick the best identification.
 """
 from __future__ import annotations
 
+import copy
+import dataclasses
 import logging
 import math
 from collections import defaultdict
@@ -211,6 +213,22 @@ class TrackInfo:
             self.best_confidence = sighting.confidence
             self.best_bbox = sighting.bbox
 
+    def take_out(self, gone: Callable[[TrackClassification], bool]) -> None:
+        """Forget the sightings ``gone`` says are not this animal's, and their
+        pictures. The best of the rest may then have none
+        (``missing_key_frame``)."""
+        self.classifications = [c for c in self.classifications if not gone(c)]
+        if not self.classifications:
+            return
+        self.first_seen_frame = min(c.frame_idx for c in self.classifications)
+        self.last_seen_frame = max(c.frame_idx for c in self.classifications)
+        boxes = {tuple(c.bbox) for c in self.classifications if c.bbox}
+        self.species_best_frames = {species: held for species, held in self.species_best_frames.items()
+                                    if held[2] and tuple(held[2]) in boxes}
+        if not self.best_bbox or tuple(self.best_bbox) not in boxes:
+            self.best_frame, self.best_confidence, self.best_bbox = max(
+                self.species_best_frames.values(), key=lambda held: held[1], default=(None, 0.0, None))
+
     def rename(self, species: str) -> None:
         """Every sighting becomes one of ``species``, its best frames included."""
         for c in self.classifications:
@@ -312,6 +330,19 @@ class ObjectTracker:
         self.unlinked = []
         self.frame_count = 0
     
+    def snapshot(self) -> "ObjectTracker":
+        """A twin whose tracks can be linked, named and merged without touching
+        this one's. It shares the frames, and ByteTrack itself, so it must not
+        be updated."""
+        twin = copy.copy(self)
+        twin.tracks = {
+            track_id: dataclasses.replace(
+                info, classifications=[dataclasses.replace(c) for c in info.classifications],
+                species_best_frames=dict(info.species_best_frames))
+            for track_id, info in self.tracks.items()}
+        twin.unlinked = [dataclasses.replace(c) for c in self.unlinked]
+        return twin
+
     def update(
         self, 
         detections: List[Detection], 

@@ -105,6 +105,15 @@ def test_four_accepted_detections_spread_over_the_clip():
     assert [f for f, _ in review.pick_frames(log)] == [0, 20, 40, 60]
 
 
+def test_people_among_the_detections_are_asked_about_only_when_alone():
+    def entry(frame, event, x=1):
+        return {"frame_idx": frame, "event": event, "bbox": [x, 2, 3, 4]}
+
+    person = [entry(f, event) for f in (0, 10, 20) for event in ("accepted", "person_recognized")]
+    assert [f for f, _ in review.pick_frames({"log_entries": person + [entry(20, "accepted", x=50)]})] == [20]
+    assert [f for f, _ in review.pick_frames({"log_entries": person})] == [0, 10, 20]
+
+
 def test_fewer_detections_than_frames_takes_them_all_and_none_takes_none():
     log = {"log_entries": [{"frame_idx": 3, "event": "accepted", "bbox": [1, 2, 3, 4]}]}
     assert review.pick_frames(log) == [(3, [1.0, 2.0, 3.0, 4.0])]

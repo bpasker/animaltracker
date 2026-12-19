@@ -35,6 +35,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from .people import animals_in_log
 from .storage import write_json_atomically
 
 LOGGER = logging.getLogger(__name__)
@@ -107,10 +108,12 @@ def pick_frames(log_data: Dict[str, Any], n: int = FRAMES_PER_REVIEW) -> List[Tu
 
     Every accepted detection is a candidate, not only the main track's: the
     sidecar's track ids are renumbered when tracks merge, and the question is
-    whether *anything* the clip was kept for is an animal.
+    whether *anything* the clip was kept for is an animal. People among them
+    (people.py) are asked about only where there is nothing else.
     """
+    logged = log_data.get("log_entries") or []
     entries = [
-        e for e in (log_data.get("log_entries") or [])
+        e for e in animals_in_log(logged) or logged
         if isinstance(e, dict) and e.get("event") == "accepted"
         and isinstance(e.get("frame_idx"), int) and e["frame_idx"] >= 0
         and isinstance(e.get("bbox"), list) and len(e["bbox"]) == 4

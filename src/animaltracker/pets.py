@@ -40,6 +40,8 @@ from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Sequence, Tupl
 import cv2
 import numpy as np
 
+from .people import animals_in_log
+
 if TYPE_CHECKING:
     from .detector import BaseDetector
 
@@ -203,8 +205,8 @@ def looks_in(clip: Path, detector, count: int = LOOKS_PER_CLIP) -> List[np.ndarr
     """Looks of the animal in ``clip``, from ``count`` of its accepted sightings."""
     with open(clip.with_suffix(".log.json"), encoding="utf-8") as f:
         entries = json.load(f).get("log_entries") or []
-    seen = sorted(((e["frame_idx"], e["bbox"]) for e in entries
-                   if e.get("event") == "accepted" and e.get("bbox")), key=lambda s: s[0])
+    # Not whoever was walking it, read as an animal here and there.
+    seen = sorted(((e["frame_idx"], e["bbox"]) for e in animals_in_log(entries)), key=lambda s: s[0])
     if len(seen) > count:
         seen = [seen[i * len(seen) // count] for i in range(count)]
     looks = []

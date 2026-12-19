@@ -447,6 +447,17 @@ def test_learning_from_checked_clips(tmp_path):
     assert sorted(p.name for p in (tmp_path / "clips").rglob("*")) == before
 
 
+def test_whoever_walks_the_dog_is_no_picture_of_it(tmp_path):
+    _checked(tmp_path, 1797000001)
+    log = tmp_path / "clips/cam1/2026/12/19/1797000001_animal.log.json"
+    entries = json.loads(log.read_text())["log_entries"]
+    people = [{**e, "event": "person_recognized"} for e in entries[:7]]
+    log.write_text(json.dumps({"log_entries": entries + people}))
+    looker = _Looker()
+
+    assert len(pets.looks_in(log.with_name("1797000001_animal.mp4"), looker)) == 3 == len(looker.seen)
+
+
 def test_a_whole_clip_of_something_else_is_left_out(tmp_path):
     # Its pictures are alike, but only each other: one clip cannot vouch for itself.
     for epoch in (1797000001, 1797000002, 1797000003, 1797000004, 1797000005):
@@ -539,10 +550,10 @@ class _Layer:
         self.hook = hook
 
 
-def _watched(layers):
+def _watched(layers, kind="always_crop"):
     det = object.__new__(SpeciesNetDetector)
     model = argparse.Namespace(named_modules=lambda: layers.items())
-    det._sn_classifier = argparse.Namespace(model=model)
+    det._sn_classifier = argparse.Namespace(model=model, model_info=argparse.Namespace(type_=kind))
     det._watch_looks("v9")
     return det
 
@@ -564,6 +575,13 @@ def test_a_classifier_without_the_layer_recognises_nobody(caplog):
     det = _watched({"something else": _Layer()})
     assert det.look_model is None and det._take_looks(1) == [None]
     assert "cannot be recognised" in caplog.text
+
+
+def test_nor_does_one_that_looks_at_the_whole_picture():
+    # Every box of a frame would have the look of the frame.
+    layer = _Layer()
+    det = _watched({SpeciesNetDetector.LOOK_LAYER: layer}, kind="full_image")
+    assert det.look_model is None and layer.hook is None and det._take_looks(1) == [None]
 
 
 class _SeeingClassifier(FakeClassifier):
@@ -593,6 +611,16 @@ def test_each_detection_carries_the_look_of_its_own_box():
     # ...and learning from a known box gives the same one.
     learnt = _seeing([]).looks_of(frame, [_pixels(DOG_BOX), _pixels(DEER_BOX)])
     assert np.allclose(learnt, [d.look for d in found])
+    # With what the classifier itself called it, for people.py.
+    both = _seeing([]).looks_and_classes_of(frame, [_pixels(DOG_BOX), _pixels(DEER_BOX)])
+    assert [read_as for _, read_as in both] == [DOG_ANSWER, DEER]
+    assert np.allclose([look for look, _ in both], learnt)
+
+
+def test_a_box_the_classifier_could_not_read_has_no_class():
+    det = _seeing([])
+    det._sn_classifier.batch_predict = lambda keys, crops: [{"filepath": key, "failures": ["CLASSIFIER"]} for key in keys]
+    assert det.looks_and_classes_of(np.zeros((1200, 1600, 3), np.uint8), [_pixels(DOG_BOX)]) == [(None, "")]
 
 
 def test_a_verdict_on_several_faint_boxes_is_nobody_s_look():

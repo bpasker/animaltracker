@@ -999,7 +999,15 @@ class SpeciesNetDetector(BaseDetector):
         LOGGER.info(f"SpeciesNet loaded ({loc_str}, generic_conf={generic_confidence})")
     
     def _watch_looks(self, model_version: str) -> None:
-        """Keep what each forward pass hands the classifier's last layer."""
+        """Keep what each forward pass hands the classifier's last layer.
+
+        Not of a model that is given the whole picture whatever the box
+        (v4.0.3b): the dog's look would be that of the yard it stands in.
+        """
+        if getattr(getattr(self._sn_classifier, "model_info", None), "type_", None) == "full_image":
+            LOGGER.info("SpeciesNet %s looks at whole pictures; pets and people are not told by their looks",
+                        model_version)
+            return
         layer = dict(self._sn_classifier.model.named_modules()).get(self.LOOK_LAYER)
         if layer is None:
             LOGGER.warning("SpeciesNet %s has no layer %s; pets cannot be recognised",
@@ -1026,9 +1034,15 @@ class SpeciesNetDetector(BaseDetector):
         Cropped as ``_plan_verdicts`` crops them, so they compare with the
         looks ``infer`` returns. None for a box that gave none.
         """
+        return [look for look, _ in self.looks_and_classes_of(frame, boxes)]
+
+    def looks_and_classes_of(self, frame: np.ndarray, boxes: List[List[float]]) -> List[Tuple[object, str]]:
+        """``looks_of``, each with the class the classifier put first for the
+        box: its own label, "<id>;<class>;<order>;...;<common name>", before
+        the ensemble has had a say. "" for a box it could not classify."""
         height, width = frame.shape[:2]
         image = self._PILImage.fromarray(_to_rgb(frame))
-        looks: list = []
+        found: List[Tuple[object, str]] = []
         for start in range(0, len(boxes), self.CLASSIFIER_BATCH):
             crops = [
                 self._sn_classifier.preprocess(image, bboxes=[self._BBox(
@@ -1036,9 +1050,11 @@ class SpeciesNetDetector(BaseDetector):
                 for x1, y1, x2, y2 in boxes[start:start + self.CLASSIFIER_BATCH]
             ]
             with self.model_lock:
-                self._sn_classifier.batch_predict([str(i) for i in range(len(crops))], crops)
-                looks.extend(self._take_looks(len(crops)))
-        return looks
+                answers = self._sn_classifier.batch_predict([str(i) for i in range(len(crops))], crops)
+                looks = self._take_looks(len(crops))
+            found.extend((look, next(iter((answer.get("classifications") or {}).get("classes") or ()), ""))
+                         for look, answer in zip(looks, answers))
+        return found
 
     @property
     def backend_name(self) -> str:

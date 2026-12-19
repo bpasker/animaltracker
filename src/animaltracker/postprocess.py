@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Callable, Iterator, List, Optional, Dict, Tuple
 
 from .detector import BaseDetector, Detection, create_detector, cleanup_gpu_memory, NON_ANIMAL_REASON_PREFIX
+from .people import PERSON, PeopleSeen, could_be_person, is_person, likeness
 from .pets import PET_SPECIES, closest, pets_for
 from .storage import write_json_atomically
 from .tracker import ObjectTracker, TrackClassification, TrackInfo, create_tracker
@@ -105,8 +106,55 @@ def _bbox_iou(a: Optional[List[float]], b: Optional[List[float]]) -> float:
     return inter / union if union > 0 else 0.0
 
 
+# Labels of a whole class that static things are read as (a hose, a pipe).
+REPTILE_CLASS_LABELS = frozenset({
+    "reptile", "reptilia", "reptilia_reptile", "amphibian", "amphibia", "amphibia_amphibian",
+})
+
+
+def no_animal_in(
+    species: str,
+    species_results: Optional[Dict],
+    tracks_detected: int,
+    detection_frames: int,
+    frames_analyzed: int,
+    min_detection_frames: int,
+    min_reptile_detection_frames: int,
+) -> bool:
+    """Whether an analysed clip shows no animal: the live path deletes it.
+
+    Nothing was found, or too little: fewer than ``min_detection_frames``
+    sampled frames with it, or than ``min_reptile_detection_frames`` for a
+    clip named for a class static things are read as. A clip with fewer
+    sampled frames than the minimum is not held to it.
+
+    The one copy of the rule. ``ClipPostProcessor`` asks it too, to see that
+    recognising people by their looks costs no clip (``_people_only``).
+    """
+    if not species_results and tracks_detected == 0:
+        return True
+    least = max(1, int(min_detection_frames or 1))
+    if detection_frames < least <= frames_analyzed:
+        return True
+    return (normalize_species_label(species or "") in REPTILE_CLASS_LABELS
+            and detection_frames < max(least, int(min_reptile_detection_frames or 8)) <= frames_analyzed)
+
+
+@dataclass
+class _Conclusion:
+    """What a clip's detections add up to (``ClipPostProcessor._conclude``)."""
+    species_results: Dict[str, "SpeciesResult"]
+    tracking_summary: Optional[Dict]
+    tracker: Optional[ObjectTracker]    # None when no track became an animal
+    detection_frames: int
+    set_aside: List[str] = field(default_factory=list)
+
+
 class NonAnimalBoxes:
     """Person/vehicle boxes the detector reported, indexed for the shadow test.
+
+    ``look_alikes`` are the animals' boxes that show one of those people
+    (``_people_among``); each is a person's box wherever it sits.
 
     A person who sits still yields hundreds of near-identical boxes, so the
     whole-clip test runs against a deduplicated list (boxes within IoU 0.95 of
@@ -123,6 +171,7 @@ class NonAnimalBoxes:
 
     def __init__(self) -> None:
         self.by_frame: Dict[int, List[List[float]]] = {}
+        self.look_alikes: set = set()       # (frame_idx, box) of each
         self.unique: List[List[float]] = []
         self._corners = np.zeros((64, 4))   # row i is unique[i]; spare rows follow
         self.count = 0
@@ -166,6 +215,8 @@ class NonAnimalBoxes:
     def overlaps(self, bbox, frame_idx: int, iou_threshold: float, window: int) -> bool:
         """Does ``bbox`` sit on a person/vehicle box? ``window`` <= 0 means
         anywhere in the clip; otherwise only within that many raw frames."""
+        if self.look_alikes and (frame_idx, tuple(bbox)) in self.look_alikes:
+            return True
         if window <= 0:
             return self._on_a_unique_box(bbox, iou_threshold)
         for f in range(frame_idx - window, frame_idx + window + 1):
@@ -455,6 +506,7 @@ class ProcessingSettings:
     # animal, and that name is what makes the live path delete it.
     exclude_species: List[str] = field(default_factory=list)
     min_detection_frames: int = 2
+    min_reptile_detection_frames: int = 8   # the same for a clip named no closer than "reptile"
 
     # Output settings
     max_thumbnails: int = MAX_KEY_FRAMES_PER_SPECIES
@@ -486,6 +538,7 @@ class ProcessingSettings:
             "person_shadow_min_fraction": self.person_shadow_min_fraction,
             "exclude_species": list(self.exclude_species),
             "min_detection_frames": self.min_detection_frames,
+            "min_reptile_detection_frames": self.min_reptile_detection_frames,
             "max_thumbnails": self.max_thumbnails,
             "thumbnail_cropped": self.thumbnail_cropped,
             "save_processing_log": self.save_processing_log,
@@ -517,6 +570,7 @@ class ProcessingSettings:
             person_shadow_min_fraction=data.get("person_shadow_min_fraction", 0.5),
             exclude_species=list(data.get("exclude_species") or []),
             min_detection_frames=data.get("min_detection_frames", 2),
+            min_reptile_detection_frames=data.get("min_reptile_detection_frames", 8),
             max_thumbnails=data.get("max_thumbnails", MAX_KEY_FRAMES_PER_SPECIES),
             thumbnail_cropped=data.get("thumbnail_cropped", True),
             save_processing_log=data.get("save_processing_log", True),
@@ -576,6 +630,7 @@ def build_processing_settings(
         'single_animal_mode': get('single_animal_mode', False),
         'thumbnail_cropped': get('thumbnail_cropped', True),
         'min_detection_frames': max(1, int(get('min_detection_frames', 2) or 1)),
+        'min_reptile_detection_frames': max(1, int(get('min_reptile_detection_frames', 8) or 8)),
         'exclude_species': list(exclude_species or []),
     }
     for key, value in (overrides or {}).items():
@@ -1206,6 +1261,10 @@ class ClipPostProcessor:
         # (frame_idx, box) -> the pet that sighting resembles most, and how much
         pets = self._pets_of(reader.path) if tracker else []
         resembles: Dict[Tuple, Tuple[str, float]] = {}
+        # What the detector was sure is a person, and every animal's look, to
+        # tell the people it took for one.
+        people = PeopleSeen()
+        looks: Dict[Tuple, np.ndarray] = {}
 
         species_results: Dict[str, SpeciesResult] = {}
         raw_detection_count = 0
@@ -1244,10 +1303,13 @@ class ClipPostProcessor:
                     filtered_count += 1
                     if reason.startswith(NON_ANIMAL_REASON_PREFIX) and det.bbox:
                         non_animal_boxes.add(frame_idx, det.bbox)
+                        if det.species == PERSON and self.settings.person_shadow_enabled:
+                            people.add(frame_idx, frame, det.bbox, det.confidence)
 
-                if pets:
-                    for det in detections:
-                        if det.look is not None and det.bbox:
+                for det in detections:
+                    if det.look is not None and det.bbox:
+                        looks[(frame_idx, tuple(det.bbox))] = det.look
+                        if pets:
                             resembles[(frame_idx, tuple(det.bbox))] = closest(pets, det.look)
 
                 if tracker:
@@ -1302,60 +1364,115 @@ class ClipPostProcessor:
         if first_error is not None:
             video_metadata["first_inference_error"] = first_error
         
-        # Build tracking summary
-        tracking_summary = None
-
         # Person-shadow filter first, so no merge below can fold a shadow
         # fragment into a real animal's track.
         shadow_tracks = 0
         shadow_track_boxes: set = set()   # (frame_idx, bbox) of every detection in a dropped track
+        cap = reader.cap
+
+        def conclude(tracker, species_results, log, cap) -> _Conclusion:
+            return self._conclude(
+                tracker, species_results, log, non_animal_boxes, shadow_track_boxes, shadow_tracks,
+                resembles, cap, fps, actual_sample_rate, frames_inferred, raw_detection_count)
+
+        before = None
+        alike: List[ProcessingLogEntry] = []
         if self.settings.person_shadow_enabled and non_animal_boxes:
             if tracker:
                 shadow_tracks, shadow_log = self._drop_person_shadow_tracks(
                     tracker, non_animal_boxes, dropped_boxes=shadow_track_boxes)
                 processing_log.extend(shadow_log)
+            alike = self._people_among(people, looks, pets, resembles, processing_log, tracker)
+        if alike:
+            LOGGER.info("%d of %d detections look like the people in the clip; "
+                        "weighing it with them first, then without", len(alike), len(looks))
+            before = conclude(
+                tracker.snapshot() if tracker else None,
+                {name: dataclasses.replace(result, key_frames=list(result.key_frames))
+                 for name, result in species_results.items()},
+                list(processing_log), None)
+            processing_log.extend(alike)
+            non_animal_boxes.look_alikes = {(e.frame_idx, tuple(e.bbox)) for e in alike}
+            if tracker:
+                shadow_tracks += self._take_out_people(tracker, non_animal_boxes)
+                # A track may be a shadow now that its other sightings are gone.
+                more, shadow_log = self._drop_person_shadow_tracks(
+                    tracker, non_animal_boxes, dropped_boxes=shadow_track_boxes)
+                shadow_tracks += more
+                processing_log.extend(shadow_log)
+
+        end = conclude(tracker, species_results, processing_log, cap)
+        if before is not None:
+            end = self._people_only(before, end, alike, processing_log, shadow_tracks, frames_inferred, cap)
+        video_metadata["detection_frames"] = end.detection_frames
+        if end.set_aside:
+            video_metadata["species_set_aside"] = end.set_aside
+        return (end.species_results, raw_detection_count, filtered_count, processing_log,
+                end.tracking_summary, video_metadata, end.tracker)
+
+    def _conclude(
+        self,
+        tracker: Optional[ObjectTracker],
+        species_results: Dict[str, SpeciesResult],
+        processing_log: List[ProcessingLogEntry],
+        non_animal_boxes: NonAnimalBoxes,
+        shadow_track_boxes: set,
+        shadow_tracks: int,
+        resembles: Dict[Tuple, Tuple[str, float]],
+        cap: Optional[cv2.VideoCapture],
+        fps: float,
+        sample_stride: int,
+        frames_inferred: int,
+        raw_detection_count: int,
+    ) -> _Conclusion:
+        """From tracks and per-frame votes to the animals in the clip.
+
+        Works on what it is given: the tracks are joined, ``species_results``
+        loses its shadows and ``processing_log`` grows. ``_analyze_video``
+        runs it a second time, on copies, when people were recognised by
+        their looks. Without ``cap`` no key frame is read from the clip.
+        """
+        if self.settings.person_shadow_enabled and non_animal_boxes:
             dropped_species = self._drop_person_shadow_species(
-                species_results, processing_log, non_animal_boxes, reader.cap,
+                species_results, processing_log, non_animal_boxes, cap,
                 shadow_track_boxes=shadow_track_boxes)
             if dropped_species:
                 processing_log.append(ProcessingLogEntry(
                     frame_idx=-1, event="person_shadow", species=", ".join(dropped_species),
                     confidence=0.0,
                     reason=(f"Dropped {len(dropped_species)} per-frame species whose every "
-                            f"detection sat on a person/vehicle box"),
+                            f"detection sat on a person/vehicle box"
+                            + (" or looks like the clip's people" if non_animal_boxes.look_alikes else "")),
                 ))
 
         if tracker:
-            processing_log.extend(self._link_tracks(tracker, fps, actual_sample_rate))
+            processing_log.extend(self._link_tracks(tracker, fps, sample_stride))
             if resembles:
                 processing_log.extend(self._name_pets(tracker, resembles, species_results))
             processing_log.extend(self._merge_tracks(tracker))
 
         # If tracking was used and we have tracked objects, build results from tracks
+        tracking_summary = None
         if tracker and tracker.active_track_count > 0:
-            self._find_missing_key_frames(tracker, species_results, reader.cap)
+            self._find_missing_key_frames(tracker, species_results, cap)
             tracked_results, track_log, tracking_summary = self._build_tracked_species_results_with_log(
                 tracker
             )
             processing_log.extend(track_log)
-            
             tracking_summary["person_shadow_tracks"] = shadow_tracks
 
             if tracked_results:
                 LOGGER.info("Tracking consolidated %d detections into %d tracked objects",
                            raw_detection_count, len(tracked_results))
-                video_metadata["detection_frames"], set_aside = self._weigh_exclusions(
+                detection_frames, set_aside = self._weigh_exclusions(
                     tracked_results, processing_log, non_animal_boxes, shadow_track_boxes,
                     frames_inferred, tracker=tracker)
-                if set_aside:
-                    video_metadata["species_set_aside"] = set_aside
-                return tracked_results, raw_detection_count, filtered_count, processing_log, tracking_summary, video_metadata, tracker
+                return _Conclusion(tracked_results, tracking_summary, tracker, detection_frames, set_aside)
             # Every track resolved to a non-animal. The tracker has explained
             # each detection, so the per-frame votes below must not resurrect
             # them as a species.
             LOGGER.info("Tracking found %d object(s) but none is an animal", tracker.active_track_count)
-            video_metadata["detection_frames"] = 0
-            return {}, raw_detection_count, filtered_count, processing_log, tracking_summary, video_metadata, None
+            return _Conclusion({}, tracking_summary, None, 0)
 
         if shadow_tracks:
             # Every track was a person's shadow; leave that on record.
@@ -1363,15 +1480,13 @@ class ClipPostProcessor:
                                 "person_shadow_tracks": shadow_tracks}
 
         # Fallback to non-tracked results
-        video_metadata["detection_frames"], set_aside = self._weigh_exclusions(
+        detection_frames, set_aside = self._weigh_exclusions(
             species_results, processing_log, non_animal_boxes, shadow_track_boxes, frames_inferred,
             tracker=tracker)
-        if set_aside:
-            video_metadata["species_set_aside"] = set_aside
         for result in species_results.values():
             result.key_frames = result.key_frames[:MAX_KEY_FRAMES_PER_SPECIES]
-        return species_results, raw_detection_count, filtered_count, processing_log, tracking_summary, video_metadata, None
-    
+        return _Conclusion(species_results, tracking_summary, None, detection_frames, set_aside)
+
     def _link_tracks(
         self, tracker: ObjectTracker, fps: float, sample_stride: int,
     ) -> List[ProcessingLogEntry]:
@@ -1943,6 +2058,163 @@ class ClipPostProcessor:
             int(self.settings.person_shadow_window),
         )
 
+    def _people_among(
+        self,
+        people: PeopleSeen,
+        looks: Dict[Tuple, np.ndarray],
+        pets: list,
+        resembles: Dict[Tuple, Tuple[str, float]],
+        processing_log: List[ProcessingLogEntry],
+        tracker: Optional[ObjectTracker],
+    ) -> List[ProcessingLogEntry]:
+        """The detections that show one of the clip's people, a log entry each.
+
+        Someone who bends over or sits down in the dusk is an "animal" here
+        and a person a second earlier, in another box: eight clips of a
+        sledding party (2026-12-12) were saved as ravens, birds and cattle.
+        Each accepted detection is compared with the people of its own clip
+        (people.py). One that could be either goes by its track: it is one of
+        them too when most of that track is.
+
+        Two things the species model says stand. One is a species it is sure
+        of, as in ``_sure_of_another``. The other is a dog: it read 2 of 264
+        people as one, and 335 of 568 animals seen with people, among them a
+        visitor's dog that no camera knows.
+
+        Runs before the dogs are named, which a person in the dusk resembles.
+        """
+        if not people or not looks:
+            return []
+        try:
+            seen = people.looks(self.detector)
+        except Exception as e:  # noqa: BLE001 - costs this comparison, not the analysis
+            LOGGER.warning("Could not compare the clip's animals with its people: %s", e)
+            return []
+        if seen is None:
+            return []
+
+        compared: Dict[Tuple, Tuple[float, str, Optional[float]]] = {}
+        for entry in processing_log:
+            key = (entry.frame_idx, tuple(entry.bbox or ()))
+            if entry.event != "accepted" or key not in looks or self._stands(entry):
+                continue
+            name, pet = resembles.get(key, ("", 0.0)) if pets else ("", None)
+            compared[key] = (likeness(seen, looks[key]), name, pet)
+        alike = {key for key, (like, _, pet) in compared.items() if is_person(like, pet)}
+        if not alike:
+            return []
+
+        by_track = set()
+        for info in (tracker.tracks.values() if tracker else ()):
+            boxes = {(c.frame_idx, tuple(c.bbox)) for c in info.classifications if c.bbox}
+            if boxes and len(boxes & alike) / len(boxes) >= float(self.settings.person_shadow_min_fraction):
+                by_track |= {key for key in (boxes & set(compared)) - alike
+                             if could_be_person(compared[key][0], compared[key][2])}
+
+        log: List[ProcessingLogEntry] = []
+        for entry in processing_log:
+            key = (entry.frame_idx, tuple(entry.bbox or ()))
+            if entry.event != "accepted" or key not in alike | by_track:
+                continue
+            like, name, pet = compared[key]
+            log.append(ProcessingLogEntry(
+                frame_idx=entry.frame_idx, event="person_recognized", species=entry.species,
+                confidence=round(like, 3), bbox=entry.bbox,
+                reason=("Looks like the clip's people" if key in alike else
+                        "On the track of one of the clip's people, and not unlike them")
+                       + f": likeness {like:.2f}" + (f", {pet:.2f} to {name}" if name else ""),
+            ))
+        return log
+
+    @staticmethod
+    def _stands(entry: ProcessingLogEntry) -> bool:
+        """Whether the species model's word for a sighting beats a likeness to people."""
+        return species_rank(entry.species) >= FAMILY_RANK and (
+            entry.confidence >= PET_SURE_CONFIDENCE
+            or family_label(entry.species) == family_label(PET_SPECIES))
+
+    @staticmethod
+    def _take_out_people(tracker: ObjectTracker, non_animal_boxes: NonAnimalBoxes) -> int:
+        """Take the sightings that are people off their tracks; how many tracks that emptied.
+
+        Not the whole track, as for a shadow: one that holds the dog and then
+        whoever knelt down beside it is still the dog's.
+        """
+        emptied = 0
+        for track_id, info in list(tracker.tracks.items()):
+            def shows_person(c: TrackClassification) -> bool:
+                return bool(c.bbox) and (c.frame_idx, tuple(c.bbox)) in non_animal_boxes.look_alikes
+
+            if not any(map(shows_person, info.classifications)):
+                continue
+            info.take_out(shows_person)
+            if not info.classifications:
+                del tracker.tracks[track_id]
+                emptied += 1
+        return emptied
+
+    def _goes(self, end: _Conclusion, frames_inferred: int) -> Tuple[bool, bool]:
+        """Whether the live path would delete the clip on this: for want of an
+        animal, and for an excluded one."""
+        species = self._select_best_species(
+            {name: r for name, r in end.species_results.items() if name not in end.set_aside})[0] or "animal"
+        summary = end.tracking_summary
+        tracks = (summary.get("animal_tracks", summary.get("total_tracks", 0)) if summary
+                  else len(end.species_results))
+        excludes = {normalize_species_label(s) for s in self.settings.exclude_species}
+        return (no_animal_in(species, end.species_results, tracks, end.detection_frames, frames_inferred,
+                             self.settings.min_detection_frames, self.settings.min_reptile_detection_frames),
+                bool(excludes) and species_matches_exclude(species, excludes))
+
+    def _people_only(
+        self,
+        before: _Conclusion,
+        end: _Conclusion,
+        alike: List[ProcessingLogEntry],
+        processing_log: List[ProcessingLogEntry],
+        shadow_tracks: int,
+        frames_inferred: int,
+        cap: Optional[cv2.VideoCapture],
+    ) -> _Conclusion:
+        """``end``, unless it costs the clip that ``before`` would have kept.
+
+        ``_people_among`` may be wrong, and the live path deletes a clip with
+        no animal in it, or with an excluded one. So where taking its people
+        for people would have the clip deleted, and not doing so
+        (``before``) would not, it is called "person" and kept, without an
+        alert. One that would have gone either way still goes.
+        """
+        nothing, excluded = self._goes(end, frames_inferred)
+        nothing_before, excluded_before = self._goes(before, frames_inferred)
+        if not (nothing or excluded):
+            return end
+        # The live path keeps a clip with nothing in it that it could not read
+        # to the end, but not one named for an excluded animal.
+        if excluded_before or (nothing_before and not excluded):
+            return end
+
+        keys = {(e.frame_idx, tuple(e.bbox)) for e in alike}
+        sightings = [e for e in processing_log
+                     if e.event == "accepted" and e.bbox and (e.frame_idx, tuple(e.bbox)) in keys]
+        result = SpeciesResult(species=PERSON, confidence=max(e.confidence for e in sightings),
+                               count=len(sightings), specificity=0)
+        self._rebuild_key_frames(result, sightings, NonAnimalBoxes(), cap)
+        read_as = collections.Counter(e.species for e in sightings)
+        processing_log.append(ProcessingLogEntry(
+            frame_idx=-1, event="people_only", species=PERSON, confidence=result.confidence,
+            reason=f"{len(sightings)} detection(s) show people, read as "
+                   + ", ".join(f"{species} x{count}" for species, count in read_as.most_common())
+                   + ". What is left is "
+                   + (f"{end.detection_frames} sampled frame(s) of {', '.join(sorted(end.species_results))}, "
+                      if end.species_results else "nothing, ")
+                   + "for which the clip would be deleted",
+        ))
+        LOGGER.info("What would have named this clip is people (%d detections): keeping it as \"%s\"",
+                    len(sightings), PERSON)
+        summary = None if end.tracking_summary is None and before.tracking_summary is None else {
+            "total_tracks": 0, "animal_tracks": 0, "tracks": [], "person_shadow_tracks": shadow_tracks}
+        return _Conclusion({PERSON: result}, summary, None, before.detection_frames)
+
     def _shadow_scope(self) -> str:
         window = int(self.settings.person_shadow_window)
         return "anywhere in the clip" if window <= 0 else f"within {window} frames"
@@ -2206,11 +2478,13 @@ class ClipPostProcessor:
         the whole clip has been seen. The real detections' frames may have
         been displaced by then, so they are read again from the clip.
         """
+        look_alikes = {box for _, box in non_animal_boxes.look_alikes}
+
         def is_shadow(bbox) -> bool:
             # Key frames carry no frame index; any of the species' shadow
             # boxes identifies one.
-            return bool(bbox) and non_animal_boxes.overlaps(
-                bbox, 0, float(self.settings.person_shadow_iou), 0)
+            return bool(bbox) and (tuple(bbox) in look_alikes or non_animal_boxes.overlaps(
+                bbox, 0, float(self.settings.person_shadow_iou), 0))
 
         frames = [kf for kf in result.key_frames if not is_shadow(kf[2])]
         # Each surviving key frame accounts for one detection with its box

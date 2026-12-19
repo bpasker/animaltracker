@@ -156,9 +156,11 @@ The system uses a two-stage detection approach:
   rename is what tells the recovery sweep a clip is finished, so renaming
   first let a kill strand a clip with its species name and no outputs, which
   nothing would ever revisit.
-  Tracks are made in this order: ByteTrack, person-shadow filter,
-  `_link_tracks`, `_name_pets`, `_merge_tracks`. The filter must come before
-  the link, or a person's boxes are strung onto the dog beside them. Pets are
+  Tracks are made in this order: ByteTrack, person-shadow filter (by place,
+  then `_people_among` by looks), `_link_tracks`, `_name_pets`,
+  `_merge_tracks`. The filter must come before
+  the link, or a person's boxes are strung onto the dog beside them, and
+  before the pets, because a person in the dusk resembles the dog. Pets are
   named on linked tracks and before the merges, which would keep the dog's
   stretch as a "bird" apart from its stretch as a "cat". A detection still alone
   at the end (`tracker.unlinked`) votes for the clip's name
@@ -189,6 +191,36 @@ The system uses a two-stage detection approach:
   names the clip differently from the live one.
   Excluding "animal" means the clips the analysis could not name; it never
   applies to a clip whose analysis failed or is switched off.
+- `people.py` - people the detector took for an animal, told by how they look.
+  Someone who bends over in the dusk is an "animal" to MegaDetector and a
+  raven or a cow to SpeciesNet, in another box than the one they were
+  recognised in, so the overlap test for a person's shadow misses them.
+  `PeopleSeen` keeps up to 16 crops of people the detector was sure of, and
+  `ClipPostProcessor._people_among` compares every accepted detection's
+  `look` with them: same clip, same clothes, same light. The ones that are
+  people (`person_recognized` in the log, beside their "accepted" entry) go to
+  `NonAnimalBoxes.look_alikes`, count as a shadow in every test of one, and
+  are taken off their tracks one by one (`TrackInfo.take_out`): a track of the
+  dog and then of whoever knelt beside it stays the dog's.
+  Anything that reads a saved log for animals uses `animals_in_log`.
+  Its word never deletes a clip. `_conclude` runs twice, on copies and without
+  those people first, and where the live path would delete on the second
+  result and not on the first, the clip is named "person" and kept without an
+  alert (`_people_only`); excluding "person" on a camera deletes those. The
+  live path's delete rule is `no_animal_in`, the one copy of it: a new reason
+  to delete a clip goes in there. Do not estimate what the first result would
+  have been; the version that did lost 188 of 9,600 random clips. Test a
+  change here against the code without it over random clips
+  (`test_no_clip_is_lost_to_it_whatever_is_in_it`).
+  What protects an animal, each for a clip that went wrong without it: a dog
+  label stands (2 of 264 people were read as one; a visitor's dog is in no
+  pets file), so does a species read at 0.95; a likeness to the camera's own
+  dog counts against; three frames of people at least; and a "person" the
+  classifier reads as another mammal is not compared with (the dog curled up
+  on the step was one to the detector, and then all of it was). Never add the
+  people found to the ones compared with: in three rounds a dog was gone.
+  Most clips with people show someone walking the dog, seen on a hundred
+  frames to the dog's three, so never judge a clip by how much of it is people.
 - `pets.py` - the household's own dogs, told apart by how they look.
   `SpeciesNetDetector` keeps what its classifier had made of each crop just
   before the label (`Detection.look`, 1,280 numbers, at no extra model time),

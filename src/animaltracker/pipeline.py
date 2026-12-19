@@ -31,6 +31,7 @@ from .tracker import ObjectTracker, create_tracker  # noqa: F401
 from .ptz_tracker import PTZTracker, create_ptz_tracker
 from .web import WebServer
 from .analysis_recovery import RECOVERED_CLIP_LABEL, ClipAnalysisRegistry, RecoverySweeper
+from .people import PERSON
 from .review import review_and_record, review_enabled
 from .species_names import species_could_include, species_rank
 
@@ -2216,8 +2217,10 @@ class StreamWorker:
         The clip's own name counts however broad it is, another animal in the
         clip only when the analysis got as far as its family: a stray
         "animal" beside a cardinal is no reason to alert someone who asked
-        for deer.
+        for deer. Never for a clip of people the detector took for animals.
         """
+        if clip_species == PERSON:
+            return False
         return (any(self._wants_species(name) for name in (clip_species or "").split("+"))
                 or any(self._wants_species(name) for name in other_species if species_rank(name) >= 3))
 
@@ -2528,7 +2531,7 @@ class StreamWorker:
                 # Uses SpeciesNet for accurate species identification (split-model architecture)
                 if use_unified_processor:
                     try:
-                        from .postprocess import ClipPostProcessor, build_processing_settings
+                        from .postprocess import ClipPostProcessor, build_processing_settings, no_animal_in
 
                         # Use cached detector to avoid VRAM leak (was creating new model per clip)
                         postprocess_detector = self._get_postprocess_detector()
@@ -2584,26 +2587,15 @@ class StreamWorker:
                                     e.frame_idx for e in (result.processing_log or [])
                                     if e.event in ("tracked", "accepted") and e.frame_idx >= 0
                                 })
-                            no_species = (not result.species_results or len(result.species_results) == 0) and result.tracks_detected == 0
-                            too_few_detections = (
-                                detection_frame_count < min_detection_frames
-                                and result.frames_analyzed >= min_detection_frames
-                            )
                             selected_species_norm = self._normalize_species(final_species or result.new_species or "")
-                            reptile_class_labels = {
-                                "reptile", "reptilia", "reptilia_reptile",
-                                "amphibian", "amphibia", "amphibia_amphibian",
-                            }
                             min_reptile_detection_frames = max(
                                 min_detection_frames,
                                 int(getattr(clip_cfg, 'min_reptile_detection_frames', 8) or 8),
                             )
-                            too_few_reptile_detections = (
-                                selected_species_norm in reptile_class_labels
-                                and detection_frame_count < min_reptile_detection_frames
-                                and result.frames_analyzed >= min_reptile_detection_frames
-                            )
-                            no_animal_found = no_species or too_few_detections or too_few_reptile_detections
+                            no_animal_found = no_animal_in(
+                                selected_species_norm, result.species_results, result.tracks_detected,
+                                detection_frame_count, result.frames_analyzed,
+                                min_detection_frames, min_reptile_detection_frames)
                             if delete_if_no_animal and no_animal_found and (result.inference_errors or result.unread_frames):
                                 # The detector raised on some sampled frames,
                                 # or the clip's end could not be read, so
@@ -2742,8 +2734,10 @@ class StreamWorker:
                 # The include list holds back the alert and nothing else: the
                 # clip and what the analysis made of it stay in the archive.
                 if not self._alerts_for(final_species, species_in_clip):
-                    LOGGER.info("No alert for %s: %s is not on the camera's include list (%s)",
-                                clip_path.name, final_species, ", ".join(self.camera.include_species))
+                    LOGGER.info("No alert for %s: %s", clip_path.name,
+                                "it shows people and no animal" if final_species == PERSON else
+                                f"{final_species} is not on the camera's include list "
+                                f"({', '.join(self.camera.include_species)})")
                     return
 
                 # Step 7: Find thumbnail for notification. The files the

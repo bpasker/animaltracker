@@ -23,8 +23,9 @@ from pathlib import Path
 from typing import Callable, Iterator, List, Optional, Dict, Tuple
 
 from .detector import BaseDetector, Detection, create_detector, cleanup_gpu_memory, NON_ANIMAL_REASON_PREFIX
+from .pets import PET_SPECIES, closest, pets_for
 from .storage import write_json_atomically
-from .tracker import ObjectTracker, TrackInfo, create_tracker
+from .tracker import ObjectTracker, TrackClassification, TrackInfo, create_tracker
 from .species_names import (
     AMBIGUOUS_GENERA, FAMILY_RANK, family_label, get_common_name, labels_under,
     pick_species_by_lineage, species_lineage, species_matches, species_rank,
@@ -368,6 +369,21 @@ DEFAULT_SAMPLE_RATE = 3  # Analyze every Nth frame (lower = more accurate tracki
 DEFAULT_CONFIDENCE_THRESHOLD = 0.3  # Minimum confidence for specific species
 DEFAULT_GENERIC_CONFIDENCE = 0.5  # Minimum confidence for generic categories
 MAX_KEY_FRAMES_PER_SPECIES = 3
+
+# How closely a track must resemble a pet (pets.py) to be that pet, and what
+# is asked of a track with fewer than PET_SIGHTINGS to judge by. Measured on
+# 211 checked clips of two dogs and 80 of other animals (2026-12), each against
+# pictures from other days: 97% of the dogs' clips reach 0.67, and the closest
+# raccoon came to 0.65, opossum to 0.64, deer to 0.53. Two cats came closer,
+# which is what PET_SURE_* is for.
+PET_LIKENESS = 0.67
+PET_LIKENESS_FEW = 0.72
+PET_SIGHTINGS = 3
+# The species model's word stands against a likeness when this much of a track
+# of at least so many sightings is one other family, and it is this sure of it.
+PET_SURE_SIGHTINGS = 5
+PET_SURE_SHARE = 0.8
+PET_SURE_CONFIDENCE = 0.95
 
 # Sampled frames handed to the detector together (BaseDetector.infer_batch),
 # so SpeciesNet can classify the crops of several frames in one pass. All of
@@ -1107,6 +1123,14 @@ class ClipPostProcessor:
                 yield frame_idx, frame, answer
             del chunk   # or these frames stay in memory while the next are read
 
+    def _pets_of(self, clip_path: Path) -> list:
+        """The pets known to the camera ``clip_path`` was recorded on."""
+        try:
+            camera_id = Path(clip_path).relative_to(Path(self.storage_root) / "clips").parts[0]
+        except (ValueError, IndexError):
+            return []
+        return pets_for(self.storage_root, camera_id, getattr(self.detector, "look_model", None))
+
     def _analyze_video(
         self, 
         reader: ClipReader,
@@ -1179,6 +1203,10 @@ class ClipPostProcessor:
             LOGGER.info("Object tracking enabled for post-processing (lost_buffer=%d)", 
                        self.settings.lost_track_buffer)
         
+        # (frame_idx, box) -> the pet that sighting resembles most, and how much
+        pets = self._pets_of(reader.path) if tracker else []
+        resembles: Dict[Tuple, Tuple[str, float]] = {}
+
         species_results: Dict[str, SpeciesResult] = {}
         raw_detection_count = 0
         filtered_count = 0
@@ -1216,6 +1244,11 @@ class ClipPostProcessor:
                     filtered_count += 1
                     if reason.startswith(NON_ANIMAL_REASON_PREFIX) and det.bbox:
                         non_animal_boxes.add(frame_idx, det.bbox)
+
+                if pets:
+                    for det in detections:
+                        if det.look is not None and det.bbox:
+                            resembles[(frame_idx, tuple(det.bbox))] = closest(pets, det.look)
 
                 if tracker:
                     # ALWAYS update tracker, even with empty detections.
@@ -1294,6 +1327,8 @@ class ClipPostProcessor:
 
         if tracker:
             processing_log.extend(self._link_tracks(tracker, fps, actual_sample_rate))
+            if resembles:
+                processing_log.extend(self._name_pets(tracker, resembles, species_results))
             processing_log.extend(self._merge_tracks(tracker))
 
         # If tracking was used and we have tracked objects, build results from tracks
@@ -1329,9 +1364,12 @@ class ClipPostProcessor:
 
         # Fallback to non-tracked results
         video_metadata["detection_frames"], set_aside = self._weigh_exclusions(
-            species_results, processing_log, non_animal_boxes, shadow_track_boxes, frames_inferred)
+            species_results, processing_log, non_animal_boxes, shadow_track_boxes, frames_inferred,
+            tracker=tracker)
         if set_aside:
             video_metadata["species_set_aside"] = set_aside
+        for result in species_results.values():
+            result.key_frames = result.key_frames[:MAX_KEY_FRAMES_PER_SPECIES]
         return species_results, raw_detection_count, filtered_count, processing_log, tracking_summary, video_metadata, None
     
     def _link_tracks(
@@ -1356,6 +1394,135 @@ class ClipPostProcessor:
             reason=f"Made {joined} joins along the animals' paths, with {lone} detections "
                    f"that had no track to place",
         )]
+
+    def _name_pets(
+        self,
+        tracker: ObjectTracker,
+        resembles: Dict[Tuple, Tuple[str, float]],
+        per_frame: Dict[str, SpeciesResult],
+    ) -> List[ProcessingLogEntry]:
+        """Call the household's own dogs dogs, whatever the species model read.
+
+        Judged a track at a time, on the middle one of its sightings: a
+        single one can resemble the dog by chance, and the dog itself is now
+        and then a blur. A species model that is sure of another animal is
+        believed (``_sure_of_another``), and a track that another animal
+        walked into is left as it was (``_another_among``): a name for all of
+        it would take that animal's away, and where dogs are excluded delete
+        it. So is a track hardly any of which could be compared. One sighting
+        alone, beside other tracks, names nothing: it has no vote by itself,
+        and taken from the family it was read as, the rest of that family may
+        have none either.
+
+        Runs after the link, which makes the tracks whole, and before the
+        merges, which would keep the dog's stretch as a "bird" apart from its
+        stretch as a "cat". ``per_frame`` follows, so the key frames it holds
+        are found under the new name.
+
+        Only the name changes. The sightings, their confidence and what is
+        measured against ``min_detection_frames`` stay as they are, and the
+        log's "accepted" entries still say what the species model said.
+        """
+        log: List[ProcessingLogEntry] = []
+        recognized: List[Tuple[TrackInfo, str]] = []
+        for track_id, info in tracker.tracks.items():
+            found = [resembles[key] for key in ((c.frame_idx, tuple(c.bbox or ())) for c in info.classifications)
+                     if key in resembles]
+            if not found:
+                continue
+            name = collections.Counter(name for name, _ in found).most_common(1)[0][0]
+            likeness = float(np.median([score for _, score in found]))
+            needed = PET_LIKENESS if len(found) >= PET_SIGHTINGS else PET_LIKENESS_FEW
+            sure = self._sure_of_another(info)
+            other = self._another_among(info, resembles)
+            verdict = ("Not close enough to" if likeness < needed
+                       else "Too few pictures to compare with" if 2 * len(found) < len(info.classifications)
+                       else f"The species model is sure of {sure}, though it looks like" if sure
+                       else f"With {other} on the same track, though it looks like" if other
+                       else "Looks like")
+            info.is_pet = verdict == "Looks like"
+            read_as = collections.Counter(c.species for c in info.classifications)
+            log.append(ProcessingLogEntry(
+                frame_idx=-1, event="pet_recognized" if info.is_pet else "pet_compared",
+                species=PET_SPECIES if info.is_pet else info.get_best_species()[0],
+                confidence=round(likeness, 3), track_id=track_id,
+                reason=f"{verdict} {name}: likeness {likeness:.2f} in the middle of {len(found)} "
+                       f"sightings, {needed:.2f} needed. Read as "
+                       + ", ".join(f"{species} x{count}" for species, count in read_as.most_common()),
+            ))
+            if info.is_pet:
+                recognized.append((info, f"looks like {name} ({likeness:.2f} over {len(found)} sightings)"))
+
+        if len(recognized) == 1 and len(tracker.tracks) > 1 and len(recognized[0][0].classifications) == 1:
+            entry = next(e for e in log if e.event == "pet_recognized")
+            entry.event, entry.species = "pet_compared", recognized[0][0].get_best_species()[0]
+            entry.reason += ". Not renamed: one sighting alone, beside other tracks"
+            return log
+        for info, why in recognized:
+            for c in info.classifications:
+                self._move_vote(per_frame, c, PET_SPECIES)
+            info.rename(PET_SPECIES)
+            LOGGER.info("Track %d %s", info.track_id, why)
+        return log
+
+    @staticmethod
+    def _another_among(info: TrackInfo, resembles: Dict[Tuple, Tuple[str, float]]) -> Optional[str]:
+        """A family read in several sightings unlike the pet, and in none like it.
+
+        The link joins what moves on from where the other left off, unless
+        their labels differ from the order up. A raccoon that followed the dog
+        read as a cat became one track with it.
+        """
+        like, unlike = set(), collections.Counter()
+        for c in info.classifications:
+            found = resembles.get((c.frame_idx, tuple(c.bbox or ())))
+            if found is None or species_rank(c.species) < FAMILY_RANK:
+                continue
+            if found[1] >= PET_LIKENESS:
+                like.add(family_label(c.species))
+            else:
+                unlike[family_label(c.species)] += 1
+        return next((family for family, count in unlike.most_common()
+                     if count >= PET_SIGHTINGS and family not in like), None)
+
+    @staticmethod
+    def _sure_of_another(info: TrackInfo) -> Optional[str]:
+        """The family the species model is sure this track belongs to, if not the pet's.
+
+        Two real cats came as close to the spotted dog as the dog itself; it
+        was 0.96 and 0.97 sure of them. The surest it was of a wrong family
+        over five sightings of the dog was 0.94, so the bar has little room
+        on either side.
+        """
+        if len(info.classifications) < PET_SURE_SIGHTINGS:
+            return None
+        families: Dict[str, List[float]] = {}
+        for c in info.classifications:
+            if species_rank(c.species) >= FAMILY_RANK:
+                families.setdefault(family_label(c.species), []).append(c.confidence)
+        family, seen = max(families.items(), key=lambda kv: len(kv[1]), default=(None, []))
+        if family is None or family == family_label(PET_SPECIES):
+            return None
+        unanimous = len(seen) >= PET_SURE_SHARE * len(info.classifications)
+        return family if unanimous and float(np.median(seen)) >= PET_SURE_CONFIDENCE else None
+
+    def _move_vote(self, per_frame: Dict[str, SpeciesResult], sighting: TrackClassification, species: str) -> None:
+        """Count one sighting for ``species`` instead, its key frame included."""
+        old = per_frame.get(sighting.species)
+        if old is None or sighting.species == species:
+            return
+        new = per_frame.setdefault(species, SpeciesResult(
+            species=species, confidence=0.0, count=0, specificity=self._calculate_specificity(species)))
+        new.count += 1
+        new.confidence = max(new.confidence, sighting.confidence)
+        moved = [k for k in old.key_frames if k[2] == sighting.bbox]
+        # All of them, over the limit too: another track's only picture may be
+        # among them (_find_missing_key_frames).
+        new.key_frames = sorted(new.key_frames + moved, key=lambda k: k[1], reverse=True)
+        old.key_frames = [k for k in old.key_frames if k[2] != sighting.bbox]
+        old.count -= 1
+        if old.count <= 0:
+            del per_frame[sighting.species]
 
     def _exclusion_boundary(self) -> Optional[Callable[[TrackInfo, TrackInfo], bool]]:
         """Which tracks must stay two because the camera excludes one of the animals.
@@ -1928,6 +2095,11 @@ class ClipPostProcessor:
                 for c in info.classifications:
                     if c.bbox:
                         track_species[(c.frame_idx, tuple(c.bbox))] = species
+            # One outside every track may have been recognised (_name_pets);
+            # the log's entry still has what the species model called it.
+            for c in tracker.unlinked:
+                if c.bbox:
+                    track_species[(c.frame_idx, tuple(c.bbox))] = c.species
 
         def counts(entry: ProcessingLogEntry) -> bool:
             return votes(track_species.get((entry.frame_idx, tuple(entry.bbox or ())), entry.species))

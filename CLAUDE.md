@@ -31,6 +31,10 @@ python -m animaltracker.cli --config config/cameras.yml reprocess --camera cam1
 python -m animaltracker.cli --config config/cameras.yml review --camera Otteson2 --days 7
 python -m animaltracker.cli --config config/cameras.yml review --days 7 --summary
 
+# Teach a camera your own dog, from clips that show nothing else (by the
+# number their names start with); list and forget work alike
+python -m animaltracker.cli --config config/cameras.yml pets learn --camera cam1 --name "Golden dog" 1797181192 1797181294 ...
+
 # Cleanup old clips (preview first)
 python -m animaltracker.cli --config config/cameras.yml cleanup --dry-run
 
@@ -153,8 +157,10 @@ The system uses a two-stage detection approach:
   first let a kill strand a clip with its species name and no outputs, which
   nothing would ever revisit.
   Tracks are made in this order: ByteTrack, person-shadow filter,
-  `_link_tracks`, `_merge_tracks`. The filter must come before the link, or a
-  person's boxes are strung onto the dog beside them. A detection still alone
+  `_link_tracks`, `_name_pets`, `_merge_tracks`. The filter must come before
+  the link, or a person's boxes are strung onto the dog beside them. Pets are
+  named on linked tracks and before the merges, which would keep the dog's
+  stretch as a "bird" apart from its stretch as a "cat". A detection still alone
   at the end (`tracker.unlinked`) votes for the clip's name
   (`_tracked_species_votes`) but is no animal: no track in the summary, no key
   frame. It has no vote when nothing else in the clip is of its family: one
@@ -183,6 +189,33 @@ The system uses a two-stage detection approach:
   names the clip differently from the live one.
   Excluding "animal" means the clips the analysis could not name; it never
   applies to a clip whose analysis failed or is switched off.
+- `pets.py` - the household's own dogs, told apart by how they look.
+  `SpeciesNetDetector` keeps what its classifier had made of each crop just
+  before the label (`Detection.look`, 1,280 numbers, at no extra model time),
+  and `_name_pets` compares a track's looks with the pictures kept in
+  `<storage_root>/pets/<camera>/<name>.npz`: at a median likeness of
+  `PET_LIKENESS` the track is named a domestic dog, whatever SpeciesNet read.
+  Nothing is trained. Only the name changes: sightings, confidence and the
+  log's "accepted" entries stay SpeciesNet's, and a `pet_recognized` or
+  `pet_compared` entry says why. The name counts everywhere a name does, so
+  excluding "dog" on that camera deletes the clip.
+  Never compare with another camera's pictures: with both dogs' pooled, a
+  coyote reached 0.64. A likeness alone is not proof either: a patched cat scored
+  0.78, so a track SpeciesNet is sure about (`_sure_of_another`) keeps its
+  name. Judge a change to `PET_*` against pictures from other days than the
+  clip's own, and by the clips it names wrongly, not by those it catches.
+  A new name can delete a clip the old one kept (found in review, 2026-12-19):
+  so a track another animal walked into (`_another_among`), one hardly
+  compared, and a single sighting beside other tracks are left as they were,
+  and a track beside the pet's that was compared, is not it and has a name of
+  its own (`TrackInfo.is_pet` False) is not merged into it by family. Test a change here with "dog", "cat" and
+  "squirrel" excluded.
+  Pictures age with the scene: after the first snow the dog's clips fell from
+  0.69 to 0.50 until pictures in snow were added. `pets learn` replaces what a
+  name was known by, so give it the old clips and the new ones together.
+  Looks belong to one classifier version: after changing
+  `speciesnet_version`, run `pets learn` again (until then nothing is
+  recognised, and a warning says so).
 - `ptz_tracker.py` - PTZ auto-tracking controller, pixel-to-PTZ coordinate mapping
   `PTZTracker._lock` is held for the whole of an update, ONVIF requests
   included, and cam1 and cam2 share one tracker. Nothing the event loop

@@ -54,6 +54,9 @@ class TrackInfo:
     best_bbox: Optional[List[float]] = None
     # Store best frame per species for better key frame selection after merging
     species_best_frames: Dict[str, Tuple[np.ndarray, float, List[float]]] = field(default_factory=dict)
+    # Whether it was recognised as one of the household's pets (pets.py);
+    # None when there was nothing to compare.
+    is_pet: Optional[bool] = None
     
     def add_classification(
         self, 
@@ -207,6 +210,14 @@ class TrackInfo:
             self.best_frame = frame
             self.best_confidence = sighting.confidence
             self.best_bbox = sighting.bbox
+
+    def rename(self, species: str) -> None:
+        """Every sighting becomes one of ``species``, its best frames included."""
+        for c in self.classifications:
+            c.species, c.taxonomy = species, None
+        if self.species_best_frames:
+            best = max(self.species_best_frames.values(), key=lambda held: held[1])
+            self.species_best_frames = {species: best}
 
     def _calculate_specificity(self, species: str) -> int:
         """How specific a species name is: its taxonomy depth.
@@ -604,8 +615,15 @@ class ObjectTracker:
         
         # Group tracks by the family of their best species
         species_tracks: Dict[str, List[int]] = {}
+        pets = {t.get_best_species()[0] for t in self.tracks.values() if t.is_pet}
         for track_id, track_info in self.tracks.items():
-            species = family_label(track_info.get_best_species()[0])
+            best = track_info.get_best_species()[0]
+            species = family_label(best)
+            if pets and track_info.is_pet is False and species_rank(best) > FAMILY_RANK and best not in pets:
+                # Beside the dog, something compared with it that is not it
+                # and has a name of its own: a coyote is no stretch of the
+                # dog, and this pass asks neither place nor ``keep_apart``.
+                species += ", not the pet"
             if species:
                 if species not in species_tracks:
                     species_tracks[species] = []

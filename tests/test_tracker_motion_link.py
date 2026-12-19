@@ -253,6 +253,7 @@ class _Reader:
 
     error = None
     unread_frames = 0
+    path = Path("clip.mp4")
 
     def __init__(self, video: dict) -> None:
         self.total_frames = self.frames_read = video["total_frames"]

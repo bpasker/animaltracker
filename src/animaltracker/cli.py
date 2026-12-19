@@ -635,6 +635,62 @@ def cmd_reprocess(args: argparse.Namespace) -> int:
         return 1 if failed else 0
 
 
+def _describe_pet(camera_id: str, pet) -> str:
+    return (f"{camera_id}: {pet.name}, {len(pet.looks)} pictures from "
+            f"{len(set(pet.clips))} clips ({pet.model})")
+
+
+def cmd_pets(args: argparse.Namespace) -> int:
+    """The dogs each camera knows by sight (see pets.py): list, learn, forget.
+
+    ``learn`` looks at clips somebody has checked, given by event epoch (the
+    number their file names start with), and changes none of them. The
+    running service uses the result from the next clip it analyses.
+    """
+    from . import pets
+
+    runtime = load_runtime_config(args.config)
+    storage_root = Path(runtime.general.storage_root)
+    cameras = [c.id for c in runtime.cameras]
+    if args.camera and args.camera not in cameras:
+        LOGGER.error("No camera %s; there are %s", args.camera, ", ".join(cameras))
+        return 1
+
+    if args.action == "list":
+        for camera_id in [args.camera] if args.camera else cameras:
+            for path in sorted(pets.pets_dir(storage_root, camera_id).glob("*.npz")):
+                print(_describe_pet(camera_id, pets.load_pet(path)))
+        return 0
+
+    if not args.camera or not args.name:
+        LOGGER.error("--camera and --name say which dog")
+        return 1
+    try:
+        path = pets.pets_dir(storage_root, args.camera) / f"{pets.check_name(args.name)}.npz"
+        if args.action == "forget":
+            if not path.exists():
+                raise ValueError(f"{args.camera} knows no {args.name}")
+            path.unlink()
+            print(f"Forgot {args.name} on {args.camera}")
+            return 0
+        before = _describe_pet(args.camera, pets.load_pet(path)) if path.exists() else None
+
+        def make_detector():
+            from .detector import create_postprocess_detector
+            _load_secrets(args.config)
+            return create_postprocess_detector(runtime.general.detector)
+
+        pet, strays = pets.learn(storage_root, args.camera, args.name, args.clips, make_detector)
+    except (ValueError, OSError) as e:
+        LOGGER.error("%s", e)
+        return 1
+    if before:
+        print(f"Replaced {before}")
+    print(_describe_pet(args.camera, pet)
+          + (f"; {strays} more left out for looking like something else" if strays else ""))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Animal Tracker CLI")
     parser.add_argument("--config", default="config/cameras.yml", help="Config file path")
@@ -715,6 +771,14 @@ def build_parser() -> argparse.ArgumentParser:
     review_cmd.add_argument("--force", action="store_true", help="Review clips that already have a verdict again")
     review_cmd.add_argument("--summary", action="store_true", help="Tally the stored verdicts instead of reviewing")
     review_cmd.set_defaults(func=cmd_review)
+
+    pets_cmd = sub.add_parser("pets", help="Teach a camera to tell your own dog from other animals")
+    pets_cmd.add_argument("action", choices=["list", "learn", "forget"])
+    pets_cmd.add_argument("clips", nargs="*",
+                          help="learn: clips that show only this dog, by the number their names start with")
+    pets_cmd.add_argument("--camera", help="The camera that sees the dog")
+    pets_cmd.add_argument("--name", help="What to call it, e.g. 'Spotted dog'")
+    pets_cmd.set_defaults(func=cmd_pets)
 
     zoom_cal_cmd = sub.add_parser(
         "zoom-calibrate",

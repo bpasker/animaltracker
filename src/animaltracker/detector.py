@@ -7,7 +7,7 @@ import re
 import threading
 import time
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import List, Optional, Tuple
 from contextlib import contextmanager
@@ -50,6 +50,9 @@ class Detection:
     bbox: List[float]  # [x1, y1, x2, y2] pixel coordinates
     taxonomy: Optional[str] = None  # For SpeciesNet: full taxonomy path
     track_id: Optional[int] = None  # Persistent ID assigned by ObjectTracker (None until tracked)
+    # What the classifier saw in the box, before it picked a label: alike for
+    # two pictures of one animal (see pets.py). Only SpeciesNet has one.
+    look: Optional[np.ndarray] = field(default=None, repr=False, compare=False)
 
 
 # Reason prefix the SpeciesNet backend uses when it reports a person or a
@@ -871,6 +874,13 @@ class SpeciesNetDetector(BaseDetector):
     # Crops per classifier forward pass. A larger batch costs less per crop,
     # but a live check that arrives meanwhile waits on the GPU for all of it.
     CLASSIFIER_BATCH = 4
+    # The classifier's last layer, whose input is a crop's look.
+    LOOK_LAYER = "SpeciesNet/dense/MatMul"
+
+    # Names the classifier whose looks these are; None when it has no such
+    # layer, and nothing can be recognised.
+    look_model: Optional[str] = None
+    _looks = None       # of the forward pass just made, under the model lock
 
     def __init__(
         self,
@@ -963,6 +973,8 @@ class SpeciesNetDetector(BaseDetector):
         self._sn_classifier = self._model.classifier
         self._sn_ensemble = self._model.ensemble
 
+        self._watch_looks(model_version)
+
         # Geolocation depends only on the fixed camera location, so resolve it
         # once here instead of per frame. find_admin1_region() derives the
         # admin1 region from lat/long when it wasn't configured explicitly.
@@ -986,6 +998,48 @@ class SpeciesNetDetector(BaseDetector):
         loc_str = ", ".join(location_info) if location_info else "no location priors"
         LOGGER.info(f"SpeciesNet loaded ({loc_str}, generic_conf={generic_confidence})")
     
+    def _watch_looks(self, model_version: str) -> None:
+        """Keep what each forward pass hands the classifier's last layer."""
+        layer = dict(self._sn_classifier.model.named_modules()).get(self.LOOK_LAYER)
+        if layer is None:
+            LOGGER.warning("SpeciesNet %s has no layer %s; pets cannot be recognised",
+                           model_version, self.LOOK_LAYER)
+            return
+
+        def keep(_module, inputs):
+            self._looks = inputs[0]
+
+        layer.register_forward_pre_hook(keep)
+        self.look_model = f"speciesnet-{model_version}"
+
+    def _take_looks(self, count: int) -> list:
+        """The looks of the ``count`` crops just classified, None for each if
+        there are none. Call it under the lock the pass was made under."""
+        looks, self._looks = self._looks, None
+        if looks is None or looks.ndim != 2 or len(looks) != count:
+            return [None] * count
+        return list(looks.detach().float().cpu().numpy())
+
+    def looks_of(self, frame: np.ndarray, boxes: List[List[float]]) -> list:
+        """The looks of animals whose boxes ([x1, y1, x2, y2] pixels) are known.
+
+        Cropped as ``_plan_verdicts`` crops them, so they compare with the
+        looks ``infer`` returns. None for a box that gave none.
+        """
+        height, width = frame.shape[:2]
+        image = self._PILImage.fromarray(_to_rgb(frame))
+        looks: list = []
+        for start in range(0, len(boxes), self.CLASSIFIER_BATCH):
+            crops = [
+                self._sn_classifier.preprocess(image, bboxes=[self._BBox(
+                    x1 / width, y1 / height, (x2 - x1) / width, (y2 - y1) / height)])
+                for x1, y1, x2, y2 in boxes[start:start + self.CLASSIFIER_BATCH]
+            ]
+            with self.model_lock:
+                self._sn_classifier.batch_predict([str(i) for i in range(len(crops))], crops)
+                looks.extend(self._take_looks(len(crops)))
+        return looks
+
     @property
     def backend_name(self) -> str:
         return "speciesnet"
@@ -1082,6 +1136,7 @@ class SpeciesNetDetector(BaseDetector):
             keys = [crop.key for crop in batch]
             with self.model_lock:
                 classified = self._sn_classifier.batch_predict(keys, [crop.image for crop in batch])
+                looks = self._take_looks(len(batch))
             combined = self._sn_ensemble.combine(
                 filepaths=keys,
                 classifier_results=dict(zip(keys, classified)),
@@ -1089,7 +1144,10 @@ class SpeciesNetDetector(BaseDetector):
                 geolocation_results={key: self._geolocation for key in keys},
                 partial_predictions={},
             )
-            for crop, prediction in zip(batch, combined):
+            for crop, prediction, look in zip(batch, combined, looks):
+                # A frame's verdict on several faint boxes is nobody's look.
+                if look is not None and len(crop.detector_result["detections"]) == 1:
+                    prediction["look"] = look
                 crop.predictions[crop.slot] = prediction
 
         return [[pred for pred in predictions if pred is not None] for predictions in verdicts]
@@ -1250,6 +1308,7 @@ class SpeciesNetDetector(BaseDetector):
                 confidence=score,
                 bbox=bbox,
                 taxonomy=species,  # Keep full taxonomy
+                look=pred.get("look"),
             ))
         
         if return_filtered:

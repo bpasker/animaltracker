@@ -128,6 +128,18 @@ The system uses a two-stage detection approach:
 - `tracker.py` - ByteTrack object tracking with persistent IDs
   `TrackInfo.best_frame` and `species_best_frames` share one copy of the
   frame; copy it before drawing.
+  ByteTrack needs one box to overlap the next, so an animal that covers its
+  own length between two sampled frames is never tracked (22% of
+  jessDahuaBack's accepted detections, 2026-12). A clip's analysis therefore
+  builds its tracker with `keep_unlinked` and calls `link_by_motion`, which
+  joins tracks and leftover detections by distance (body lengths, growing with
+  the seconds in between) and heading. Never set `keep_unlinked` on the live
+  tracker: nothing would empty `unlinked`. Judge any change to the `MOTION_*`
+  limits by both mistakes, animals split and animals joined: a wider reach
+  always links more detections, and the first version reached 99% by joining
+  two different animals in two of three spliced clips. Species that contradict
+  each other at the order level are not joined there, and it runs in two
+  rounds because a second animal's first box is often a bare "animal".
 - `postprocess.py` - Clip post-analysis, track merging, species finalization
   Frames come through `ClipReader`: OpenCV answers a read it gave up on (30 s
   on a stalled archive) like the end of the file, so frames running out well
@@ -140,6 +152,21 @@ The system uses a two-stage detection approach:
   rename is what tells the recovery sweep a clip is finished, so renaming
   first let a kill strand a clip with its species name and no outputs, which
   nothing would ever revisit.
+  Tracks are made in this order: ByteTrack, person-shadow filter,
+  `_link_tracks`, `_merge_tracks`. The filter must come before the link, or a
+  person's boxes are strung onto the dog beside them. A detection still alone
+  at the end (`tracker.unlinked`) votes for the clip's name
+  (`_tracked_species_votes`) but is no animal: no track in the summary, no key
+  frame. It has no vote when nothing else in the clip is of its family: one
+  stray "reptile" frame would name, and so delete, an "animal" clip.
+  Leftover detections are kept without their frames (12 MB each);
+  `_find_missing_key_frames` gets the one a track needs, if need be from the
+  clip again.
+  A detection counts for the species of the track it ends up in, so on a
+  camera with exclusions `_exclusion_boundary` (`tracker.keep_apart`) stops
+  the link and the spatial merge from folding an animal's track into an
+  excluded one's: that names the clip for the excluded animal and deletes it.
+  A new pass that joins tracks without comparing species must ask it too.
   `PostProcessResult.detection_frames` is what `clip.min_detection_frames` is
   measured against: sampled frames with an accepted detection that is neither
   a person's shadow nor part of a track dropped as one (`_evidence_frames`).

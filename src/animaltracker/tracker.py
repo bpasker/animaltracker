@@ -9,12 +9,13 @@ import logging
 import math
 from collections import defaultdict
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
 try:
     import supervision as sv
+    from scipy.optimize import linear_sum_assignment    # supervision requires scipy
     SUPERVISION_AVAILABLE = True
 except ImportError:
     SUPERVISION_AVAILABLE = False
@@ -25,6 +26,10 @@ from .species_names import (
 )
 
 LOGGER = logging.getLogger(__name__)
+
+# In link_by_motion's costs, where 1 is as far as an animal could have got:
+# more than any number of joins in one frame add up to.
+_OUT_OF_REACH = 1e6
 
 
 @dataclass
@@ -179,6 +184,30 @@ class TrackInfo:
         
         return None
     
+    def missing_key_frame(self) -> Optional[TrackClassification]:
+        """The sighting that shows this track's species best, if its frame is not held.
+
+        The detections ``ObjectTracker.link_by_motion`` places come without
+        their frames. None when the best frame is held already.
+        """
+        species = self.get_best_species()[0]
+        if not species:
+            return None
+        named = set(labels_under(species, {c.species for c in self.classifications}))
+        best = max((c for c in self.classifications if c.bbox and c.species in named),
+                   key=lambda c: c.confidence, default=None)
+        held = max((self.species_best_frames[s][1]
+                    for s in labels_under(species, self.species_best_frames)), default=-1.0)
+        return best if best is not None and best.confidence > held else None
+
+    def hold_frame(self, sighting: TrackClassification, frame: np.ndarray) -> None:
+        """Keep ``frame`` as the key frame of one of this track's sightings."""
+        self.species_best_frames[sighting.species] = (frame, sighting.confidence, sighting.bbox)
+        if self.best_frame is None or sighting.confidence > self.best_confidence:
+            self.best_frame = frame
+            self.best_confidence = sighting.confidence
+            self.best_bbox = sighting.bbox
+
     def _calculate_specificity(self, species: str) -> int:
         """How specific a species name is: its taxonomy depth.
 
@@ -192,6 +221,31 @@ class TrackInfo:
 
 class ObjectTracker:
     """Tracks objects across frames and accumulates species classifications."""
+
+    # How far ``link_by_motion`` lets an animal be from where it was last seen
+    # and still be the same one: one body length (the longest side of either
+    # box), plus this many for each second in between,
+    MOTION_SPEED = 1.5
+    # ...up to this many seconds' worth.
+    MOTION_SPEED_S = 2.0
+    # Sightings this close in time are strung together first (or a sampling
+    # interval and a half, on a long clip). What those pieces turn out to be
+    # then decides which of them belong together across a longer absence,
+    MOTION_PIECE_S = 2.0
+    # ...which ends here. Whoever comes after that is another visit.
+    MOTION_MAX_GAP_S = 12.0
+    # Nothing keeps a heading for long: the last speed is trusted this far on.
+    MOTION_PREDICT_S = 1.5
+    # No animal's box grows or shrinks by more than this between two
+    # sightings, however it turns.
+    MOTION_MAX_RESIZE = 3.0
+
+    # Detections that belong to no track; see ``keep_unlinked``.
+    unlinked: Sequence[TrackClassification] = ()
+    # Says of two tracks that they must not be taken for one animal, however
+    # near they are. Asked by the passes that go by place alone and would
+    # otherwise settle it without looking at the species.
+    keep_apart: Optional[Callable[[TrackInfo, TrackInfo], bool]] = None
     
     def __init__(
         self,
@@ -199,6 +253,7 @@ class ObjectTracker:
         lost_track_buffer: int = 120,
         minimum_matching_threshold: float = 0.8,
         frame_rate: int = 15,
+        keep_unlinked: bool = False,
     ):
         """Initialize the object tracker.
         
@@ -216,6 +271,11 @@ class ObjectTracker:
                               ever continued a track and every track was a
                               single frame that the merge passes had to stitch.
             frame_rate: Expected frame rate (for buffer calculations)
+            keep_unlinked: Keep the detections ByteTrack gave no track in
+                              ``unlinked`` (without their frames), so
+                              ``link_by_motion`` can place them. For a clip's
+                              analysis only: the live tracker runs for the
+                              life of the process and nothing would empty it.
         """
         if not SUPERVISION_AVAILABLE:
             raise RuntimeError(
@@ -237,6 +297,8 @@ class ObjectTracker:
         self._last_update_seen: Dict[int, int] = {}
         self._lost_track_buffer = lost_track_buffer
         self._frame_rate = frame_rate
+        self._keep_unlinked = keep_unlinked
+        self.unlinked = []
         self.frame_count = 0
     
     def update(
@@ -285,9 +347,6 @@ class ObjectTracker:
         # Map results back and accumulate classifications
         result: Dict[int, Detection] = {}
 
-        if tracked.tracker_id is None:
-            return result
-
         def _iou(a, b) -> float:
             ax1, ay1, ax2, ay2 = a
             bx1, by1, bx2, by2 = b
@@ -306,7 +365,7 @@ class ObjectTracker:
             return inter / union
 
         used_indices: set[int] = set()
-        for i, track_id in enumerate(tracked.tracker_id):
+        for i, track_id in enumerate(tracked.tracker_id if tracked.tracker_id is not None else ()):
             if track_id is None:
                 continue
 
@@ -365,6 +424,15 @@ class ObjectTracker:
 
             result[track_id] = original_det
 
+        if self._keep_unlinked:
+            self.unlinked.extend(
+                TrackClassification(
+                    species=det.species, confidence=det.confidence, taxonomy=det.taxonomy,
+                    bbox=det.bbox, frame_idx=actual_frame_idx,
+                )
+                for j, det in enumerate(detections) if j not in used_indices
+            )
+
         return result
     
     def get_track_species(self, track_id: int) -> Tuple[str, float, Optional[str]]:
@@ -421,6 +489,7 @@ class ObjectTracker:
         """Reset the tracker state for a new event."""
         self.tracker.reset()
         self.tracks.clear()
+        self.unlinked = []
         self._last_update_seen = {}
         self.frame_count = 0
 
@@ -1151,10 +1220,10 @@ class ObjectTracker:
                         if not self._fits_gap_spatially(
                             larger['info'], smaller['info'], gap_start, gap_end,
                             iou_threshold, reach, reach_frames,
-                        ):
+                        ) or self._stay_apart(larger['info'], smaller['info']):
                             LOGGER.debug(
                                 "Gap-fill skipped: Track %d (%s) sits in a gap of Track %d (%s) "
-                                "but nowhere near it",
+                                "but nowhere near it, or is to be kept apart",
                                 smaller['track_id'], smaller['species'],
                                 larger['track_id'], larger['species'],
                             )
@@ -1327,6 +1396,165 @@ class ObjectTracker:
         dy = (y1_1 + y2_1) / 2 - (y1_2 + y2_2) / 2
         return math.hypot(dx, dy) / body_length
     
+    def link_by_motion(self, fps: float, sample_stride: int = 1, reach: float = 1.0) -> int:
+        """Join tracks and lone detections that follow one animal's path.
+
+        ByteTrack asks for overlap between one sighting and the next, and a
+        clip's analysis looks at it a few times a second at best (every 2.6 s
+        of a five minute clip). An animal that covers its own length in that
+        time never overlaps itself, so its detections were not reported as a
+        track at all: 22% of those accepted on jessDahuaBack (2026-12-19), a
+        trotting dog's and a passing opossum's above all, and they had no say
+        in what the clip was called.
+
+        This pass goes through the tracks and the ``unlinked`` detections in
+        the order they start. Each continues the track nearest to it, where
+        "near" is measured from where that track was last seen, or was
+        heading, in body lengths, and grows with the seconds in between (the
+        ``MOTION_*`` constants). Within one frame a track takes one box and a
+        box one track, so two animals in view together stay two.
+
+        That is a long reach, so tracks whose species contradict each other
+        at the level of the order are never joined here (a dog and the
+        squirrel that comes out once it has left; a dog read as a cat is no
+        contradiction). The other spatial passes, which ask for no agreement,
+        still join them within a body length. It is also why short absences
+        go first: the second animal's first box is often a bare "animal",
+        which contradicts nothing, and taken by itself it led everything
+        after it into the first animal's track. Two different animals put one
+        after the other in a clip were mixed up in two out of three that way,
+        and in about one out of ten like this.
+
+        Afterwards ``unlinked`` is empty, and a detection that continues
+        nothing is a track of one; ``set_aside_lone_detections`` takes back
+        those still alone when the merges are done.
+
+        Args:
+            fps: Frames a second of the clip ``frame_idx`` counts in
+            sample_stride: Frames from one sampled frame to the next
+            reach: Scales the whole allowance; 0 disables the pass
+
+        Returns:
+            Number of joins made
+        """
+        # A number no track has had, the ones dropped since included.
+        next_id = max((*self.tracks, *self._last_update_seen), default=0) + 1
+        for track_id, lone in enumerate(sorted(self.unlinked, key=lambda c: c.frame_idx), next_id):
+            info = TrackInfo(track_id=track_id, first_seen_frame=lone.frame_idx)
+            info.add_classification(lone.species, lone.confidence, lone.taxonomy,
+                                    lone.bbox, lone.frame_idx)
+            self.tracks[track_id] = info
+        self.unlinked = []
+        if reach <= 0 or fps <= 0:
+            return 0
+
+        def centre(box: List[float]) -> Tuple[float, float]:
+            return (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+
+        def length(box: List[float]) -> float:
+            return max(box[2] - box[0], box[3] - box[1])
+
+        paths: Dict[int, List[Tuple[int, List[float]]]] = {}    # track id -> (frame, box) in order
+        for track_id, info in self.tracks.items():
+            boxes = sorted(((c.frame_idx, c.bbox) for c in info.classifications
+                            if c.bbox and length(c.bbox) > 0), key=lambda seen: seen[0])
+            if boxes:
+                paths[track_id] = boxes
+
+        def order_of(track_id: int) -> Tuple[str, ...]:
+            """The order its species belongs to, as far down as it is known.
+
+            Nothing on the word of one frame among several: a single "crow"
+            in sixteen "animal" frames of a dog kept that stretch from the
+            rest of the dog.
+            """
+            seen = self.tracks[track_id].classifications
+            order = species_lineage(self.tracks[track_id].get_best_species()[0])[:FAMILY_RANK - 1]
+            named = sum(species_lineage(c.species)[:len(order)] == order for c in seen)
+            return order if named > 1 or 2 * named >= len(seen) else ()
+
+        orders = {track_id: order_of(track_id) for track_id in paths}
+
+        def contradict(one: int, other: int) -> bool:
+            return (any(a != b for a, b in zip(orders[one], orders[other]))
+                    or self._stay_apart(self.tracks[one], self.tracks[other]))
+
+        def share_of_reach(path: List[Tuple[int, List[float]]], frame_idx: int,
+                           box: List[float]) -> Optional[float]:
+            """How much of the distance allowed ``path`` needs to go on at ``box``; None if too much."""
+            last_frame, last_box = path[-1]
+            longest, shortest = sorted((length(box), length(last_box)), reverse=True)
+            if longest > shortest * self.MOTION_MAX_RESIZE:
+                return None
+            wait = (frame_idx - last_frame) / fps
+            (x, y), (last_x, last_y) = centre(box), centre(last_box)
+            distance = math.hypot(x - last_x, y - last_y)
+            if len(path) > 1:
+                before_frame, before_box = path[-2]
+                before_x, before_y = centre(before_box)
+                ahead = min(wait, self.MOTION_PREDICT_S) * fps / max(last_frame - before_frame, 1)
+                distance = min(distance, math.hypot(
+                    x - last_x - (last_x - before_x) * ahead,
+                    y - last_y - (last_y - before_y) * ahead))
+            allowed = reach * longest * (1 + self.MOTION_SPEED * min(wait, self.MOTION_SPEED_S))
+            return distance / allowed if distance <= allowed else None
+
+        numbers = {track_id: track_id for track_id in self.tracks}     # the lowest joined into each
+        joined = 0
+        for longest_wait in (max(self.MOTION_PIECE_S, 1.5 * sample_stride / fps), self.MOTION_MAX_GAP_S):
+            starting: Dict[int, List[int]] = {}
+            for track_id, path in paths.items():
+                starting.setdefault(path[0][0], []).append(track_id)
+            ongoing: List[int] = []
+            for frame_idx in sorted(starting):
+                ongoing = [t for t in ongoing if frame_idx - paths[t][-1][0] <= longest_wait * fps]
+                out_of_view = [t for t in ongoing if paths[t][-1][0] < frame_idx]
+                arriving = starting[frame_idx]
+                # All of this frame's at once, as many as will go and the
+                # shortest way round: nearest first, the doe took the fawn's
+                # next step and left the fawn with none.
+                shares = np.full((len(out_of_view), len(arriving)), _OUT_OF_REACH)
+                for i, old in enumerate(out_of_view):
+                    for j, new in enumerate(arriving):
+                        share = share_of_reach(paths[old], frame_idx, paths[new][0][1])
+                        if share is not None and not contradict(old, new):
+                            shares[i, j] = share
+                placed = set()
+                for i, j in zip(*linear_sum_assignment(shares)):
+                    if shares[i, j] == _OUT_OF_REACH:
+                        continue
+                    old, new = out_of_view[i], arriving[j]
+                    placed.add(new)
+                    self._absorb_track(self.tracks[old], self.tracks.pop(new))
+                    paths[old].extend(paths.pop(new))
+                    orders[old] = order_of(old)
+                    numbers[old] = min(numbers[old], numbers.pop(new))
+                    joined += 1
+                ongoing.extend(t for t in arriving if t not in placed)
+        if joined:
+            # Under ByteTrack's own number where there is one, as in the
+            # log's "tracked" entries.
+            self.tracks = {numbers[t]: info for t, info in self.tracks.items()}
+            for track_id, info in self.tracks.items():
+                info.track_id = track_id
+            LOGGER.info("Motion link: joined %d tracks and lone detections, %d tracks remaining",
+                        joined, len(self.tracks))
+        return joined
+
+    def _stay_apart(self, one: TrackInfo, other: TrackInfo) -> bool:
+        return self.keep_apart is not None and self.keep_apart(one, other)
+
+    def set_aside_lone_detections(self) -> int:
+        """Move every track of a single detection to ``unlinked``.
+
+        One frame is not an animal of its own: it must not add to the count
+        of animals, or get a key frame beside the real ones. It still counts
+        towards the name of the clip. Returns how many were moved.
+        """
+        lone = [track_id for track_id, info in self.tracks.items() if len(info.classifications) == 1]
+        self.unlinked = [*self.unlinked, *(self.tracks.pop(t).classifications[0] for t in lone)]
+        return len(lone)
+
     def merge_spatially_adjacent_tracks(
         self,
         iou_threshold: float = 0.3,
@@ -1440,7 +1668,8 @@ class ObjectTracker:
                 distance = self._center_distance_ratio(earlier['last_bbox'], later['first_bbox'])
                 within_reach = reach > 0 and distance <= reach
                 
-                if iou >= iou_threshold or within_reach:
+                if ((iou >= iou_threshold or within_reach)
+                        and not self._stay_apart(earlier_info, later['info'])):
                     LOGGER.info(
                         "Spatial merge: Track %d (%s, frames %d-%d) + Track %d (%s, frames %d-%d), "
                         "IoU=%.2f, centre distance=%.2f body lengths, gap=%d frames",
@@ -1625,6 +1854,7 @@ def create_tracker(
     enabled: bool = True,
     frame_rate: int = 15,
     lost_track_buffer: int = 120,
+    keep_unlinked: bool = False,
 ) -> Optional[ObjectTracker]:
     """Create an object tracker if available and enabled.
     
@@ -1634,6 +1864,8 @@ def create_tracker(
         lost_track_buffer: How many frames to keep a "lost" track alive.
                           Should be high enough to handle gaps in detections.
                           Default 120 = ~8 seconds at 15fps.
+        keep_unlinked: Keep detections ByteTrack gives no track, for
+                          ``link_by_motion``. Never for a live tracker.
         
     Returns:
         ObjectTracker instance or None if not available/disabled
@@ -1647,7 +1879,8 @@ def create_tracker(
         return None
     
     try:
-        tracker = ObjectTracker(frame_rate=frame_rate, lost_track_buffer=lost_track_buffer)
+        tracker = ObjectTracker(frame_rate=frame_rate, lost_track_buffer=lost_track_buffer,
+                                keep_unlinked=keep_unlinked)
         LOGGER.info("Object tracking enabled (ByteTrack, lost_buffer=%d)", lost_track_buffer)
         return tracker
     except Exception as e:

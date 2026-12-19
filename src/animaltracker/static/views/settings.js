@@ -228,7 +228,7 @@ var GENERAL_SECTIONS = [
           label: 'Spatial overlap (IoU)', hint: 'Minimum box overlap for a spatial merge; 30% is the recommended value.' },
         { key: 'clip.spatial_merge_reach', kind: 'number', min: 0, max: 5, step: 0.1, advanced: true,
           label: 'Spatial reach (body lengths)',
-          hint: 'Also merge a track that starts within this many body lengths of where the last one ended. 0 = overlap only.' },
+          hint: 'How far from where it was last seen an animal may turn up and still count as the same one. Grows with the seconds in between. 0 = overlap only.' },
         { key: 'clip.hierarchical_merge_enabled', kind: 'switch', advanced: true,
           label: 'Hierarchical merge', hint: 'Fold generic "animal" tracks into the specific species track they overlap.' },
         { key: 'clip.single_animal_mode', kind: 'switch', advanced: true,

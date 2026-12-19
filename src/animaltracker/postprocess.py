@@ -9,6 +9,7 @@ clip save and manual reanalysis use this same module.
 """
 from __future__ import annotations
 
+import collections
 import dataclasses
 import functools
 import itertools
@@ -23,10 +24,10 @@ from typing import Callable, Iterator, List, Optional, Dict, Tuple
 
 from .detector import BaseDetector, Detection, create_detector, cleanup_gpu_memory, NON_ANIMAL_REASON_PREFIX
 from .storage import write_json_atomically
-from .tracker import ObjectTracker, create_tracker
+from .tracker import ObjectTracker, TrackInfo, create_tracker
 from .species_names import (
-    AMBIGUOUS_GENERA, FAMILY_RANK, get_common_name, labels_under, pick_species_by_lineage, species_lineage,
-    species_matches, species_rank,
+    AMBIGUOUS_GENERA, FAMILY_RANK, family_label, get_common_name, labels_under,
+    pick_species_by_lineage, species_lineage, species_matches, species_rank,
 )
 
 LOGGER = logging.getLogger(__name__)
@@ -404,7 +405,9 @@ class ProcessingSettings:
     spatial_merge_gap: int = 30  # Max frame gap for spatial matching
     # A track that starts within this many body lengths (longest box side)
     # of where the previous one ended continues it, whatever the IoU: an
-    # animal walking away shrinks faster than it moves. 0 disables.
+    # animal walking away shrinks faster than it moves. Also scales the
+    # distance ObjectTracker.link_by_motion follows an animal over. 0 disables
+    # both.
     spatial_merge_reach: float = 1.0
     hierarchical_merge_enabled: bool = True  # Merge generic→specific (animal→canidae)
     hierarchical_merge_gap: int = 120  # Max frame gap for hierarchical merge
@@ -1169,7 +1172,8 @@ class ClipPostProcessor:
         tracker = create_tracker(
             enabled=self.tracking_enabled, 
             frame_rate=effective_fps,
-            lost_track_buffer=self.settings.lost_track_buffer
+            lost_track_buffer=self.settings.lost_track_buffer,
+            keep_unlinked=True,
         )
         if tracker:
             LOGGER.info("Object tracking enabled for post-processing (lost_buffer=%d)", 
@@ -1273,7 +1277,7 @@ class ClipPostProcessor:
         shadow_tracks = 0
         shadow_track_boxes: set = set()   # (frame_idx, bbox) of every detection in a dropped track
         if self.settings.person_shadow_enabled and non_animal_boxes:
-            if tracker and tracker.active_track_count > 0:
+            if tracker:
                 shadow_tracks, shadow_log = self._drop_person_shadow_tracks(
                     tracker, non_animal_boxes, dropped_boxes=shadow_track_boxes)
                 processing_log.extend(shadow_log)
@@ -1288,10 +1292,13 @@ class ClipPostProcessor:
                             f"detection sat on a person/vehicle box"),
                 ))
 
-        # If tracking was used and we have tracked objects, build results from tracks
-        if tracker and tracker.active_track_count > 0:
+        if tracker:
+            processing_log.extend(self._link_tracks(tracker, fps, actual_sample_rate))
             processing_log.extend(self._merge_tracks(tracker))
 
+        # If tracking was used and we have tracked objects, build results from tracks
+        if tracker and tracker.active_track_count > 0:
+            self._find_missing_key_frames(tracker, species_results, reader.cap)
             tracked_results, track_log, tracking_summary = self._build_tracked_species_results_with_log(
                 tracker
             )
@@ -1327,8 +1334,113 @@ class ClipPostProcessor:
             video_metadata["species_set_aside"] = set_aside
         return species_results, raw_detection_count, filtered_count, processing_log, tracking_summary, video_metadata, None
     
+    def _link_tracks(
+        self, tracker: ObjectTracker, fps: float, sample_stride: int,
+    ) -> List[ProcessingLogEntry]:
+        """Follow each animal from one sighting to the next by where it was going.
+
+        Places the detections ByteTrack left out (``ObjectTracker.
+        link_by_motion``). Runs after the person-shadow filter, or a person's
+        boxes would be strung onto the dog beside them, and before the merges,
+        which then have whole tracks to judge by.
+        """
+        settings = self.settings
+        tracker.keep_apart = self._exclusion_boundary()
+        lone = len(tracker.unlinked)
+        joined = tracker.link_by_motion(
+            fps, sample_stride, reach=settings.spatial_merge_reach if settings.spatial_merge_enabled else 0)
+        if not joined:
+            return []
+        return [ProcessingLogEntry(
+            frame_idx=-1, event="motion_link", species="", confidence=0.0,
+            reason=f"Made {joined} joins along the animals' paths, with {lone} detections "
+                   f"that had no track to place",
+        )]
+
+    def _exclusion_boundary(self) -> Optional[Callable[[TrackInfo, TrackInfo], bool]]:
+        """Which tracks must stay two because the camera excludes one of the animals.
+
+        A detection counts for the species of the track it ends up in, and a
+        clip named for an excluded animal is deleted. So where place alone
+        would join the two, an excluded animal's track never takes in one that
+        shows another animal, by enough frames to keep the clip on its own
+        (``min_detection_frames``): twelve frames of a dog went into the
+        forty-three of a squirrel that way, and the clip with them. Labels on
+        one branch may be one animal and are not kept apart: an "animal" beside
+        the squirrel, or the first frame of a fox, which alone is no more than
+        "canidae" and so what excluding "dog" excludes. The passes that go by
+        species still join a family's tracks (a dog and the coyote it was read
+        as) when they follow closely.
+        """
+        excludes = {normalize_species_label(s) for s in self.settings.exclude_species}
+        if not excludes:
+            return None
+        needed = max(1, int(self.settings.min_detection_frames or 1))
+
+        def stay_apart(one: TrackInfo, other: TrackInfo) -> bool:
+            first, second = one.get_best_species()[0], other.get_best_species()[0]
+            if species_matches_exclude(first, excludes) == species_matches_exclude(second, excludes):
+                return False
+            if species_matches_exclude(second, excludes):
+                other, first, second = one, second, first
+            # ``first`` is the excluded one now, ``second`` the species of ``other``.
+            if all(a == b for a, b in zip(species_lineage(first), species_lineage(second))):
+                return False
+            named = set(labels_under(second, {c.species for c in other.classifications}))
+            return len({c.frame_idx for c in other.classifications if c.species in named}) >= needed
+
+        return stay_apart
+
+    def _find_missing_key_frames(
+        self,
+        tracker: ObjectTracker,
+        per_frame: Dict[str, SpeciesResult],
+        cap: Optional[cv2.VideoCapture],
+    ) -> None:
+        """Get each track's key frame where its best sighting came without one.
+
+        The detections ``_link_tracks`` places are kept without their frames:
+        at 12 MB each, a long clip of them would be gigabytes. ``per_frame``
+        holds the best frames of each label, which is usually where the
+        missing one is; otherwise it is read from the clip again, at most one
+        a track. A clip that cannot be read again leaves the best frame there
+        is of the track, so no animal goes without a picture for that.
+        """
+        held = {(species, tuple(bbox)): (frame, conf)
+                for species, result in per_frame.items()
+                for frame, conf, bbox in result.key_frames if bbox}
+
+        for info in tracker.tracks.values():
+            sighting = info.missing_key_frame()
+            if sighting is None:
+                continue
+            frame, conf = held.get((sighting.species, tuple(sighting.bbox)), (None, None))
+            if frame is None or conf != sighting.confidence:
+                frame = self._frame_at(cap, sighting.frame_idx)
+            if frame is None and info.best_frame is None:
+                others = [c for c in info.classifications
+                          if c.bbox and (c.species, tuple(c.bbox)) in held]
+                if others:
+                    sighting = max(others, key=lambda c: c.confidence)
+                    frame = held[(sighting.species, tuple(sighting.bbox))][0]
+            if frame is not None:
+                info.hold_frame(sighting, frame)
+
+    @staticmethod
+    def _frame_at(cap: Optional[cv2.VideoCapture], frame_idx: int) -> Optional[np.ndarray]:
+        """One frame of the clip, for a key frame; None if it cannot be read."""
+        if cap is None:
+            return None
+        try:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
+            ok, frame = cap.read()
+        except Exception as e:  # noqa: BLE001 - a seek that fails costs a key frame, not the analysis
+            LOGGER.debug("Could not re-read frame %d for a key frame: %s", frame_idx, e)
+            return None
+        return frame if ok else None
+
     def _merge_tracks(self, tracker: ObjectTracker) -> List[ProcessingLogEntry]:
-        """Stitch ByteTrack's fragments back into one track per animal.
+        """Stitch the remaining fragments back into one track per animal.
 
         Runs the merge passes in order and returns a log entry for each pass
         that changed something. The order matters: the spatial passes need
@@ -1444,6 +1556,9 @@ class ClipPostProcessor:
                     note("single_animal_merge",
                          f"Single-animal mode: merged {non_overlap_merged} non-overlapping tracks into 1")
 
+        # What is still a single detection is no animal of its own, but it
+        # has its vote in the clip's name (_tracked_species_votes).
+        tracker.set_aside_lone_detections()
         return log
 
     @staticmethod
@@ -1457,6 +1572,14 @@ class ClipPostProcessor:
         one entry per species: every count was 1, and the clip's species fell
         to whichever track had the single most confident frame, a
         two-detection misread included.
+
+        A detection that belongs to no track votes for its own label. It had
+        no say at all while any track existed: an opossum passing at a trot
+        was left to five "animal" frames, and a dog to a "bird" that sat
+        still long enough to be tracked. One that nothing else in the clip
+        agrees with, to the family, has no vote: a label beats the generic
+        ones however few frames it has, so a single stray "reptile" beside an
+        animal seen in seven frames would name the clip, and delete it.
         """
         votes: Dict[str, Tuple[int, float]] = {}
         for track_info in tracker.tracks.values():
@@ -1465,6 +1588,16 @@ class ClipPostProcessor:
                 continue
             count, best = votes.get(species, (0, 0.0))
             votes[species] = (count + len(track_info.classifications), max(best, confidence))
+        seen = collections.Counter(
+            family_label(c.species)
+            for c in itertools.chain(tracker.unlinked,
+                                     *(t.classifications for t in tracker.tracks.values())))
+        for lone in tracker.unlinked:
+            family = family_label(lone.species)
+            if tracker.tracks and sum(seen[f] for f in labels_under(family, seen)) < 2:
+                continue
+            count, best = votes.get(lone.species, (0, 0.0))
+            votes[lone.species] = (count + 1, max(best, lone.confidence))
         return votes
 
     def _build_tracked_species_results(
@@ -1690,6 +1823,12 @@ class ClipPostProcessor:
                     (c.frame_idx, tuple(c.bbox)) for c in info.classifications if c.bbox)
             del tracker.tracks[track_id]
             removed += 1
+        # A lone detection is judged on its own. None may be linked to an
+        # animal's track later, or vote.
+        tracker.unlinked = [
+            c for c in tracker.unlinked
+            if not self._is_person_shadow(c.bbox, c.frame_idx, non_animal_boxes)
+        ]
         return removed, log_entries
 
     def _evidence_frames(
@@ -1914,13 +2053,8 @@ class ClipPostProcessor:
             for entry in unused:
                 if len(frames) >= MAX_KEY_FRAMES_PER_SPECIES:
                     break
-                try:
-                    cap.set(cv2.CAP_PROP_POS_FRAMES, entry.frame_idx)
-                    ok, frame = cap.read()
-                except Exception as e:  # noqa: BLE001 - a seek that fails costs a key frame, not the analysis
-                    LOGGER.debug("Could not re-read frame %d for a key frame: %s", entry.frame_idx, e)
-                    continue
-                if ok and frame is not None:
+                frame = self._frame_at(cap, entry.frame_idx)
+                if frame is not None:
                     frames.append((frame, entry.confidence, list(entry.bbox)))
         frames.sort(key=lambda kf: kf[1], reverse=True)
         result.key_frames = frames[:MAX_KEY_FRAMES_PER_SPECIES]

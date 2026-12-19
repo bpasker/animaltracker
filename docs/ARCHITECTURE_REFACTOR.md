@@ -332,6 +332,16 @@ Frame 3:  [Bird A at (120,110)]  [Bird B leaves frame]
 
 ### Merge Rules (Implemented)
 
+Before any merge, a clip's analysis follows each animal by its movement
+(`ObjectTracker.link_by_motion`): the tracks ByteTrack made and the detections it gave no track
+are joined where the next sighting is within reach of the last one, or of where the animal was
+heading. The reach is in body lengths and grows with the seconds in between. Tracks whose
+species contradict each other at the order level are not joined there, two animals in one frame
+never are, and a detection still alone after the merges votes for the clip's name without
+counting as an animal, provided something else in the clip is of its family. On a camera that
+excludes a species, neither this pass nor the spatial merge joins an excluded animal's track with
+one that shows another animal. The live tracker does not do this.
+
 1. **Never merge overlapping tracks** - If both tracks have detections at the same frame, they're different animals
 2. **Same species merge** - Non-overlapping tracks with identical species labels merge if gap < 120 frames  
 3. **Hierarchical merge** - Generic tracks ("animal") absorbed into specific tracks ("canidae") if:

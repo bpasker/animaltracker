@@ -176,6 +176,21 @@ The system uses a two-stage detection approach:
   link. So being careful about a name never costs a clip: an "animal" beside an
   excluded squirrel counts as the squirrel, and some cameras exclude "animal".
   A new rule that takes a name away belongs inside that (`cautious`).
+  Wildlife names a clip the household's dog is in too (the user's choice,
+  2026-12-20), whoever is on more frames: `_find_wildlife` runs before
+  `_name_pets`, and `_name_for_wildlife` takes the vote from every other
+  species. It is the first of the rules `_conclude` tries, so it too never
+  costs a clip. The link may have strung the animal onto the dog's path, so a
+  stretch at either end of a track that is another animal, the rest being
+  recognised as the pet, is split off first (`ObjectTracker.split_track`);
+  one in the middle is the pet in a blur. The mistake to fear is the dog read
+  as a deer: hence the `WILD_*` limits, and an animal in the box the dog was
+  in (`WILD_SAME_PLACE`), or read as what the dog's own track was read as, is
+  the dog again: its back at the edge of the picture was a "squirrel" for four
+  frames at up to 0.87 (1793559395). Try a change to them on clips of the dog
+  that were read as wildlife, not only on those with wildlife in them. Without a pet recognised in
+  the clip nothing changes. A rabbit seen once or twice and never clearly
+  still goes under the dog's name.
   A detection counts for the species of the track it ends up in, so on a
   camera with exclusions `_exclusion_boundary` (`tracker.keep_apart`) stops
   the link and the spatial merge from folding an animal's track into an
@@ -383,6 +398,8 @@ The system uses a two-stage detection approach:
   `notification.py`: a family and a species in it share a wait, two species do
   not) and the archive's filters (a clip's `species_group`, "Deer" for a
   White-tailed Deer).
+  `could_be_domestic` says whether a label may be somebody's animal, or stops
+  short of telling ("canidae"); it goes by the model's own "Domestic ..." names.
   Names come from `SPECIES_MAP` first, then `data/species_names.tsv`, which
   `scripts/build_species_names.py` writes from the model's own label list.
   What people type is matched on an animal's own names (`species_matches`):

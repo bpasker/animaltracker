@@ -59,7 +59,7 @@ class _Scripted(BaseDetector):
     look_model = MODEL
 
     def __init__(self, sightings, confidence: float = 0.9) -> None:
-        self.sightings = sightings      # one (species, likeness[, y[, confidence]]) a frame, or None
+        self.sightings = sightings      # one (species, likeness[, y[, confidence[, x]]]) a frame, or None
         self.confidence = confidence
         self.calls = 0
 
@@ -72,7 +72,7 @@ class _Scripted(BaseDetector):
         found = []
         if n < len(self.sightings) and self.sightings[n]:
             species, likeness, *rest = self.sightings[n]
-            x, y = 60 + 10 * n, rest[0] if rest else 180
+            x, y = rest[2] if len(rest) > 2 else 60 + 10 * n, rest[0] if rest else 180
             confidence = rest[1] if len(rest) > 1 else self.confidence
             found = [Detection(species=species, confidence=confidence, bbox=[x, y, x + 80, y + 60],
                                taxonomy=species, look=None if likeness is None else look(likeness, n))]
@@ -225,7 +225,7 @@ def test_a_camera_that_ignores_dogs_ignores_this_one(tmp_path):
     # A squirrel in the same clip is what the camera is there for.
     both = [(SQUIRREL, 0.1, 5)] * 4 + [(CAT, 0.8, 330)] * 12
     assert analyse(tmp_path, both, exclude=["dog"]).new_species == SQUIRREL
-    assert analyse(tmp_path, both).new_species == DOG
+    assert analyse(tmp_path, both, exclude=["squirrel"]).new_species == DOG
 
 
 def test_the_dog_seen_twice_keeps_a_clip_of_an_ignored_cat(tmp_path):
@@ -277,17 +277,22 @@ def test_without_the_dog_a_family_is_joined_as_ever(tmp_path):
     assert before.tracks_detected == after.tracks_detected == 1 and before.new_species == after.new_species
 
 
-def test_a_raccoon_on_the_dog_s_heels_leaves_the_track_as_it_was(tmp_path):
+def test_a_raccoon_on_the_dog_s_heels_is_not_the_dog(tmp_path, monkeypatch):
     # The link makes one track of the two before anybody is recognised.
     know_the_dog(tmp_path)
-    result = analyse(tmp_path, [(CAT, 0.8)] * 12 + [(RACCOON, 0.5)] * 7, exclude=["dog"])
-
-    assert result.tracks_detected == 1 and result.new_species == CAT
-    (why,) = events(result, "pet_compared")
-    assert "With mammalia_carnivora_procyonidae on the same track" in why.reason
+    clip = [(CAT, 0.8)] * 12 + [(RACCOON, 0.5)] * 7
+    result = analyse(tmp_path, clip, exclude=["dog"])
+    assert result.tracks_detected == 2 and result.new_species == RACCOON
     # The dog's own blurs are read as what its good pictures are read as too.
     blurred = [(CAT, 0.8)] * 10 + [(RACCOON, 0.8)] + [(RACCOON, 0.5)] * 7
     assert analyse(tmp_path, blurred).new_species == DOG
+
+    # Not told apart (_find_wildlife), the track is left as it was.
+    monkeypatch.setattr(ClipPostProcessor, "_find_wildlife", lambda *args: [])
+    result = analyse(tmp_path, clip, exclude=["dog"])
+    assert result.tracks_detected == 1 and result.new_species == CAT
+    (why,) = events(result, "pet_compared")
+    assert "With mammalia_carnivora_procyonidae on the same track" in why.reason
 
 
 def test_a_track_hardly_compared_keeps_its_name(tmp_path):

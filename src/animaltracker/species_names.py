@@ -277,6 +277,24 @@ def labels_under(label: str, labels: Iterable[str]) -> List[str]:
             if other == label or (prefix and species_lineage(other)[:len(prefix)] == prefix)]
 
 
+def could_be_domestic(species: str) -> bool:
+    """Whether a label may be somebody's animal: a cat, the neighbour's dog, a cow.
+
+    True of a label that stops short of telling ("felidae", "canidae",
+    "animal"), so False means wildlife. Which animals are domestic is the
+    model's own word: it calls them "Domestic Cat", "Domestic Cattle".
+    """
+    lineage = species_lineage(species)
+    return any(lineage[:len(domestic)] == domestic[:len(lineage)] for domestic in _domestic_animals())
+
+
+@lru_cache(maxsize=1)
+def _domestic_animals() -> FrozenSet[Tuple[str, ...]]:
+    return frozenset(species_lineage(label)
+                     for label, name in (*_common_names().items(), *SPECIES_MAP.items())
+                     if name.startswith("Domestic "))
+
+
 # Mapping from technical names to common names
 # Format: lowercase key -> display name
 # Keys can be full species names or partial matches (family/genus level)

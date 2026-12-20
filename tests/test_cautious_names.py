@@ -220,7 +220,8 @@ def test_no_clip_is_deleted_that_a_bold_name_would_keep(tmp_path, monkeypatch):
         def verdict(where, bold):
             with monkeypatch.context() as patch:
                 if bold:
-                    patch.setattr(ClipPostProcessor, "_add_up", lambda self, *args: add_up(self, *args[:-1], False))
+                    patch.setattr(ClipPostProcessor, "_add_up",      # neither cautious nor wildlife first
+                                  lambda self, *args: add_up(self, *args[:-2], False, False))
                 result = analyse(tmp_path / f"{number}{where}", clip_of(*animals), exclude,
                                  min_detection_frames=minimum, tracking_enabled=tracking)
             return result.new_species, fate(result, exclude, minimum)

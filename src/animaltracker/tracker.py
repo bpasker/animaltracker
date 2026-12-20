@@ -1598,6 +1598,18 @@ class ObjectTracker:
                         joined, len(self.tracks))
         return joined
 
+    def split_track(self, track_id: int, apart: Callable[[TrackClassification], bool]) -> int:
+        """Make the sightings ``apart`` says are another animal's a track of their
+        own, pictures included. Some must be left on either side. Returns its id."""
+        # A number no track has had, the ones dropped since included.
+        new_id = max((*self.tracks, *self._last_update_seen), default=0) + 1
+        info = self.tracks[track_id]
+        other = dataclasses.replace(info, track_id=new_id)
+        other.take_out(lambda c: not apart(c))
+        info.take_out(apart)
+        self.tracks[new_id] = other
+        return new_id
+
     def _stay_apart(self, one: TrackInfo, other: TrackInfo) -> bool:
         return self.keep_apart is not None and self.keep_apart(one, other)
 

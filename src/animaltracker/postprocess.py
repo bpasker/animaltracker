@@ -148,6 +148,7 @@ class _Conclusion:
     tracker: Optional[ObjectTracker]    # None when no track became an animal
     detection_frames: int
     set_aside: List[str] = field(default_factory=list)
+    cautious: bool = False              # whether its names took more than a stray frame
 
 
 class NonAnimalBoxes:
@@ -430,6 +431,15 @@ MAX_KEY_FRAMES_PER_SPECIES = 3
 PET_LIKENESS = 0.67
 PET_LIKENESS_FEW = 0.72
 PET_SIGHTINGS = 3
+# Rabbits come closest, from behind or in a blur (104 clips, 2026-12-20): two
+# reached 0.68 and 0.69 over six and eight sightings. So the higher likeness is
+# asked of three sightings too (2.6% of the rabbits' pass at 0.67 and 0.3% at
+# 0.72, for one in ten of the dogs'), and of a longer track when this much of it
+# was read as a family of another order ("leporidae"), which costs the dogs
+# nothing: they are read as cats and raccoons all the time, hardly as rabbits.
+# Neither is asked where it would have the clip deleted (_conclude).
+PET_SIGHTINGS_PLENTY = 4
+PET_DOUBT_SHARE = 1 / 4
 # The species model's word stands against a likeness when this much of a track
 # of at least so many sightings is one other family, and it is this sure of it.
 PET_SURE_SIGHTINGS = 5
@@ -932,7 +942,8 @@ class ClipPostProcessor:
         # the camera excludes them have no vote (see _weigh_exclusions).
         set_aside = set(video_metadata.get("species_set_aside") or ())
         new_species, confidence = self._select_best_species(
-            {name: result for name, result in species_results.items() if name not in set_aside})
+            {name: result for name, result in species_results.items() if name not in set_aside},
+            cautious=bool(video_metadata.get("cautious_names")))
         
         if not new_species:
             new_species = original_species
@@ -1388,9 +1399,7 @@ class ClipPostProcessor:
                         "weighing it with them first, then without", len(alike), len(looks))
             before = conclude(
                 tracker.snapshot() if tracker else None,
-                {name: dataclasses.replace(result, key_frames=list(result.key_frames))
-                 for name, result in species_results.items()},
-                list(processing_log), None)
+                self._copies(species_results), list(processing_log), None)
             processing_log.extend(alike)
             non_animal_boxes.look_alikes = {(e.frame_idx, tuple(e.bbox)) for e in alike}
             if tracker:
@@ -1405,6 +1414,7 @@ class ClipPostProcessor:
         if before is not None:
             end = self._people_only(before, end, alike, processing_log, shadow_tracks, frames_inferred, cap)
         video_metadata["detection_frames"] = end.detection_frames
+        video_metadata["cautious_names"] = end.cautious
         if end.set_aside:
             video_metadata["species_set_aside"] = end.set_aside
         return (end.species_results, raw_detection_count, filtered_count, processing_log,
@@ -1431,6 +1441,14 @@ class ClipPostProcessor:
         loses its shadows and ``processing_log`` grows. ``_analyze_video``
         runs it a second time, on copies, when people were recognised by
         their looks. Without ``cap`` no key frame is read from the clip.
+
+        It asks for ``cautious`` names first, which take more than a stray
+        frame and call a blur no dog. That must cost no clip, and could: an
+        "animal" beside an excluded squirrel counts as the squirrel, some
+        cameras exclude "animal", and a dog not recognised has been read as
+        anything. So where the live path would delete the clip on those
+        names, it gets the ones it would have had without the caution, and
+        goes only if it goes on them as well.
         """
         if self.settings.person_shadow_enabled and non_animal_boxes:
             dropped_species = self._drop_person_shadow_species(
@@ -1447,9 +1465,52 @@ class ClipPostProcessor:
 
         if tracker:
             processing_log.extend(self._link_tracks(tracker, fps, sample_stride))
+
+        def add_up(tracker, species_results, cautious: bool) -> _Conclusion:
+            return self._add_up(
+                tracker, species_results, processing_log, non_animal_boxes, shadow_track_boxes,
+                shadow_tracks, resembles, cap, frames_inferred, raw_detection_count, cautious)
+
+        so_far = len(processing_log)
+        spare = tracker.snapshot() if tracker else None, self._copies(species_results)
+        end = add_up(tracker, species_results, cautious=True)
+        if any(self._goes(end, frames_inferred)):
+            del processing_log[so_far:]
+            end = add_up(*spare, cautious=False)
+        return end
+
+    @staticmethod
+    def _copies(species_results: Dict[str, SpeciesResult]) -> Dict[str, SpeciesResult]:
+        """Results that can be changed without touching these. They share the frames."""
+        return {name: dataclasses.replace(result, key_frames=list(result.key_frames))
+                for name, result in species_results.items()}
+
+    def _add_up(
+        self,
+        tracker: Optional[ObjectTracker],
+        species_results: Dict[str, SpeciesResult],
+        processing_log: List[ProcessingLogEntry],
+        non_animal_boxes: NonAnimalBoxes,
+        shadow_track_boxes: set,
+        shadow_tracks: int,
+        resembles: Dict[Tuple, Tuple[str, float]],
+        cap: Optional[cv2.VideoCapture],
+        frames_inferred: int,
+        raw_detection_count: int,
+        cautious: bool,
+    ) -> _Conclusion:
+        """Name the linked tracks, merge them, and weigh what the camera excludes.
+
+        ``cautious`` asks more of a likeness to a pet (``_hard_to_tell``) and
+        of every final name (``pick_species_by_lineage``); see ``_conclude``.
+        """
+        if tracker:
             if resembles:
-                processing_log.extend(self._name_pets(tracker, resembles, species_results))
+                processing_log.extend(self._name_pets(tracker, resembles, species_results, cautious))
             processing_log.extend(self._merge_tracks(tracker))
+            # From here on: what joins two tracks goes by any hint of a name.
+            for info in tracker.tracks.values():
+                info.cautious = cautious
 
         # If tracking was used and we have tracked objects, build results from tracks
         tracking_summary = None
@@ -1467,12 +1528,13 @@ class ClipPostProcessor:
                 detection_frames, set_aside = self._weigh_exclusions(
                     tracked_results, processing_log, non_animal_boxes, shadow_track_boxes,
                     frames_inferred, tracker=tracker)
-                return _Conclusion(tracked_results, tracking_summary, tracker, detection_frames, set_aside)
+                return _Conclusion(
+                    tracked_results, tracking_summary, tracker, detection_frames, set_aside, cautious)
             # Every track resolved to a non-animal. The tracker has explained
             # each detection, so the per-frame votes below must not resurrect
             # them as a species.
             LOGGER.info("Tracking found %d object(s) but none is an animal", tracker.active_track_count)
-            return _Conclusion({}, tracking_summary, None, 0)
+            return _Conclusion({}, tracking_summary, None, 0, cautious=cautious)
 
         if shadow_tracks:
             # Every track was a person's shadow; leave that on record.
@@ -1485,7 +1547,7 @@ class ClipPostProcessor:
             tracker=tracker)
         for result in species_results.values():
             result.key_frames = result.key_frames[:MAX_KEY_FRAMES_PER_SPECIES]
-        return _Conclusion(species_results, tracking_summary, None, detection_frames, set_aside)
+        return _Conclusion(species_results, tracking_summary, None, detection_frames, set_aside, cautious)
 
     def _link_tracks(
         self, tracker: ObjectTracker, fps: float, sample_stride: int,
@@ -1515,6 +1577,7 @@ class ClipPostProcessor:
         tracker: ObjectTracker,
         resembles: Dict[Tuple, Tuple[str, float]],
         per_frame: Dict[str, SpeciesResult],
+        cautious: bool = False,
     ) -> List[ProcessingLogEntry]:
         """Call the household's own dogs dogs, whatever the species model read.
 
@@ -1547,7 +1610,8 @@ class ClipPostProcessor:
                 continue
             name = collections.Counter(name for name, _ in found).most_common(1)[0][0]
             likeness = float(np.median([score for _, score in found]))
-            needed = PET_LIKENESS if len(found) >= PET_SIGHTINGS else PET_LIKENESS_FEW
+            few = len(found) < PET_SIGHTINGS or cautious and self._hard_to_tell(info, len(found))
+            needed = PET_LIKENESS_FEW if few else PET_LIKENESS
             sure = self._sure_of_another(info)
             other = self._another_among(info, resembles)
             verdict = ("Not close enough to" if likeness < needed
@@ -1599,6 +1663,20 @@ class ClipPostProcessor:
                 unlike[family_label(c.species)] += 1
         return next((family for family, count in unlike.most_common()
                      if count >= PET_SIGHTINGS and family not in like), None)
+
+    @staticmethod
+    def _hard_to_tell(info: TrackInfo, sightings: int) -> bool:
+        """Whether a likeness to the pet says less of this track than it usually does.
+
+        Because there is little to go on, or because a fair part of it was
+        read as a family well away from the pet's.
+        """
+        if sightings < PET_SIGHTINGS_PLENTY:
+            return True
+        order = species_lineage(PET_SPECIES)[:FAMILY_RANK - 1]
+        unlike = sum(species_rank(c.species) >= FAMILY_RANK
+                     and species_lineage(c.species)[:FAMILY_RANK - 1] != order for c in info.classifications)
+        return unlike >= PET_DOUBT_SHARE * len(info.classifications)
 
     @staticmethod
     def _sure_of_another(info: TrackInfo) -> Optional[str]:
@@ -2157,7 +2235,8 @@ class ClipPostProcessor:
         """Whether the live path would delete the clip on this: for want of an
         animal, and for an excluded one."""
         species = self._select_best_species(
-            {name: r for name, r in end.species_results.items() if name not in end.set_aside})[0] or "animal"
+            {name: r for name, r in end.species_results.items() if name not in end.set_aside},
+            cautious=end.cautious)[0] or "animal"
         summary = end.tracking_summary
         tracks = (summary.get("animal_tracks", summary.get("total_tracks", 0)) if summary
                   else len(end.species_results))
@@ -2671,7 +2750,8 @@ class ClipPostProcessor:
     
     def _select_best_species(
         self, 
-        species_results: Dict[str, SpeciesResult]
+        species_results: Dict[str, SpeciesResult],
+        cautious: bool = False,
     ) -> Tuple[str, float]:
         """Select the best species classification from results.
 
@@ -2684,7 +2764,8 @@ class ClipPostProcessor:
            then confidence: a deer seen in thirty frames beats a lid read as
            a duck in four, whatever the duck's confidence;
         3. a genus or species needs a clear majority. Without one the clip is
-           named for the family, which need not be in ``species_results``.
+           named for the family, which need not be in ``species_results``;
+        4. a ``cautious`` vote takes no name at all from a stray detection.
 
         Returns (species_name, confidence).
         """
@@ -2694,10 +2775,11 @@ class ClipPostProcessor:
         best_species = pick_species_by_lineage({
             name: (result.count, result.confidence)
             for name, result in species_results.items()
-        })
+        }, cautious=cautious)
         if not best_species:
             return "", 0.0
-        behind = [species_results[name] for name in labels_under(best_species, species_results)]
+        behind = [species_results[name]
+                  for name in labels_under(best_species, species_results) or species_results]
         confidence = max(result.confidence for result in behind)
 
         LOGGER.debug("Selected '%s' (specificity=%d, count=%d, conf=%.2f) from %d candidates",

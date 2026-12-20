@@ -26,7 +26,8 @@ from test_speciesnet_per_box import (
 from animaltracker import cli, detector as detector_module, pets
 from animaltracker.detector import BaseDetector, Detection, SpeciesNetDetector
 from animaltracker.postprocess import (
-    PET_LIKENESS, PET_LIKENESS_FEW, PET_SIGHTINGS, ClipPostProcessor, SpeciesResult, build_processing_settings,
+    PET_LIKENESS, PET_LIKENESS_FEW, PET_SIGHTINGS, PET_SIGHTINGS_PLENTY, ClipPostProcessor, SpeciesResult,
+    build_processing_settings,
 )
 from animaltracker.tracker import TrackClassification, TrackInfo
 
@@ -34,6 +35,7 @@ DOG = pets.PET_SPECIES
 CAT = "mammalia_carnivora_felidae_felis_catus"
 COYOTE = "mammalia_carnivora_canidae_canis_latrans"
 RACCOON = "mammalia_carnivora_procyonidae_procyon_lotor"
+RABBIT = "mammalia_lagomorpha_leporidae_sylvilagus_floridanus"
 SQUIRREL = "mammalia_rodentia_sciuridae_sciurus_carolinensis"
 MODEL = "speciesnet-test"
 SIZE = 32
@@ -151,7 +153,48 @@ def test_fewer_sightings_must_be_more_like_it(tmp_path):
 
     assert analyse(tmp_path, few).new_species == CAT
     assert analyse(tmp_path, [(CAT, 0.8)] * (PET_SIGHTINGS - 1)).new_species == DOG
-    assert analyse(tmp_path, [(CAT, between)] * PET_SIGHTINGS).new_species == DOG
+    assert analyse(tmp_path, [(CAT, between)] * PET_SIGHTINGS).new_species == CAT
+    assert analyse(tmp_path, [(CAT, between)] * PET_SIGHTINGS_PLENTY).new_species == DOG
+    assert PET_SIGHTINGS + 1 == PET_SIGHTINGS_PLENTY
+
+
+def test_no_dog_is_lost_for_want_of_a_closer_likeness(tmp_path):
+    """Where the live path would delete the clip without it, the lower bar stands."""
+    know_the_dog(tmp_path)
+    between = (PET_LIKENESS + PET_LIKENESS_FEW) / 2
+    for sightings, exclude in (([(SQUIRREL, between)] * 3, ["squirrel"]), ([(SQUIRREL, between)] * 8, ["squirrel"]),
+                               ([("animal", between)] * 3, ["animal"]), ([("reptile", between)] * 3 + [None] * 9, [])):
+        result = analyse(tmp_path, sightings, exclude=exclude)
+        assert result.new_species == DOG
+        # One verdict in the log, the one that was acted on.
+        (why,) = events(result, "pet_recognized") + events(result, "pet_compared")
+        assert f"{PET_LIKENESS:.2f} needed" in why.reason
+        assert len(events(result, "track_consolidated")) == 1 and len(result.thumbnails_saved) == 1
+    # Where it is the dog that goes, a rabbit must not go for one.
+    for exclude in ([], ["dog"]):
+        assert analyse(tmp_path, [(RABBIT, between)] * 8, exclude=exclude).new_species == RABBIT
+
+
+def test_a_rabbit_in_a_blur_is_no_dog(tmp_path):
+    """Two rabbits of 104 were as close to the dog, over six and eight sightings."""
+    between = (PET_LIKENESS + PET_LIKENESS_FEW) / 2
+
+    def read(label, count, likeness=between):
+        root = tmp_path / f"{label}-{count}-{likeness}"
+        know_the_dog(root)
+        return analyse(root, [(label if i < count else "animal", likeness) for i in range(8)])
+
+    result = read(RABBIT, 2)
+    assert result.new_species == RABBIT
+    (why,) = events(result, "pet_compared")
+    assert f"{PET_LIKENESS_FEW:.2f} needed" in why.reason
+
+    # One such reading in eight is a slip, and what is nearer the dog is the dog.
+    assert read(RABBIT, 1).new_species == DOG
+    assert read(RABBIT, 4, 0.8).new_species == DOG
+    # The dogs are read as others of their own order, or as hardly anything, all the time.
+    for label in (CAT, RACCOON, "bird", "mammalia_rodentia"):
+        assert read(label, 5).new_species == DOG
 
 
 def test_the_dog_read_as_two_animals_is_one_dog(tmp_path):

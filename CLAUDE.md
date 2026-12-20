@@ -170,6 +170,12 @@ The system uses a two-stage detection approach:
   Leftover detections are kept without their frames (12 MB each);
   `_find_missing_key_frames` gets the one a track needs, if need be from the
   clip again.
+  `_conclude` adds the clip up with cautious names first (no stray frame names
+  it, no blur is the dog), and where the live path would delete it on those
+  (`_goes`), once more without the caution, from a snapshot taken after the
+  link. So being careful about a name never costs a clip: an "animal" beside an
+  excluded squirrel counts as the squirrel, and some cameras exclude "animal".
+  A new rule that takes a name away belongs inside that (`cautious`).
   A detection counts for the species of the track it ends up in, so on a
   camera with exclusions `_exclusion_boundary` (`tracker.keep_apart`) stops
   the link and the spatial merge from folding an animal's track into an
@@ -242,6 +248,10 @@ The system uses a two-stage detection approach:
   and a track beside the pet's that was compared, is not it and has a name of
   its own (`TrackInfo.is_pet` False) is not merged into it by family. Test a change here with "dog", "cat" and
   "squirrel" excluded.
+  Rabbits come closest to the dog (0.68 over six sightings, from behind), so
+  three sightings, and a track a quarter of which was read as a family of
+  another order, need `PET_LIKENESS_FEW` (`_hard_to_tell`). Readings of the
+  dog's own order say nothing against it: counting "cat" there lost real dogs.
   Pictures age with the scene: after the first snow the dog's clips fell from
   0.69 to 0.50 until pictures in snow were added. `pets learn` replaces what a
   name was known by, so give it the old clips and the new ones together.
@@ -355,6 +365,15 @@ The system uses a two-stage detection approach:
   `_PRESENCE`), and frames that disagree there give the family or genus they
   share, so the winner may be a label nobody voted for: look its votes up with
   `labels_under`, never by key.
+  Above the family a specific label has no such bar unless the vote is
+  `cautious`: one "mephitidae" frame among thirteen "animal" ones named a clip
+  of the dog a Skunk, and of 31 clips named by a frame or two, 18 were wrong
+  (2026-12-20). A cautious name needs `NAME_MIN_PRESENCE` of all the votes
+  (`_ALONE` when a single frame says it; two that contradict each other name
+  neither), or the answer is what the frames do agree on, down to "animal",
+  for which `labels_under` is empty. Only final names are cautious
+  (`TrackInfo.cautious`, set after the merges, and `_select_best_species`):
+  links and merges go by any hint, as before.
   Labels carry genus and species since 2026-12-11 (`species_label`,
   `mammalia_carnivora_canidae_canis_latrans`); clips from before stop at the
   family and keep that name until they are reanalysed. Whether two sightings

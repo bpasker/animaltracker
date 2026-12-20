@@ -59,6 +59,9 @@ class TrackInfo:
     # Whether it was recognised as one of the household's pets (pets.py);
     # None when there was nothing to compare.
     is_pet: Optional[bool] = None
+    # Whether naming it takes more than a stray frame (``pick_species_by_lineage``).
+    # Set once the tracks are whole; until then a hint is enough to join them by.
+    cautious: bool = False
     
     def add_classification(
         self, 
@@ -109,6 +112,9 @@ class TrackInfo:
         Where the frames disagree only below the family (dog or coyote), the
         answer is that family, even when no frame stopped there.
 
+        A ``cautious`` track asks for some support for any name, and answers
+        with what its frames do agree on, down to "animal", without it.
+
         Returns:
             (species, confidence, taxonomy) tuple
         """
@@ -142,7 +148,7 @@ class TrackInfo:
         # Walk down the taxonomy by votes: count first, then confidence.
         best_species = pick_species_by_lineage({
             s: (d['count'], d['max_confidence']) for s, d in species_data.items()
-        })
+        }, cautious=self.cautious)
 
         LOGGER.debug("Track %d selected '%s' (specificity=%d) from %d candidates: %s",
                     self.track_id, best_species, self._calculate_specificity(best_species),
@@ -150,7 +156,9 @@ class TrackInfo:
 
         return (
             best_species,
-            max(species_data[s]['max_confidence'] for s in labels_under(best_species, species_data)),
+            # Nobody may have voted for what they have in common ("animal").
+            max(species_data[s]['max_confidence']
+                for s in labels_under(best_species, species_data) or species_data),
             species_data.get(best_species, {}).get('taxonomy'),
         )
     

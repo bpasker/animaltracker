@@ -428,7 +428,7 @@ def test_a_clip_only_called_mammal_is_kept_on_a_camera_that_excludes_squirrels(t
 
 
 def test_a_rabbit_beside_a_generic_mammal_names_the_clip(tmp_path):
-    script = visits((RABBIT, LAWN, [5]), ("mammalia", FENCE, range(6, 26)))
+    script = visits((RABBIT, LAWN, [4, 5]), ("mammalia", FENCE, range(6, 26)))
     result = analyse(tmp_path, script, tracking_enabled=False)
     assert result.new_species == RABBIT
 

@@ -166,8 +166,22 @@ SPECIES_MIN_VOTES = 2
 SPECIES_MIN_SHARE = 2 / 3
 SPECIES_MIN_PRESENCE = 1 / 10
 
+# What it takes to name an animal at all, where the vote is ``cautious``: this
+# share of everything seen of it, and more when a single frame says so.
+NAME_MIN_PRESENCE = 1 / 12
+NAME_MIN_PRESENCE_ALONE = 1 / 4
 
-def pick_species_by_lineage(votes: Mapping[str, Tuple[float, float]]) -> str:
+
+def _rollup_label(lineage: Tuple[str, ...]) -> str:
+    """A label for what a vote that stops short of the family is left with, when
+    no frame stopped there: "animal", a class or an order. The usual ones are
+    spelled as SpeciesNet spells them, or a clip would be listed under two names."""
+    label = "_".join(lineage) or "animal"
+    return {"mammalia": "mammalia_mammal", "mammalia_carnivora": "mammalia_carnivora_carnivorous mammal",
+            "mammalia_rodentia": "mammalia_rodentia_rodent"}.get(label, label)
+
+
+def pick_species_by_lineage(votes: Mapping[str, Tuple[float, float]], cautious: bool = False) -> str:
     """The label a set of votes agrees on, found by walking down the taxonomy.
 
     ``votes`` maps each label to ``(count, confidence)``. From the root, the
@@ -195,12 +209,24 @@ def pick_species_by_lineage(votes: Mapping[str, Tuple[float, float]]) -> str:
     for, the family the votes have in common (``labels_under`` finds who
     voted for it).
 
+    ``cautious`` asks for some support above the family as well, and is how a
+    clip gets its name. Without it the first rule knows no limit: one
+    "mephitidae" frame among thirteen of a patched dog the model could only
+    call "animal" made the clip a Skunk, and one "bovidae" frame among fifty
+    of a dog asleep made it Cattle. A name then needs ``NAME_MIN_PRESENCE`` of
+    all the votes, ``NAME_MIN_PRESENCE_ALONE`` when one frame alone says it,
+    and of two that one frame each speaks for neither is taken. Short of that
+    the answer is the last level that had it, down to "animal". Joining tracks
+    does not ask for it: there a hint of what the animal is helps, and the
+    name is not settled yet.
+
     Returns ``""`` for no votes. Exact ties go to the label seen first.
     """
     if not votes:
         return ""
     lineages: Dict[str, Tuple[str, ...]] = {label: species_lineage(label) for label in votes}
     prefix: Tuple[str, ...] = ()
+    everything = sum(count for count, _ in votes.values())
     family_votes: Optional[float] = None    # set once the walk reaches a family
     while True:
         depth = len(prefix)
@@ -224,10 +250,19 @@ def pick_species_by_lineage(votes: Mapping[str, Tuple[float, float]]) -> str:
             if (count < SPECIES_MIN_VOTES or count < SPECIES_MIN_SHARE * named
                     or count < SPECIES_MIN_PRESENCE * family_votes):
                 break
+        elif cautious:
+            count = branches[best][0]
+            alone = count < 2
+            if count < (NAME_MIN_PRESENCE_ALONE if alone else NAME_MIN_PRESENCE) * everything:
+                break
+            if alone and sum(branch[0] >= count for branch in branches.values()) > 1:
+                break
         prefix = prefix + (best,)
     at_node = [label for label, lineage in lineages.items() if lineage == prefix]
     if at_node:
         return max(at_node, key=lambda label: (votes[label][0], votes[label][1]))
+    if not any(token.endswith(_FAMILY_SUFFIX) for token in prefix):
+        return _rollup_label(prefix)
     # Stopped at a family or genus that only its own species were voted for.
     # Such a label has one token a level, so it can be cut at any of them.
     below = next(label for label, lineage in lineages.items() if lineage[:len(prefix)] == prefix)

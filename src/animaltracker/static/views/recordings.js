@@ -127,6 +127,14 @@ function camText(id) {
   return m.name === id ? id : m.name + ' (' + id + ')';
 }
 
+/** Where a camera scope points, as the species note says it: "at Otteson",
+    "on Back yard", or "at the selected cameras" for more than one. */
+function scopePlace(f) {
+  if (f.locations.length === 1 && !f.cameras.length) return 'at ' + f.locations[0];
+  if (f.cameras.length === 1 && !f.locations.length) return 'on ' + camMeta(f.cameras[0]).name;
+  return 'at the selected cameras';
+}
+
 /** True when the camera scope — cameras picked singly plus whole locations —
     admits this camera. No scope at all admits every camera. */
 function inScope(f, id, location) {
@@ -900,26 +908,54 @@ function loadMore() {
   });
 }
 
+/** The request that counts the species chips: every filter but the species
+    themselves. A location or camera picked narrows the chips to the animals
+    recorded there, so a camera's chips read as what that camera has seen. */
+function speciesFacetQuery(f) {
+  return apiQuery(withFilters(f, { species: [], sort: 'newest' }), { limit: 1, offset: 0 });
+}
+
+/** True when the filters point at some cameras rather than all of them. */
+function hasScope(f) { return !!(f.cameras.length || f.locations.length); }
+
 /**
  * The facet universe: counts for every camera, location and species AVAILABLE
  * under the non-category filters. The main response's facets narrow to what is
  * selected, which would make a chip disappear the moment you picked it.
+ *
+ * Cameras are counted over every camera, or picking one would hide the rest.
+ * Species are counted where the camera scope points (speciesFacetQuery): with
+ * a location picked, the species chips are the animals seen there. That is a
+ * second request, and only when there is a scope. `S.universeKey` names the
+ * species query the universe answers, so the filter sheet can tell whether
+ * its draft points at the same cameras or needs to ask for its own.
  */
 function loadUniverse() {
   var signal = abortRequest('universe');
-  var base = withFilters(S.filters, { cameras: [], locations: [], species: [] });
-  api.recordings(apiQuery(base, { limit: 1, offset: 0 }), { signal: signal })
-    .then(function (data) {
-      if (!alive()) return;
-      S.universe = data.facets || emptyFacets();
-      renderFilterUI();
-      renderCount();
-    }).catch(function (err) {
-      if (!alive() || api.isAbort(err)) return;
-      /* Not fatal: the chips fall back to the narrowed facets. */
-      S.universe = S.facets;
-      renderFilterUI();
-    });
+  var f = S.filters;
+  var base = withFilters(f, { cameras: [], locations: [], species: [] });
+  var speciesQ = speciesFacetQuery(f);
+  var key = JSON.stringify(speciesQ);
+  Promise.all([
+    api.recordings(apiQuery(base, { limit: 1, offset: 0 }), { signal: signal }),
+    hasScope(f) ? api.recordings(speciesQ, { signal: signal }) : null
+  ]).then(function (answers) {
+    if (!alive()) return;
+    var all = answers[0].facets || emptyFacets();
+    var here = answers[1] ? (answers[1].facets || emptyFacets()) : all;
+    S.universe = { cameras: all.cameras || [], locations: all.locations || [],
+                   species: here.species || [] };
+    S.universeKey = key;
+    renderFilterUI();
+    renderCount();
+  }).catch(function (err) {
+    if (!alive() || api.isAbort(err)) return;
+    /* Not fatal: the chips fall back to the narrowed facets, whose species
+       are counted where the scope points too. */
+    S.universe = S.facets;
+    S.universeKey = key;
+    renderFilterUI();
+  });
 }
 
 /** Selection, focus and the delete queue are keyed by path; a renamed clip
@@ -1667,9 +1703,50 @@ function buildFilterFields(mode) {
     });
   }
 
-  /* --- species --- */
+  /* --- species: the animals recorded where the location points. The note
+     under the label names the place, so a list that shrank says why. --- */
+  var spNote = h('p.rail__note');
+  spNote.hidden = true;
   var spRow = h('div.chip-row.chip-row--wrap', { role: 'group', 'aria-label': 'Species' });
-  wrap.appendChild(h('div.rail__section', h('div.rail__label', 'Species'), spRow));
+  wrap.appendChild(h('div.rail__section', h('div.rail__label', 'Species'), spNote, spRow));
+
+  /* The rail's species are the universe's, which loadUniverse counts for the
+     applied filters. The sheet's draft can point at other cameras before
+     Show is pressed, so the sheet asks for the species there itself.
+     `here` is false only when that answer failed: the chips are then the
+     applied filters' and the note must not name the draft's place. */
+  var asked = { key: null, answered: null, species: null, ctl: null };
+  var closed = false;
+  function speciesFor(c) {
+    var key = JSON.stringify(speciesFacetQuery(c));
+    if (mode.live || key === S.universeKey) {
+      return { list: S.universe.species, pending: key !== S.universeKey, here: true };
+    }
+    if (asked.answered === key) {
+      return { list: asked.species || S.universe.species, pending: false, here: !!asked.species };
+    }
+    if (asked.key !== key) askSpecies(c, key);
+    return { list: asked.species || S.universe.species, pending: true, here: true };
+  }
+  function askSpecies(c, key) {
+    if (asked.ctl) { try { asked.ctl.abort(); } catch (e) {} }
+    var ctl = typeof AbortController === 'function' ? new AbortController() : null;
+    asked.key = key;
+    asked.ctl = ctl;
+    api.recordings(speciesFacetQuery(c), { signal: ctl ? ctl.signal : undefined })
+      .then(function (data) {
+        if (!alive() || closed || asked.key !== key) return;
+        asked.answered = key;
+        asked.species = (data.facets || emptyFacets()).species || [];
+        paint();
+      }).catch(function (err) {
+        if (!alive() || closed || api.isAbort(err) || asked.key !== key) return;
+        /* Not worth a toast: the chips stay as they were and still work. */
+        asked.answered = key;
+        asked.species = null;
+        paint();
+      });
+  }
 
   /* --- sort --- */
   var sortSel = h('select.select__el', { 'aria-label': 'Sort clips' });
@@ -1722,11 +1799,21 @@ function buildFilterFields(mode) {
 
     paintLocations(c);
 
-    keyedList(spRow, facetRows(S.universe.species, c.species), {
+    /* Picked from the previous list and not seen here, a species keeps its
+       chip at 0 (facetRows), or it could not be switched off. */
+    var sp = speciesFor(c);
+    var place = hasScope(c) && sp.here ? scopePlace(c) : '';
+    var none = !sp.pending && !(sp.list || []).length;
+    spNote.hidden = !place;
+    spNote.textContent = !place ? '' : (none ? 'No animals recorded ' : 'Seen ') + place;
+    spRow.setAttribute('aria-label', place ? 'Species seen ' + place : 'Species');
+    spRow.setAttribute('aria-busy', sp.pending ? 'true' : 'false');
+
+    keyedList(spRow, facetRows(sp.list, c.species), {
       key: function (f) { return 's' + f.value; },
       create: function (f) {
         return chipButton({
-          value: f.value, label: f.value, count: f.count,
+          value: f.value, label: f.value, count: f.count === null ? 0 : f.count,
           dotClass: speciesClass(f.value),
           active: current().species.indexOf(f.value) >= 0,
           onClick: function () {
@@ -1750,7 +1837,15 @@ function buildFilterFields(mode) {
   }
 
   paint();
-  return { el: wrap, paint: paint, draft: draft, focus: function () { searchInput.focus(); } };
+  return {
+    el: wrap, paint: paint, draft: draft,
+    focus: function () { searchInput.focus(); },
+    /* The sheet's own species request must not paint a closed sheet. */
+    destroy: function () {
+      closed = true;
+      if (asked.ctl) { try { asked.ctl.abort(); } catch (e) {} }
+    }
+  };
 }
 
 function renderFilterUI() {
@@ -1817,6 +1912,7 @@ function openFilterSheet() {
       body.appendChild(built.el);
     },
     onClose: function () {
+      if (built) built.destroy();
       /* unmount closes every sheet and the close animation outlives it. */
       if (!S) return;
       var i = S.sheets.indexOf(handle);
@@ -2860,6 +2956,7 @@ export const view = {
       errorToast: null,           /* …the toast that says so */
       facets: emptyFacets(),
       universe: emptyFacets(),
+      universeKey: null,          /* the species query the universe answers */
 
       collapsed: new Set(),
       collapsing: new Set(),

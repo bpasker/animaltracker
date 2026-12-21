@@ -20,11 +20,19 @@ export function clips(n, newest, step, species) {
 }
 
 export class Archive {
-  constructor(list) { this.clips = list; }
+  /** `cameras`, if given: id -> { name, location }, as the server's camera
+      identity. Then `location=` selects the cameras there, as `camera=` does
+      (the two are one scope), and the camera and location facets are counted. */
+  constructor(list, cameras) { this.clips = list; this.cameras = cameras || null; }
 
   matching(q) {
     const among = (v, list) => !list || list.split(',').indexOf(v) >= 0;
-    const out = this.clips.filter(c => among(c.camera, q.camera) && among(c.species, q.species) &&
+    const ids = this.cameras || {};
+    const places = q.location ? q.location.split(',') : [];
+    const scoped = !!(q.camera || places.length);
+    const inScope = c => !scoped || among(c.camera, q.camera || '-') ||
+      places.indexOf((ids[c.camera] || {}).location) >= 0;
+    const out = this.clips.filter(c => inScope(c) && among(c.species, q.species) &&
       (!q.from || c.date >= q.from) && (!q.to || c.date <= q.to));
     out.sort((a, b) => (q.sort === 'oldest' ? a.epoch - b.epoch : b.epoch - a.epoch));
     return out;
@@ -33,12 +41,22 @@ export class Archive {
   list(q) {
     const all = this.matching(q);
     const limit = Math.min(500, Number(q.limit) || 60), at = Number(q.offset) || 0;
-    const count = {};
-    all.forEach(c => { count[c.species] = (count[c.species] || 0) + 1; });
+    const count = {}, cams = {}, places = {};
+    all.forEach(c => {
+      count[c.species] = (count[c.species] || 0) + 1;
+      cams[c.camera] = (cams[c.camera] || 0) + 1;
+      const where = this.cameras && (this.cameras[c.camera] || {}).location;
+      if (where) places[where] = (places[where] || 0) + 1;
+    });
+    const ids = this.cameras;
     return { clips: all.slice(at, at + limit).map(c => Object.assign({}, c)), total: all.length,
              archive_total: this.clips.length, has_more: at + limit < all.length,
-             facets: { cameras: [], locations: [],
-                       species: Object.keys(count).map(value => ({ value, count: count[value] })) } };
+             facets: {
+               cameras: !ids ? [] : Object.keys(cams).sort().map(value => ({
+                 value, count: cams[value], name: (ids[value] || {}).name || value,
+                 location: (ids[value] || {}).location || '' })),
+               locations: Object.keys(places).sort().map(value => ({ value, count: places[value] })),
+               species: Object.keys(count).map(value => ({ value, count: count[value] })) } };
   }
 
   calendar() {

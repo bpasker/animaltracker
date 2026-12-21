@@ -2235,6 +2235,23 @@ code,.code{
   text-transform:none;
   font-weight:var(--w-regular);
 }
+/* Under a label, what its chips are counted over: "Seen at Otteson" when a
+   location narrows the species. Sentence case, unlike the label above it. */
+.rail__note{
+  margin:0;
+  padding:0 var(--s-3) var(--s-1);
+  font-size:var(--t-xs);
+  line-height:1.4;
+  color:var(--c-text-2);
+}
+.rail__note[hidden]{ display:none }
+/* The species chips while the ones for a new place are on their way. */
+.rail__section .chip-row[aria-busy="true"]{
+  opacity:.5;
+  transition:opacity var(--dur) var(--ease-out);
+}
+.rail__section .chip-row{ transition:opacity var(--dur-fast) var(--ease-out) }
+
 .rail__foot{
   margin-top:auto;
   display:flex;

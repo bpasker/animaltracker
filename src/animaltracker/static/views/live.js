@@ -64,14 +64,13 @@ var SPEEDS = { slow: 0.25, normal: 0.55, fast: 0.9 };
 /* --- tiny utils ---------------------------------------------------------- */
 
 function clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
-function pad2(n) { return n < 10 ? '0' + n : String(n); }
 function num(v) { return typeof v === 'number' && isFinite(v) ? v : null; }
-function wallClock(d) {
-  return pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
-}
 function fixed(v, places) {
   var n = num(v);
   return n === null ? '—' : n.toFixed(places === undefined ? 2 : places);
+}
+function setAttr(el, name, value) {
+  if (el.getAttribute(name) !== value) el.setAttribute(name, value);
 }
 function setText(el, text) {
   var s = String(text === null || text === undefined ? '' : text);
@@ -152,40 +151,6 @@ function setUnreachable(on) {
    Small components. Each returns { el, set } and patches in place, because
    a refresh must never blow away focus or a half-finished gesture.
    ===================================================================== */
-
-function makeReadout(label, opts) {
-  var o = opts || {};
-  var valueEl = h('span.readout__value', { text: '—' });
-  var unitEl = o.unit ? h('span.readout__unit', { text: o.unit }) : null;
-  var meterEl = null;
-  var srEl = null;
-  var el = h('div.readout',
-    h('span.readout__label', { text: label }),
-    h('span', valueEl, unitEl));
-  if (o.meter) {
-    meterEl = h('span.meter', { style: { '--n': '0', '--of': String(o.of || 8) } });
-    srEl = h('span.visually-hidden');
-    el.appendChild(h('span', meterEl, srEl));
-  }
-  var mods = ['readout--live', 'readout--warn', 'readout--danger', 'readout--stale'];
-  return {
-    el: el,
-    set: function (value, mod, meterN, srText) {
-      setText(valueEl, value);
-      for (var i = 0; i < mods.length; i++) el.classList.remove(mods[i]);
-      if (mod) el.classList.add('readout--' + mod);
-      if (meterEl) {
-        meterEl.style.setProperty('--n', String(meterN || 0));
-        meterEl.classList.remove('meter--live', 'meter--stale', 'meter--danger', 'meter--accent');
-        if (mod === 'live') meterEl.classList.add('meter--live');
-        else if (mod === 'warn') meterEl.classList.add('meter--stale');
-        else if (mod === 'danger') meterEl.classList.add('meter--danger');
-        else meterEl.classList.add('meter--accent');
-        setText(srEl, srText || (label + ' ' + value));
-      }
-    }
-  };
-}
 
 function makeStatusPill(onMedia) {
   var dot = h('span.status__dot', { 'aria-hidden': 'true' });
@@ -365,6 +330,8 @@ function newState() {
     monitor: Object.create(null),
     cards: new Map(),      /* id -> card */
     primary: null,
+    picked: null,          /* the camera a phone shows large, once one is tapped (?camera=) */
+    recordingSig: '',      /* which cameras were recording when the wall was last sorted */
     full: null,            /* the card pinned full screen (setFull) */
     fullApi: false,        /* ...and the Fullscreen API holds it too */
     mode: 'focus',         /* 'focus' | 'grid' */
@@ -556,30 +523,36 @@ function buildCard(cam) {
     controlDown: false
   };
 
-  /* --- head ------------------------------------------------------------ */
-  card.nameEl = h('span', { text: card.name });
-  card.idEl = h('span.cam__id');
-  card.handoff = h('span.cam__handoff');
+  /* --- on the picture --------------------------------------------------
+     The camera's name and the state of its stream are said once, on the
+     picture, and so are its two actions. The stage captures every pointer
+     that lands on it and reads a tap as "centre here"; a button on it has
+     to stay a button press. */
+  function onPicture(btn) {
+    btn.addEventListener('pointerdown', function (ev) { ev.stopPropagation(); });
+    return btn;
+  }
+  card.label = makeStatusPill(true);
+  card.label.el.classList.add('cam__label');
+  card.handoff = h('span.mpill.mpill--accent.cam__handoff');
   card.handoff.hidden = true;
-  card.fsBtn = h('button.icon-btn', {
-    type: 'button', 'aria-label': 'Fullscreen ' + card.name + ' (F)'
-  }, icon('expand'));
+  card.fsBtn = onPicture(h('button.icon-btn.icon-btn--on-media.cam__fs', {
+    type: 'button', 'aria-label': 'Full screen ' + card.name + ' (F)'
+  }, icon('expand')));
   card.fsBtn.addEventListener('click', function () { toggleFullscreen(card); });
-  /* Full screen covers the head and its button, so the way back out rides
-     on the picture. The stage captures every pointer that lands on it and
-     reads a tap as "centre here"; this one has to stay a button press. */
   card.exitBtn = h('button.icon-btn.icon-btn--on-media', {
     type: 'button', 'aria-label': 'Exit full screen (Esc)'
   }, icon('shrink'));
   card.exitBtn.hidden = true;
   card.exitBtn.addEventListener('pointerdown', function (ev) { ev.stopPropagation(); });
   card.exitBtn.addEventListener('click', function () { toggleFullscreen(card); });
-
-  card.headStatus = makeStatusPill(false);
-
-  card.head = h('header.cam__head',
-    h('h2.cam__name', card.nameEl, card.idEl),
-    h('div.cam__headend', card.handoff, card.headStatus.el, card.fsBtn));
+  card.saveBtn = onPicture(h('button.btn.btn--sm.btn--media.cam__save', {
+    type: 'button', 'aria-label': 'Save recent video from ' + card.name + ' (S)'
+  },
+    icon('download', { size: 'sm', 'class': 'btn__icon' }),
+    h('span.btn__label', 'Save clip'),
+    h('span.btn__spinner', h('span.spinner'))));
+  card.saveBtn.addEventListener('click', function () { saveClip(card); });
 
   /* --- stage ----------------------------------------------------------- */
   card.imgEl = h('img.frame__img', {
@@ -599,6 +572,9 @@ function buildCard(cam) {
     var nw = card.imgEl.naturalWidth, nh = card.imgEl.naturalHeight;
     if (nw > 1 && nh > 1 && nw / nh !== card.ratio) {
       card.ratio = nw / nh;
+      /* The large picture takes its own shape (cam1 is 4:3), so nothing
+         at the edge of the yard is cropped away; app.css --cam-ratio. */
+      card.stageEl.style.setProperty('--cam-ratio', String(card.ratio));
       if (S.full === card) fitFull(card);
     }
     card.imgError = false;
@@ -618,13 +594,10 @@ function buildCard(cam) {
     onStreamDrop(card, 'The browser could not read the MJPEG stream.');
   });
 
-  card.mediaStatus = makeStatusPill(true);
   card.recDetail = h('span.mpill__detail');
   card.recEl = h('span.mpill.mpill--rec',
-    h('span.mpill__dot', { 'aria-hidden': 'true' }), h('span', 'REC', card.recDetail));
+    h('span.mpill__dot', { 'aria-hidden': 'true' }), h('span', 'Recording', card.recDetail));
   card.recEl.hidden = true;
-  card.clockEl = h('span.mpill.mpill--strong', { text: '--:--:--' });
-  card.rateEl = h('span.mpill', { text: '—' });
   card.ageEl = h('div.cam__age');
   card.ageEl.hidden = true;
 
@@ -637,10 +610,10 @@ function buildCard(cam) {
     h('div.frame__film.film--day'),
     card.imgEl,
     h('div.frame__scrim'),
-    h('div.frame__tl', card.mediaStatus.el, card.recEl),
-    h('div.frame__tr', h('span.mpill', { text: card.name }), card.exitBtn),
-    h('div.frame__bl', card.clockEl),
-    h('div.frame__br', card.rateEl));
+    h('div.frame__tl', card.label.el),
+    h('div.frame__tr', card.fsBtn, card.exitBtn),
+    h('div.frame__bl', card.recEl, card.handoff),
+    h('div.frame__br', card.saveBtn));
 
   card.stageEl = h('div.cam__stage.ptzstage', {
     role: 'group',
@@ -656,17 +629,6 @@ function buildCard(cam) {
       h('kbd', '1–9 preset'), h('kbd', '0 stop'), h('kbd', 'F full'), h('kbd', 'S save')));
 
   wireStage(card);
-
-  /* --- telemetry ------------------------------------------------------- */
-  card.rAge = makeReadout('Frame age');
-  card.rBuffer = makeReadout('Buffer', { meter: true, of: 10, unit: 's' });
-  card.rTracks = makeReadout('Tracks');
-  card.rTop = makeReadout('Top', { meter: true, of: 8 });
-  card.rEvent = makeReadout('Event');
-  card.telemetryEl = h('div.cam__telemetry', {
-    role: 'group', 'aria-label': card.name + ' telemetry'
-  },
-    card.rAge.el, card.rBuffer.el, card.rTracks.el, card.rTop.el, card.rEvent.el);
 
   /* --- fault block ----------------------------------------------------- */
   card.faultTitle = h('h3.cam__fault-title', { text: 'Stream lost' });
@@ -690,13 +652,6 @@ function buildCard(cam) {
     h('div.cam__fault-actions', card.reconnectBtn, card.logBtn));
   card.faultEl.hidden = true;
 
-  /* --- save clip ------------------------------------------------------- */
-  card.saveBtn = h('button.btn.btn--secondary.btn--lg.btn--block', { type: 'button' },
-    icon('download', { 'class': 'btn__icon' }),
-    h('span.btn__label', 'Save recent video'),
-    h('span.btn__spinner', h('span.spinner')));
-  card.saveBtn.addEventListener('click', function () { saveClip(card); });
-
   /* --- ptz cluster ----------------------------------------------------- */
   buildPtz(card, cam);
 
@@ -705,14 +660,15 @@ function buildCard(cam) {
   });
   card.noControl.hidden = true;
 
-  card.bodyEl = h('div.cam__body',
-    card.telemetryEl, card.faultEl, card.saveBtn,
-    card.ptzEl || null, card.noControl);
+  /* Under the picture only what needs room: a fault and the PTZ panel.
+     The frame age, buffer, tracks and scores are the Monitor's. */
+  card.bodyEl = h('div.cam__body', card.faultEl, card.ptzEl || null, card.noControl);
+  card.bodyEl.hidden = true;
 
   card.el = h('article.cam', {
     'data-cam': cam.id,
     'aria-label': card.name + ' camera'
-  }, card.head, card.stageEl, card.bodyEl);
+  }, card.stageEl, card.bodyEl);
 
   return card;
 }
@@ -1238,7 +1194,12 @@ function frameBox(card, box) {
 function wireStage(card) {
   var el = card.stageEl;
 
+  el.addEventListener('click', function () {
+    if (isMini(card)) pickCamera(card.id);
+  });
+
   el.addEventListener('pointerdown', function (ev) {
+    if (isMini(card)) return;             /* a small picture aims nothing */
     if (!card.cam.has_ptz) return;
     /* controlDown is what hides the PTZ panel and shows "Controls
        unavailable while the stream is down"; the stage must obey the same
@@ -1307,6 +1268,10 @@ function wireStage(card) {
   el.addEventListener('keydown', function (ev) {
     if (ev.altKey || ev.metaKey || ev.ctrlKey) return;
     var k = ev.key;
+    if (isMini(card)) {
+      if (k === 'Enter' || k === ' ') { ev.preventDefault(); pickCamera(card.id); }
+      return;
+    }
     if (k === 'Escape') {
       stopJog();
       /* The browser's own Escape ends API full screen (fullscreenchange). */
@@ -1406,6 +1371,7 @@ function markFull(card) {
   S.cards.forEach(function (c) {
     toggleClass(c.stageEl, 'is-full', c === card);
     c.exitBtn.hidden = c !== card;
+    c.fsBtn.hidden = c === card;
   });
   if (card) fitFull(card);
 }
@@ -1582,14 +1548,19 @@ function paintCard(card) {
   card.state = state;
 
   var hard = state === 'offline' || state === 'reconnecting';
+  toggleClass(card.el, 'cam--ptz', !!cam.has_ptz);
   toggleClass(card.el, 'cam--stale', state === 'stale');
   toggleClass(card.el, 'cam--offline', hard);
   toggleClass(card.el, 'cam--no-route', serverState === 'offline' && !card.attempt);
 
   var ageText = age === null ? null : shortAgo(age);
   var pill = STATE_PILL[state];
-  card.headStatus.set(pill.kind, pill.word, state === 'live' ? null : ageText);
-  card.mediaStatus.set(pill.kind, pill.word, null);
+  /* The name, with the dot that says the stream is live; any other state
+     is said in words beside it, never by colour alone. */
+  card.label.set(pill.kind, card.title || card.name,
+    state === 'live' ? null : joinMeta(pill.word, ageText));
+  card.label.el.setAttribute('aria-label', (card.title || card.name) + ', ' +
+    pill.word.toLowerCase() + (state !== 'live' && ageText ? ', last frame ' + ageText + ' ago' : ''));
 
   /* The on-media age pill — the thing that stops a frozen frame reading as
      live even when the operator only glances at the picture. */
@@ -1599,8 +1570,6 @@ function paintCard(card) {
     card.ageEl.hidden = false;
     setText(card.ageEl, 'Last frame ' + shortAgo(age) + ' ago');
   }
-
-  setText(card.idEl, cam.location ? cam.id + ' · ' + cam.location : cam.id);
 
   if (cam.ptz_target) {
     card.handoff.hidden = false;
@@ -1639,7 +1608,7 @@ function paintCard(card) {
     setText(card.faultRetryEl, line);
   }
 
-  /* controls */
+  /* controls: a camera without a PTZ head has none, and says nothing */
   if (card.ptzEl) {
     var lock = hard;
     card.controlDown = lock;
@@ -1648,15 +1617,17 @@ function paintCard(card) {
     /* The picture has gone: stop now rather than letting a pulse in flight
        run out its timer with nothing to aim by. */
     if (lock) { stopJog(); flushPulse(card); }
-  } else {
-    card.noControl.hidden = false;
-    setText(card.noControl, 'This camera has no PTZ head.');
   }
   card.saveBtn.disabled = hard;
+  paintBody(card);
+}
 
-  /* telemetry that comes from the camera row itself */
-  card.rAge.set(age === null ? '—' : shortAgo(age),
-    state === 'live' ? 'live' : (state === 'stale' ? 'warn' : 'danger'));
+/** The space under the picture is there only when something is in it. */
+function paintBody(card) {
+  var body = card.bodyEl;
+  var shown = !card.faultEl.hidden || !card.noControl.hidden ||
+    !!(card.ptzEl && card.ptzEl.parentNode === body && !card.ptzEl.hidden);
+  if (body.hidden === shown) body.hidden = !shown;
 }
 
 /* ========================================================================
@@ -1709,15 +1680,16 @@ function pollMonitor() {
       S.monitor = byId;
       hush('monitor');
       S.cards.forEach(function (card) { paintTelemetry(card); });
+      sortIfRecordingChanged();
     })
     .catch(function (err) {
       if (api.isAbort(err)) return;
       S.cards.forEach(function (card) {
-        card.rBuffer.set('—', 'danger', 0, 'buffer unavailable');
-        card.rTracks.set('—', 'danger');
         /* Not knowing is not recording. */
+        card.recording = false;
         card.recEl.hidden = true;
       });
+      sortIfRecordingChanged();
       if (isUnreachable(err)) {
         /* The camera poll decides whether the server is gone. Give it one
            round before blaming telemetry, so an outage raises one toast,
@@ -1731,58 +1703,35 @@ function pollMonitor() {
     });
 }
 
+/** What the pipeline says of a camera beyond its stream: whether an event
+    is recording, and why it thinks the stream is down. The frame age,
+    buffer, tracks and scores it also sends are the Monitor's to show. */
 function paintTelemetry(card) {
   var m = S.monitor[card.id];
   if (!m) {
-    card.rBuffer.set('—', null, 0, 'buffer unknown');
-    card.rTracks.set('—');
-    card.rTop.set('—', null, 0, 'no detection');
-    card.rEvent.set('—');
+    card.recording = false;
     card.recEl.hidden = true;
     return;
   }
-  var secs = num(m.buffer_seconds);
-  var maxSecs = num(m.buffer_max_seconds) || 30;
-  var lit = secs === null ? 0 : Math.round(clamp(secs / maxSecs, 0, 1) * 10);
-  var bufMod = secs === null ? null : (secs < maxSecs * 0.15 ? 'warn' : 'live');
-  card.rBuffer.set(secs === null ? '—' : secs.toFixed(1), bufMod, lit,
-    'buffer ' + (secs === null ? 'unknown' : secs.toFixed(1) + ' of ' + maxSecs + ' seconds'));
-
-  var tracks = num(m.tracks_active);
-  card.rTracks.set(tracks === null ? '—' : String(tracks), tracks ? 'live' : null);
-
-  var conf = num(m.event_confidence);
-  card.rTop.set(conf === null ? '—' : conf.toFixed(2),
-    conf === null ? null : (conf < 0.5 ? 'warn' : 'live'),
-    conf === null ? 0 : Math.round(clamp(conf, 0, 1) * 8),
-    'top confidence ' + (conf === null ? 'none' : conf.toFixed(2)));
-
-  var dur = num(m.event_duration);
-  var species = (m.event_species && m.event_species.length)
-    ? String(m.event_species[0]).split('_').pop() : null;
-  if (m.event_active && dur !== null) {
-    card.rEvent.set(dur.toFixed(1) + 's', 'live');
-    showRec(card, species, conf);
-  } else {
-    card.rEvent.set('idle');
-    card.recEl.hidden = true;
-  }
+  /* The server sends the closest common name first. */
+  var species = (m.event_species && m.event_species.length) ? String(m.event_species[0]) : null;
+  card.recording = !!m.event_active;
+  if (card.recording) showRec(card, species);
+  else card.recEl.hidden = true;
 
   if (m.status && m.status !== 'connected') {
     card.faultCause = card.faultCause || ('Pipeline reports: ' + m.status);
   }
 }
 
-function showRec(card, species, conf) {
-  /* Telemetry says that an event is recording, its species and its top
-     confidence, never where the animal is: the detection box is drawn into
-     the video itself (web.py _render_frame_jpeg). So REC rides beside LIVE
-     and points at nothing. It used to be a labelled box over the centre
-     third, which read as a detection in the wrong place. */
-  var bits = [];
-  if (species) bits.push(species);
-  if (conf !== null && conf !== undefined) bits.push(conf.toFixed(2));
-  setText(card.recDetail, bits.length ? ' · ' + bits.join(' ') : '');
+function showRec(card, species) {
+  /* Telemetry says that an event is recording and what it has seen so far,
+     never where the animal is: the detection box is drawn into the video
+     itself (web.py _render_frame_jpeg). So the tag sits in a corner and
+     points at nothing. It used to be a labelled box over the centre third,
+     which read as a detection in the wrong place. Until the analysis names
+     it, the live detector knows only "animal". */
+  setText(card.recDetail, species && species !== 'Unknown' ? ' · ' + species : '');
   card.recEl.hidden = false;
 }
 
@@ -1952,6 +1901,16 @@ function syncCards(rows) {
     S.cards.delete(id);
   });
 
+  /* Two of the cameras are both "Front Door": a name another camera has
+     too carries its location, or the picture does not say which it is. */
+  var named = Object.create(null);
+  rows.forEach(function (cam) { var n = cam.name || cam.id; named[n] = (named[n] || 0) + 1; });
+  rows.forEach(function (cam) {
+    var card = S.cards.get(cam.id);
+    var n = cam.name || cam.id;
+    if (card) card.title = named[n] > 1 && cam.location ? n + ' · ' + cam.location : n;
+  });
+
   if (!S.primary || !seen[S.primary]) S.primary = rows.length ? rows[0].id : null;
   applyLayout();
   /* A new card would otherwise read "-" for pan/tilt/zoom until the position
@@ -2055,6 +2014,43 @@ function renderFallback() {
   placeChildren(S.wall, [el]);
 }
 
+/** The cameras in the order the wall shows them: any recording now first,
+    then as configured. */
+function wallOrder() {
+  var list = [];
+  S.cams.forEach(function (cam) {
+    var c = S.cards.get(cam.id);
+    if (c) list.push(c);
+  });
+  return list.filter(function (c) { return c.recording; })
+    .concat(list.filter(function (c) { return !c.recording; }));
+}
+
+/** A camera starting or stopping a recording reorders the wall. */
+function sortIfRecordingChanged() {
+  var now = [];
+  S.cards.forEach(function (c, id) { if (c.recording) now.push(id); });
+  var sig = now.join('\n');
+  if (sig === S.recordingSig) return;
+  S.recordingSig = sig;
+  applyLayout();
+}
+
+function isMini(card) { return card.el.classList.contains('cam--mini'); }
+
+/** A phone shows the camera tapped on large; on a desktop it takes the stage. */
+function pickCamera(id) {
+  var card = S.cards.get(id);
+  if (!card) return;
+  if (S.desktop) { setPrimary(id); return; }
+  S.picked = id;
+  S.primary = id;
+  applyLayout();
+  if (card.stageEl.isConnected) card.stageEl.focus({ preventScroll: true });
+  announce((card.title || card.name) + ' shown large');
+  router.setQuery({ camera: id }, { replace: true });
+}
+
 function applyLayout() {
   if (!S.wall) return;
   if (!S.cards.size) { renderFallback(); return; }
@@ -2071,11 +2067,30 @@ function applyLayout() {
     var prim = S.cards.get(S.primary);
     if (prim) order.push(prim);
   } else {
-    rows.forEach(function (cam) {
-      var c = S.cards.get(cam.id);
-      if (c) order.push(c);
-    });
+    order = wallOrder();
   }
+
+  /* A phone: every camera on one screen. The one picked, else the one
+     recording, else the first, is shown large at its own shape; the others
+     sit two to a row beneath it, and a tap on one brings it up. Two cameras
+     or fewer fit one above the other. */
+  var feature = null;
+  var wall = !S.desktop && order.length > 2;
+  if (wall) {
+    feature = (S.picked && S.cards.get(S.picked)) || order[0];
+    order = [feature].concat(order.filter(function (c) { return c !== feature; }));
+  }
+  S.wall.classList.toggle('camwall--wall', wall);
+  S.cards.forEach(function (card) {
+    var mini = wall && card !== feature;
+    toggleClass(card.el, 'cam--feature', wall && card === feature);
+    toggleClass(card.el, 'cam--mini', mini);
+    setAttr(card.stageEl, 'role', mini ? 'button' : 'group');
+    setAttr(card.stageEl, 'aria-label', mini
+      ? 'Show ' + (card.title || card.name) + ' large'
+      : (card.title || card.name) + ' video' +
+        (card.cam.has_ptz ? '. Click to centre, drag to frame, arrow keys to pan.' : ''));
+  });
 
   /* Place the cards. This runs on every camera poll, so it must move only
      what is genuinely out of place: clearing and re-appending would tear
@@ -2090,17 +2105,28 @@ function applyLayout() {
   if (desktopFocus) {
     nodes.push(S.operator);
     nodes.push(S.strip);
+  } else if (wall) {
+    /* The large picture's PTZ panel goes after the small ones, or it would
+       push them off the screen. */
+    nodes.push(S.operator);
   }
+  var focused = document.activeElement;
   placeChildren(S.wall, nodes);
+  /* Moving a node can drop its focus; a keyboard user keeps their place. */
+  if (focused && focused !== document.activeElement && focused.isConnected &&
+      S.wall.contains(focused)) {
+    focused.focus({ preventScroll: true });
+  }
 
-  /* Re-parent the operator pieces. */
+  /* Re-parent the operator pieces: the PTZ panel goes beside a desktop
+     focus stage, and the column goes with it when there is none. */
+  var operated = false;
   S.cards.forEach(function (card) {
-    var wantsOperator = desktopFocus && card.id === S.primary;
+    var wantsOperator = !!card.ptzEl &&
+      ((desktopFocus && card.id === S.primary) || (wall && card === feature));
+    if (wantsOperator) operated = true;
     var host = wantsOperator ? S.operator : card.bodyEl;
-    [card.telemetryEl, card.saveBtn, card.ptzEl].forEach(function (node) {
-      if (!node) return;
-      if (node.parentNode !== host) host.appendChild(node);
-    });
+    if (card.ptzEl && card.ptzEl.parentNode !== host) host.appendChild(card.ptzEl);
     if (!wantsOperator && card.faultEl.parentNode !== card.bodyEl) {
       card.bodyEl.appendChild(card.faultEl);
     }
@@ -2110,7 +2136,10 @@ function applyLayout() {
       card.bodyEl.insertBefore(card.faultEl, card.bodyEl.firstChild);
     }
     if (card.noControl.parentNode !== card.bodyEl) card.bodyEl.appendChild(card.noControl);
+    paintBody(card);
   });
+  S.operator.hidden = !operated;
+  S.wall.classList.toggle('camwall--operator', operated && desktopFocus);
 
   if (desktopFocus) {
     var others = rows.filter(function (c) { return c.id !== S.primary; });
@@ -2148,6 +2177,7 @@ function applyLayout() {
 function setPrimary(id) {
   if (S.primary === id) return;
   S.primary = id;
+  S.picked = id;
   applyLayout();
   var card = S.cards.get(id);
   if (card) {
@@ -2181,8 +2211,9 @@ function streamState(card) {
 }
 
 function summarise() {
-  var counts = { live: 0, stale: 0, offline: 0 };
+  var counts = { live: 0, stale: 0, offline: 0, recording: 0 };
   S.cards.forEach(function (card) {
+    if (card.recording) counts.recording += 1;
     var st = streamState(card);
     if (st === 'live') counts.live += 1;
     else if (st === 'stale') counts.stale += 1;
@@ -2193,6 +2224,7 @@ function summarise() {
   if (counts.stale) bits.push(counts.stale + ' stale');
   if (counts.offline) bits.push(counts.offline + ' down');
   if (!bits.length) bits.push(plural(S.cams.length, 'camera', 'cameras'));
+  if (counts.recording) bits.push(counts.recording + ' recording');
   return { text: bits.join(' · '), counts: counts };
 }
 
@@ -2208,9 +2240,19 @@ function renderSummary() {
     store.setChrome({ subtitle: subtitle });
     announce('Cameras: ' + subtitle);
   }
+  var trouble = s.counts.offline || s.counts.stale;
   if (S.streamsBtn) {
-    setText(S.streamsBtn.lastChild, s.counts.offline || s.counts.stale ? s.text : 'Streams');
+    setText(S.streamsBtn.lastChild, trouble
+      ? joinMeta(s.counts.stale ? s.counts.stale + ' stale' : '',
+                 s.counts.offline ? s.counts.offline + ' down' : '')
+      : 'Streams');
     S.streamsBtn.classList.toggle('btn--danger', s.counts.offline > 0);
+  }
+  /* On a phone the pictures come first: the row with the Streams panel is
+     there when a stream needs it. A desktop keeps it for Grid. */
+  if (S.toolbar) {
+    var bare = !S.desktop && !trouble && !S.camsError;
+    if (S.toolbar.hidden !== bare) S.toolbar.hidden = bare;
   }
 }
 
@@ -2346,19 +2388,12 @@ function startPolling() {
 }
 
 function tick() {
-  var now = new Date();
-  var clock = wallClock(now);
   S.cards.forEach(function (card) {
-    setText(card.clockEl, clock);
     /* frame_age advances between polls; the pill must not sit still. */
     if (card.cam && num(card.cam.frame_age) !== null && !S.hidden) {
       card.cam.frame_age = card.cam.frame_age + TICK_MS / 1000;
     }
     paintCard(card);
-    var m = S.monitor[card.id];
-    if (m) {
-      setText(card.rateEl, (num(m.buffer_frames) || 0) + ' fr buffered');
-    }
   });
   renderSummary();
   paintStreams();
@@ -2374,7 +2409,7 @@ export const view = {
     S.root = root;
 
     var q = (ctx && ctx.query) || {};
-    if (q.camera) S.primary = String(q.camera);
+    if (q.camera) { S.primary = String(q.camera); S.picked = S.primary; }
     if (q.mode === 'grid') S.mode = 'grid';
 
     /* --- chrome -------------------------------------------------------- */
@@ -2413,12 +2448,11 @@ export const view = {
     });
     root.appendChild(S.liveRegion);
 
-    S.toolbar = h('div.row.row--between', { role: 'group', 'aria-label': 'Live controls' },
-      h('span.overline.overline--strong', { text: 'Cameras' }),
-      h('div.row', S.layoutBtn, S.streamsBtn));
+    S.toolbar = h('div.row', { role: 'group', 'aria-label': 'Live controls' },
+      h('span.spacer'), S.layoutBtn, S.streamsBtn);
 
     S.wall = h('div.camwall');
-    S.operator = h('div.stack', { role: 'group', 'aria-label': 'Operator controls' });
+    S.operator = h('div.stack.camwall__operator', { role: 'group', 'aria-label': 'Operator controls' });
     S.strip = h('div.camstrip', { role: 'group', 'aria-label': 'Other cameras' });
     S.strip.hidden = true;
     /* A stack, as on Recordings: <main> is a plain block, so without one the
@@ -2444,6 +2478,8 @@ export const view = {
         S.desktop = S.mq.matches;
         S.layoutBtn.hidden = !S.desktop;
         applyLayout();
+        S.lastSummary = null;
+        renderSummary();
       };
       S.layoutBtn.hidden = !S.desktop;
       if (S.mq.addEventListener) {
@@ -2502,8 +2538,9 @@ export const view = {
     var camera = q.camera ? String(q.camera) : null;
     var changed = false;
     if (mode !== S.mode) { S.mode = mode; changed = true; }
-    if (camera && camera !== S.primary && S.cards.has(camera)) {
+    if (camera && (camera !== S.primary || camera !== S.picked) && S.cards.has(camera)) {
       S.primary = camera;
+      S.picked = camera;
       changed = true;
     }
     if (changed) applyLayout();

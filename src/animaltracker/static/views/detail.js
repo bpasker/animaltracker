@@ -34,7 +34,7 @@ import { dialog, sheet, isOverlayOpen } from '../core/overlay.js';
 import { router } from '../core/router.js';
 import { store, markClipDeleting } from '../core/store.js';
 import {
-  clockTime, longDate, dayKey, fileSize, durationClock, speciesClass,
+  clockTime, longDate, dayKey, dayLabel, fileSize, durationClock, speciesClass,
   isUnclassified, pct, confidenceSegments, joinMeta, filmClass, parseServerTime,
   plural, timeAgo
 } from '../core/format.js';
@@ -55,7 +55,7 @@ var LOG_ROWS = 200;               /* a long clip's sidecar has thousands of entr
    These are the archive's own URL keys (recordings.js archiveQuery), so Back
    can hand them straight back; loadNeighbors() translates them for the API. */
 var FILTER_KEYS = ['cameras', 'camera', 'location', 'species', 'from', 'to', 'q', 'sort',
-                   'view', 'year', 'month', 'date'];
+                   'dogs', 'view', 'year', 'month', 'date'];
 
 var S = null;
 
@@ -134,6 +134,47 @@ function cameraName(id) {
     if (list[i].id === id) return list[i].name || list[i].id;
   }
   return id || 'unknown camera';
+}
+
+/** The camera as the page names it: two cameras are both "Front Door", and
+    one of those names carries its location. */
+function cameraLabel(id) {
+  var list = store.get('cameras') || [];
+  var mine = null;
+  var shared = 0;
+  for (var i = 0; i < list.length; i++) {
+    if (list[i].id === id) mine = list[i];
+  }
+  if (!mine) return cameraName(id);
+  var name = mine.name || mine.id;
+  for (var j = 0; j < list.length; j++) {
+    if ((list[j].name || list[j].id) === name) shared += 1;
+  }
+  return shared > 1 && mine.location ? name + ' · ' + mine.location : name;
+}
+
+/** "59 s", "2 min 5 s": a length, where "2:05" would read as a time of day. */
+function spokenDuration(seconds) {
+  var s = Math.round(seconds || 0);
+  if (s < 60) return s + ' s';
+  var m = Math.floor(s / 60);
+  return m + ' min' + (s % 60 ? ' ' + (s % 60) + ' s' : '');
+}
+
+/** How sure the classifier was, in a word; the number is under Details. */
+function confidenceWord(c) {
+  if (c === null || c === undefined) return 'Not scored';
+  if (c >= 0.9) return 'Sure';
+  if (c >= 0.7) return 'Likely';
+  if (c >= 0.5) return 'Possibly';
+  return 'Unsure';
+}
+
+/** The browser's own share sheet (Messages, AirDrop). Safari offers it only
+    to a secure page, so on the plain-http LAN address the page saves the
+    video instead. */
+function canShare() {
+  return !!(window.isSecureContext && navigator.share);
 }
 
 function clipHref(path, query) {
@@ -318,19 +359,33 @@ function bestConfidence(tracks) {
 
 /* ------------------------------------------------------------------ chrome */
 
-function syncChrome() {
+/** "White-tailed Deer, 6:04 PM" over "Back Yard · Yesterday · 59 s". */
+function sightingTitle() {
   var clip = S.clip;
-  var title = clip ? (clip.species || 'Unclassified') : 'Clip';
-  var subtitle = '';
-  if (clip) {
-    var day = dayKey(clip.time);
-    subtitle = joinMeta(
-      cameraName(clip.camera),
-      day ? longDate(day) : '',
-      clockTime(clip.time, { seconds: true }),
-      fileSize(clip.size)
-    );
-  }
+  if (!clip) return 'Clip';
+  var time = clockTime(clip.time);
+  return (clip.species || 'Unclassified') + (time ? ', ' + time : '');
+}
+
+function sightingSubtitle() {
+  var clip = S.clip;
+  if (!clip) return '';
+  var day = dayKey(clip.time);
+  var said = day ? dayLabel(day) : null;
+  var d = duration();
+  return joinMeta(
+    cameraLabel(clip.camera),
+    said ? (said.relative || said.full) : '',
+    d ? spokenDuration(d) : ''
+  );
+}
+
+function syncChrome() {
+  var title = sightingTitle();
+  var subtitle = sightingSubtitle();
+  /* The top bar is a phone's; a wider screen says it on the page. */
+  if (S.els.headTitle) S.els.headTitle.textContent = title;
+  if (S.els.headSub) S.els.headSub.textContent = subtitle;
   store.setChrome({
     title: title,
     subtitle: subtitle,
@@ -339,7 +394,9 @@ function syncChrome() {
     rail: null,
     norail: true,
     selbar: null,
-    mods: []
+    /* The sighting needs the phone bar's room more than the camera status
+       button does (app.css, .shell--title-first). */
+    mods: ['title-first']
   });
 }
 
@@ -347,18 +404,64 @@ function buildChromeActions() {
   var back = iconBtn('arrow-left', 'Back to recordings', function () {
     router.go('/recordings', S.query);
   });
+  var more = iconBtn('more', 'More actions for this clip', function () {
+    openOverflow(more);
+  });
+  S.els.moreBtn = more;
+  /* Previous and next are under the picture, beside where in the set this
+     clip is (buildClipNav); up here they crowded the sighting off the bar. */
+  S.els.chromeActions = [back, more];
+}
+
+/** ‹ 6 of 2145 ›, and the one thing most often done with a sighting. */
+function buildClipNav() {
   var prev = iconBtn('chevron-left', 'Previous clip in this result set', function () { step(-1); });
   var next = iconBtn('chevron-right', 'Next clip in this result set', function () { step(1); });
   prev.disabled = true;
   next.disabled = true;
   S.els.prevBtn = prev;
   S.els.nextBtn = next;
+  var position = h('span.clipnav__pos');
+  S.els.position = position;
 
-  var more = iconBtn('more', 'More actions for this clip', function () {
-    openOverflow(more);
-  });
-  S.els.moreBtn = more;
-  S.els.chromeActions = [back, prev, next, more];
+  var main;
+  if (canShare()) {
+    main = btn('Share', { variant: 'primary', icon: 'share', onClick: function () { shareClip(); } });
+  } else {
+    main = h('a.btn.btn--primary', {
+      href: api.clipUrl(S.path),
+      download: (S.clip && S.clip.filename) || 'clip.mp4',
+      rel: 'noopener'
+    },
+      icon('download', { size: 'sm', 'class': 'btn__icon' }),
+      h('span.btn__label', { text: 'Save video' }));
+    S.els.downloadLink = main;
+  }
+  S.els.mainAction = main;
+
+  /* A wide screen has no top bar, and so no ⋯ there: the menu is here. */
+  var more = iconBtn('more', 'More actions for this clip', function () { openOverflow(more); });
+  more.classList.add('clipnav__more');
+
+  return h('div.clipnav', { role: 'group', 'aria-label': 'This clip in its set' },
+    prev, position, next, h('span.spacer'), main, more);
+}
+
+function shareClip() {
+  var url = window.location.origin + clipHref(S.path, {});
+  navigator.share({ title: sightingTitle(), text: sightingSubtitle(), url: url })
+    .catch(function (err) {
+      if (err && err.name === 'AbortError') return;      /* the sheet was closed */
+      toast.error('Could not share this clip', { detail: (err && err.message) || String(err) });
+    });
+}
+
+function downloadClip() {
+  var a = h('a', { href: api.clipUrl(S.path), download: (S.clip && S.clip.filename) || 'clip.mp4' });
+  a.style.display = 'none';
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
 }
 
 function openOverflow(anchor) {
@@ -367,16 +470,22 @@ function openOverflow(anchor) {
     title: 'Clip actions',
     snap: 'peek',
     items: [
-      { label: 'Copy clip path', icon: 'layers', onSelect: function () { copyText(S.path, 'Clip path copied'); } },
-      { label: 'Copy direct link', icon: 'external', onSelect: function () {
+      canShare() ? { label: 'Save video', icon: 'download', onSelect: function () { downloadClip(); } } : null,
+      { label: 'Copy link', icon: 'external', onSelect: function () {
         copyText(window.location.origin + clipHref(S.path, S.query), 'Link copied');
       } },
+      { label: 'Copy clip path', icon: 'layers', onSelect: function () { copyText(S.path, 'Clip path copied'); } },
       { label: 'Open raw file in a new tab', icon: 'film', onSelect: function () {
         window.open(api.clipUrl(S.path), '_blank', 'noopener');
       } },
-      { label: 'Reanalyze with these settings', icon: 'refresh', disabled: !clip, onSelect: function () {
-        startReanalyze(null);
-      } },
+      { label: 'Reanalyze', icon: 'refresh',
+        disabled: !clip || !!S.job || !!clip.reprocessing, onSelect: function () {
+          startReanalyze(null);
+        } },
+      { label: 'Reanalyze with other settings', icon: 'settings',
+        disabled: !clip || !!S.job || !!clip.reprocessing, onSelect: function () {
+          openSettingsSheet(anchor);
+        } },
       /* The server refuses to delete a clip from under its analysis (409);
          say so here instead of offering a button that cannot work. */
       { label: (clip && (clip.reprocessing || clip.analysis === 'running'))
@@ -386,7 +495,7 @@ function openOverflow(anchor) {
         onSelect: function () {
           confirmDelete();
         } }
-    ],
+    ].filter(Boolean),
     initialFocus: null,
     onClose: function () { if (anchor && anchor.isConnected) anchor.focus(); }
   });
@@ -421,7 +530,7 @@ function neighborsQuery(query) {
   var q = {};
   var cameras = query.cameras || query.camera;
   if (cameras) q.camera = cameras;
-  ['location', 'species', 'from', 'to', 'q', 'sort'].forEach(function (k) {
+  ['location', 'species', 'from', 'to', 'q', 'sort', 'dogs'].forEach(function (k) {
     if (query[k]) q[k] = query[k];
   });
   if (query.date && !q.from && !q.to) { q.from = query.date; q.to = query.date; }
@@ -495,7 +604,12 @@ function step(dir) {
 
 function buildPlayer() {
   var clip = S.clip;
-  var poster = clip && clip.thumbnail ? api.thumbUrl(clip.thumbnail) : '';
+  /* The whole frame where the animal was seen best (GET /api/poster); the
+     key frames are crops around it, which sat in the wide player as a
+     square. A server without the call, or a clip it cannot read, falls back
+     to the crop. */
+  var crop = clip && clip.thumbnail ? api.thumbUrl(clip.thumbnail) : '';
+  var poster = '/api/poster/' + api.encodePath(S.path);
 
   var video = h('video.player__video', {
     preload: 'metadata',
@@ -570,12 +684,16 @@ function buildPlayer() {
 
   var frame = h('div.frame.frame--flush' + (clip ? '.' + filmClass(clip.time) : ''),
     h('div.frame__film'));
-  if (poster) {
-    frame.appendChild(h('img.frame__img', {
-      src: poster, alt: '', width: 640, height: 360,
-      loading: 'eager', decoding: 'async'
-    }));
-  }
+  var still = h('img.frame__img.player__still', {
+    src: poster, alt: '', width: 640, height: 360,
+    loading: 'eager', decoding: 'async'
+  });
+  keep(on(still, 'error', function () {
+    if (!crop || still.getAttribute('src') === crop) { still.hidden = true; return; }
+    still.setAttribute('src', crop);
+    if (S.els.video && S.els.video.getAttribute('poster')) S.els.video.setAttribute('poster', crop);
+  }));
+  frame.appendChild(still);
 
   var player = h('div.player.player--capped', frame, video, playBtn, bar, notice);
   S.els.player = player;
@@ -593,6 +711,8 @@ function wirePlayer() {
     if (isFinite(v.duration) && v.duration > 0) S.duration = v.duration;
     paintScrub();
     paintLanes();
+    paintMetadata();
+    syncChrome();
   }));
   keep(on(v, 'timeupdate', function () {
     if (!S.dragging) paintScrub();
@@ -684,6 +804,13 @@ function wirePlayer() {
 function duration() {
   var v = S.els.video;
   if (v && isFinite(v.duration) && v.duration > 0) return v.duration;
+  /* Before the video says, the log does: its frames at the rate they are
+     stamped at. The last track's end, the guess S.duration starts as, is
+     not the clip's end: it said 0:48 of a 59 s clip. */
+  var video = S.log && S.log.video;
+  var frames = video ? videoFrames(video) : undefined;
+  var fps = (video && num(video.fps, 0)) || S.fps;
+  if (frames && fps) return frames / fps;
   return S.duration || 0;
 }
 
@@ -812,9 +939,13 @@ function buildKeystrip() {
   });
   S.els.keystrip = strip;
 
+  /* A tap seeks to the animal; a tap on the frame already showing enlarges
+     it, which is the only way a phone has to. */
   keep(delegate(strip, 'click', '.keystrip__frame', function (ev, el) {
     var i = Number(el.dataset.index);
-    if (isFinite(i)) activateTrack(i, true);
+    if (!isFinite(i)) return;
+    if (S.activeTrack === i && S.tracks.length) openLightbox(i);
+    else activateTrack(i, true);
   }));
   keep(delegate(strip, 'dblclick', '.keystrip__frame', function (ev, el) {
     var i = Number(el.dataset.index);
@@ -1053,55 +1184,71 @@ function openLightbox(startIndex) {
 
 /* ------------------------------------------------------------ species panel */
 
-function buildSpeciesPanel() {
-  var name = h('h2.t-h2', { style: { margin: '0', overflowWrap: 'anywhere' } });
+/* The sighting in one line under the picture: what it was and how sure the
+   classifier was, in a word. The status line below it is where an analysis
+   in progress is said. */
+function buildSummary() {
   var badge = h('span.badge.badge--lg',
     h('span.badge__dot'),
     h('span'),
     h('span.badge__conf'));
-  var raw = h('p.mono.t-xs', { style: { margin: '0', color: 'var(--c-text-3)', overflowWrap: 'anywhere' } });
-  var meterWrap = h('div.stack.stack--tight');
+  var seen = h('span.clipsum__seen');
   var status = h('p.t-sm', {
     role: 'status', 'aria-live': 'polite',
     style: { margin: '0', color: 'var(--c-text-2)' }
   });
-  var panel = h('section.stack.stack--tight', {
-    'aria-label': 'Species classification'
-  },
-    h('span.overline.overline--strong', { text: 'Species' }),
-    name, badge, raw, meterWrap, status);
-
+  var meters = h('div.clipsum__job');
   S.els.spBadge = badge;
-  S.els.spName = name;
-  S.els.spRaw = raw;
-  S.els.spMeters = meterWrap;
+  S.els.spSeen = seen;
   S.els.spStatus = status;
-  S.els.spPanel = panel;
-  return panel;
+  S.els.spJob = meters;
+  return h('section.clipsum.stack.stack--tight', { 'aria-label': 'What was seen' },
+    h('div.clipsum__line', badge, seen), meters, status);
 }
 
-function paintSpeciesPanel() {
+function paintSummary() {
   var clip = S.clip;
-  if (!clip || !S.els.spPanel) return;
+  if (!clip || !S.els.spBadge) return;
   var species = clip.species || 'Unclassified';
-  S.els.spPanel.className = 'stack stack--tight ' + speciesClass(species);
-  S.els.spName.textContent = species;
-  S.els.spName.style.fontStyle = isUnclassified(species) ? 'italic' : 'normal';
-  S.els.spRaw.textContent = clip.raw_species || '';
-  S.els.spRaw.hidden = !clip.raw_species;
-
-  /* Colour is never the only channel: the badge carries the species NAME and,
-     below 0.5, the dashed --low treatment plus the number in full. */
+  /* Colour is never the only channel: the badge carries the species NAME,
+     and below 0.5 the dashed --low treatment as well as the word. */
   var best = bestConfidence(S.tracks);
   var badge = S.els.spBadge;
   badge.className = 'badge badge--lg ' + speciesClass(species) +
     (isUnclassified(species) ? ' badge--unclassified' : '') +
     (best !== null && best < 0.5 ? ' badge--low' : '');
   badge.children[1].textContent = species;
-  badge.children[2].textContent = best === null ? 'no score' : pct(best);
-  badge.setAttribute('aria-label', species +
-    (best === null ? ', confidence unavailable' : ', ' + pct(best) + ' confidence') +
-    (best !== null && best < 0.5 ? ', below the review threshold' : ''));
+  badge.children[2].textContent = confidenceWord(best);
+  badge.setAttribute('aria-label', species + ', ' + confidenceWord(best).toLowerCase() +
+    (best === null ? '' : ' (' + pct(best) + ')'));
+  badge.title = best === null ? 'No score' : pct(best) + ' confidence';
+  var n = S.tracks.length;
+  S.els.spSeen.textContent = n > 1 ? plural(n, 'animal') + ' tracked' : '';
+  paintJobState();
+}
+
+/* Under Details: the label the model gave and each track's score. */
+function buildSpeciesPanel() {
+  var raw = h('p.mono.t-xs', { style: { margin: '0', color: 'var(--c-text-3)', overflowWrap: 'anywhere' } });
+  var meterWrap = h('div.stack.stack--tight');
+  var panel = h('section.stack.stack--tight', {
+    'aria-label': 'Species classification'
+  },
+    h('h3.clipdetails__head', { text: 'Classification' }),
+    raw, meterWrap);
+
+  S.els.spRaw = raw;
+  S.els.spMeters = meterWrap;
+  S.els.spPanel = panel;
+  return panel;
+}
+
+function paintSpeciesPanel() {
+  var clip = S.clip;
+  paintSummary();
+  if (!clip || !S.els.spPanel) return;
+  S.els.spRaw.textContent = clip.raw_species || '';
+  S.els.spRaw.hidden = !clip.raw_species;
 
   /* One labelled meter per track — this is the distribution the pipeline
      actually recorded for this clip. */
@@ -1132,8 +1279,6 @@ function paintSpeciesPanel() {
         (tr.confidence === null ? 'unavailable' : pct(tr.confidence)));
     }
   });
-
-  paintJobState();
 }
 
 /** What to say about the analysis when this page did not start one. */
@@ -1155,7 +1300,6 @@ function paintJobState() {
   var st = S.els.spStatus;
   if (!st) return;
   var job = S.job;
-  var meters = S.els.spMeters;
 
   if (!job) {
     st.textContent = idleStatusText(S.clip);
@@ -1173,7 +1317,7 @@ function paintJobState() {
       role: 'progressbar',
       'aria-label': 'Reanalysis in progress'
     });
-    meters.parentNode.insertBefore(S.els.jobMeter, st);
+    S.els.spJob.appendChild(S.els.jobMeter);
   }
 
   var elapsed = Math.max(0, Math.round((Date.now() - job.startedAt) / 1000));
@@ -1192,7 +1336,7 @@ function buildMetadata() {
   var dl = h('dl.stack.stack--tight', { style: { margin: '0' } });
   S.els.meta = dl;
   return h('section.stack.stack--tight', { 'aria-label': 'Capture metadata' },
-    h('span.overline.overline--strong', { text: 'Capture' }), dl);
+    h('h3.clipdetails__head', { text: 'Capture' }), dl);
 }
 
 /* The local vision model's verdict (review.py), stored in the sidecar as
@@ -1664,10 +1808,13 @@ function loadProcessingLog(quiet) {
       S.log = payload.data || null;
       S.tracks = buildTracks(S.clip, S.log);
       if (!duration()) S.duration = fallbackDuration(S.tracks, S.log, S.fps);
+      paintScrub();
       paintLanes();
       paintKeystrip();
       paintTrackChips();
       paintMetadata();
+      paintSummary();
+      syncChrome();
     } else {
       S.logMissing = true;
       S.log = null;
@@ -1942,6 +2089,35 @@ function installKeys() {
   }));
 }
 
+/* A swipe across the page goes to the next or previous clip, as in Photos:
+   left for the next. Not from the scrubber or the key frames (they move
+   sideways themselves), not from a screen edge (Safari's own back), and not
+   under anything open on top. */
+function installSwipe() {
+  var start = null;
+  var EDGE = 24;
+  keep(on(S.root, 'touchstart', function (ev) {
+    start = null;
+    if (!ev.touches || ev.touches.length !== 1 || isOverlayOpen()) return;
+    var t = ev.target;
+    if (t && t.closest && t.closest('.scrub, .keystrip, .trackchips, .logview, input, textarea, select')) return;
+    var p = ev.touches[0];
+    if (p.clientX < EDGE || p.clientX > window.innerWidth - EDGE) return;
+    start = { x: p.clientX, y: p.clientY, at: Date.now() };
+  }, { passive: true }));
+  keep(on(S.root, 'touchend', function (ev) {
+    var from = start;
+    start = null;
+    if (!from || !ev.changedTouches || !ev.changedTouches.length || !S || S.dead) return;
+    var p = ev.changedTouches[0];
+    var dx = p.clientX - from.x;
+    var dy = p.clientY - from.y;
+    if (Date.now() - from.at > 700 || Math.abs(dx) < 60 || Math.abs(dx) < Math.abs(dy) * 2) return;
+    step(dx < 0 ? 1 : -1);
+  }, { passive: true }));
+  keep(on(S.root, 'touchcancel', function () { start = null; }, { passive: true }));
+}
+
 /* ------------------------------------------------------ visibility / poll */
 
 function installVisibility() {
@@ -1983,9 +2159,7 @@ function applyClip(payload) {
   paintMetadata();
   paintScrub();
   var heading = S.els.heading;
-  if (heading) {
-    heading.textContent = (payload.species || 'Clip') + ' — clip detail';
-  }
+  if (heading) heading.textContent = sightingTitle();
   if (S.els.countLive) {
     S.els.countLive.textContent = plural(S.tracks.length, 'track') + ' in this clip.';
   }
@@ -2030,67 +2204,62 @@ function buildLayout() {
   return grid;
 }
 
-function buildActions() {
-  var download = h('a.btn.btn--secondary', {
-    href: api.clipUrl(S.path),
-    download: (S.clip && S.clip.filename) || 'clip.mp4',
-    rel: 'noopener'
-  },
-    icon('download', { size: 'sm', 'class': 'btn__icon' }),
-    h('span.btn__label', { text: 'Download' }));
-  S.els.downloadLink = download;
-
-  var reanalyze = btn('Reanalyze', { variant: 'primary', icon: 'refresh', onClick: function () {
+/* Reanalysis is for checking the pipeline, not for looking at an animal:
+   it lives under Details (and in the ⋯ menu), and Delete only there. */
+function buildAnalysisActions() {
+  var reanalyze = btn('Reanalyze', { variant: 'secondary', icon: 'refresh', onClick: function () {
     startReanalyze(null);
   } });
   S.els.reanalyzeBtn = reanalyze;
 
-  var settingsBtn = btn('Settings', { variant: 'secondary', icon: 'settings', onClick: function () {
+  var settingsBtn = btn('Settings', { variant: 'ghost', icon: 'settings', onClick: function () {
     openSettingsSheet(settingsBtn);
   } });
 
-  var del = btn('Delete', { variant: 'danger', icon: 'trash', onClick: function () {
-    confirmDelete();
-  } });
+  return h('div.btn-row', reanalyze, settingsBtn);
+}
 
-  return h('div.btn-row', reanalyze, download, settingsBtn, del);
+/** Everything the pipeline knows beyond the sighting, closed until asked. */
+function buildDetails() {
+  var details = h('details.clipdetails',
+    h('summary.clipdetails__summary',
+      h('span', 'Details'),
+      icon('chevron-down', { size: 'sm', 'class': 'clipdetails__chev' })),
+    h('div.clipdetails__body.stack',
+      buildSpeciesPanel(),
+      h('section.stack.stack--tight', { 'aria-label': 'Tracks' },
+        h('h3.clipdetails__head', { text: 'Tracks' }),
+        buildTrackChips()),
+      buildMetadata(),
+      buildAnalysisActions(),
+      buildLogSection()));
+  S.els.details = details;
+  return details;
 }
 
 function buildBody() {
   var grid = buildLayout();
 
-  /* --- left: player, scrubber, key frames -------------------------------- */
+  /* A wide screen has no top bar, so it says the sighting here. */
+  S.els.headTitle = h('h2.cliphead__title');
+  S.els.headSub = h('p.cliphead__sub');
+  S.els.left.appendChild(h('div.cliphead', { 'aria-hidden': 'true' },
+    S.els.headTitle, S.els.headSub));
+
+  /* --- the picture, where this clip is in its set, the sighting --------- */
   S.els.left.appendChild(buildPlayer());
+  S.els.left.appendChild(buildClipNav());
+  S.els.right.appendChild(buildSummary());
 
-  var stripHead = h('div.row.row--between',
-    h('span.overline.overline--strong', { text: 'Key frames' }),
-    h('div.row',
-      h('span.mono.t-xs', { style: { color: 'var(--c-text-3)' } }),
-      btn('Enlarge', { variant: 'ghost', size: 'sm', icon: 'layers', onClick: function () {
-        openLightbox(S.activeTrack >= 0 ? S.activeTrack : 0);
-      } })));
-  S.els.position = stripHead.lastElementChild.firstElementChild;
-
-  S.els.left.appendChild(h('section.stack.stack--tight', { 'aria-label': 'Key frames' },
-    stripHead,
+  /* One frame per animal, at the time it was there. */
+  S.els.right.appendChild(h('section.stack.stack--tight', { 'aria-label': 'Key frames' },
     buildKeystrip(),
-    h('p.t-xs', {
+    touchScreen() ? null : h('p.t-xs', {
       style: { margin: '0', color: 'var(--c-text-3)' },
-      /* A phone has no Shift+Enter and nothing to click. */
-      text: touchScreen()
-        ? 'Tap a frame to seek the video to that track.'
-        : 'Click a frame to seek the video to that track. Shift+Enter enlarges it.'
+      text: 'Click a frame to seek to it, again to enlarge it.'
     })));
 
-  /* --- right: the evidence rail ------------------------------------------ */
-  S.els.right.appendChild(buildSpeciesPanel());
-  S.els.right.appendChild(h('section.stack.stack--tight', { 'aria-label': 'Tracks' },
-    h('span.overline.overline--strong', { text: 'Tracks' }),
-    buildTrackChips()));
-  S.els.right.appendChild(buildMetadata());
-  S.els.right.appendChild(buildActions());
-  S.els.right.appendChild(buildLogSection());
-
+  S.els.right.appendChild(buildDetails());
   return grid;
 }
 
@@ -2212,6 +2381,7 @@ export const view = {
 
     installKeys();
     installVisibility();
+    installSwipe();
     load();
   },
 

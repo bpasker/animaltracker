@@ -2137,7 +2137,8 @@ code,.code{
     right:9px;
     box-shadow:0 0 0 2px var(--c-overlay-solid);
   }
-  .topbar--crowded .topbar__status{ display:none; }
+  .topbar--crowded .topbar__status,
+  .shell--title-first .topbar__status{ display:none; }
 }
 
 /* Toolbar row that rides with the bar (the sticky species chip strip).
@@ -3678,7 +3679,21 @@ body.is-locked{
 .mpill--live  { color:var(--c-on-media-live); }
 .mpill--stale { color:var(--c-on-media-stale); }
 .mpill--accent{ color:var(--c-on-media-accent); }
-.mpill--rec   { color:var(--c-on-media-stale);white-space:nowrap; }
+.mpill--rec   {
+  background:var(--p-clay-600);color:var(--c-on-media);
+  font-family:var(--font-sans);font-size:var(--t-xs);letter-spacing:normal;
+  padding:5px var(--s-3) 5px var(--s-2);border-radius:var(--r-pill);
+  white-space:nowrap;min-width:0;max-width:100%;
+}
+.mpill--rec > span:last-child{ min-width:0;overflow:hidden;text-overflow:ellipsis; }
+/* A button on the picture, on the same token set as its pills. */
+.btn--media{
+  background:var(--c-media-scrim);color:var(--c-on-media);
+  border-color:var(--c-on-media-line);
+}
+@media (hover:hover){
+  .btn--media:hover{ background:var(--c-media-scrim-strong);color:var(--c-on-media); }
+}
 .mpill__dot{
   flex:none;width:7px;height:7px;border-radius:var(--r-pill);background:currentColor;
 }
@@ -4165,56 +4180,65 @@ body.is-locked{
 
 
 /* ============================================================================
-   8 · CAMERA CARD (.cam) AND THE DEGRADED-VIDEO TREATMENT
-   The most important state in the app. A dead stream is desaturated, hatched,
-   scanline-veiled and age-stamped, and its body is replaced by a worded fault
-   block — identically on mobile and desktop.
+   8 · CAMERA (.cam) AND THE DEGRADED-VIDEO TREATMENT
+   The picture is the camera: its name, the state of its stream and its two
+   actions are on it, and under it is only what needs room (a fault, the PTZ
+   panel). A dead stream is desaturated, hatched, scanline-veiled and
+   age-stamped, and a worded fault block opens beneath it — identically on
+   mobile and desktop. The frame age, buffer and scores are the Monitor's.
    ========================================================================= */
 .cam{
-  display:flex;flex-direction:column;
-  background:var(--c-surface);
-  border:1px solid var(--c-line);border-radius:var(--r-lg);
-  box-shadow:var(--e-2);
-  overflow:hidden;
+  display:flex;flex-direction:column;gap:var(--s-3);
+  min-width:0;
 }
-.cam__head{
-  display:flex;align-items:center;gap:var(--s-3);
-  padding:var(--s-4) var(--s-4) var(--s-3);
-}
-.cam__name{
-  margin:0;font-size:var(--t-md);font-weight:var(--w-semi);
-  letter-spacing:var(--ls-tight);line-height:var(--lh-snug);min-width:0;
-}
-.cam__id{
-  display:block;font-size:var(--t-micro);font-weight:var(--w-regular);
-  text-transform:uppercase;letter-spacing:var(--ls-caps);
-  color:var(--c-text-3);font-family:var(--font-mono);
-}
-.cam__headend{ margin-left:auto;display:flex;align-items:center;gap:var(--s-2); }
 
 .cam__stage{
-  position:relative;margin-inline:var(--s-3);
-  touch-action:none;                 /* tap-to-centre, drag-pan, pinch-zoom */
+  position:relative;
+  touch-action:manipulation;         /* the page scrolls over a picture... */
   -webkit-touch-callout:none;
 }
-.cam--bleed .cam__stage{ margin-inline:0; }
-.cam--bleed .cam__stage .frame{ border-radius:0; }
+/* ...unless the picture steers a head: tap-to-centre, drag-to-frame. */
+.cam--ptz:not(.cam--mini) .cam__stage{ touch-action:none; }
 
-.cam__body{ padding:var(--s-4);display:flex;flex-direction:column;gap:var(--s-4); }
+/* The picture at its own shape (live.js sets --cam-ratio from the stream;
+   cam1 is 4:3), so nothing at the edge of the yard is cropped away. */
+.cam .frame{ aspect-ratio:var(--cam-ratio, var(--thumb-ratio)); }
 
-/* Telemetry: a grid of readouts that takes as many rows as the width needs,
-   so nothing is clipped or parked behind a horizontal scroll (the desktop
-   operator column is about 350px wide and five readouts need about 400), and
-   the labels line up along the top of each row whether or not a readout
-   carries a meter. Every value is a short mono token, so 88px columns hold
-   the widest of them. */
-.cam__telemetry{
-  display:grid;
-  grid-template-columns:repeat(auto-fill,minmax(88px,1fr));
-  gap:var(--s-3) var(--s-5);
-  align-items:start;
-  min-height:var(--tap);
+.cam__body{ display:flex;flex-direction:column;gap:var(--s-4); }
+
+/* The name and the stream's state, once, on the picture: white words, and
+   the dot (with its ring when live) or a worded state in the stream's
+   colour. */
+.cam__label.status--on-media{
+  min-width:0;max-width:100%;
+  gap:var(--s-2);
+  padding:5px var(--s-3) 5px var(--s-2);
+  color:var(--c-on-media);
+  font-size:var(--t-xs);
+  letter-spacing:normal;text-transform:none;
 }
+.cam__label .status__label{
+  min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+}
+.cam__label .status__age{
+  flex:none;font-size:var(--t-micro);
+  letter-spacing:var(--ls-caps);text-transform:uppercase;opacity:1;
+}
+.cam__label.status--live .status__dot{ color:var(--c-on-media-live); }
+.cam__label.status--stale .status__dot,
+.cam__label.status--stale .status__age,
+.cam__label.status--reconnecting .status__dot,
+.cam__label.status--reconnecting .status__age{ color:var(--c-on-media-stale); }
+.cam__label.status--offline .status__dot,
+.cam__label.status--offline .status__age,
+.cam__label.status--unknown .status__dot{ color:var(--c-on-media-2); }
+/* The name gives way to the full-screen button beside it, the Recording tag
+   to Save. */
+.cam .frame__tl{ max-width:calc(100% - var(--tap) - var(--s-6)); }
+.cam .frame__bl{ max-width:calc(100% - 150px); }
+.cam__save{ min-height:var(--tap); }
+/* The keyboard legend (desktop, on hover) sits above Save. */
+.cam .ptzstage__keys{ bottom:calc(var(--s-3) + var(--tap) + var(--s-2)); }
 
 /* --- DEGRADED / STALE ---------------------------------------------------
    Four simultaneous signals, none of them hue alone: desaturation, a 135deg
@@ -4311,17 +4335,32 @@ body.is-locked{
   padding:var(--s-3) 0;
 }
 
-/* Multi-camera hand-off, from this codebase's actual PTZ behaviour. */
-.cam__handoff{
-  display:inline-flex;align-items:center;gap:var(--s-2);
-  padding:var(--s-1) var(--s-3);border-radius:var(--r-pill);
-  background:var(--c-accent-wash);color:var(--c-accent-text);
-  font-size:var(--t-micro);font-weight:var(--w-semi);
-  text-transform:uppercase;letter-spacing:var(--ls-caps);
-}
-
 /* Desktop Live: a focused stage plus a filmstrip, not a wall of equal tiles. */
 .camwall{ display:grid;gap:var(--s-5);grid-template-columns:minmax(0,1fr); }
+
+/* A phone: every camera on one screen. The one shown large (picked, else
+   recording, else the first) spans the row at its own shape; the others sit
+   two to a row beneath it, cropped to the common 16:9, and a tap brings one
+   up. Their faults and controls come up with them. */
+.camwall--wall{ grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--s-2); }
+.camwall--wall .cam--feature{ grid-column:1 / -1;margin-bottom:var(--s-1); }
+.camwall--wall .camwall__operator{ grid-column:1 / -1;margin-top:var(--s-3); }
+.cam--mini .frame{ aspect-ratio:var(--thumb-ratio); }
+.cam--mini .cam__stage{ cursor:pointer; }
+.cam--mini .cam__body,
+.cam--mini .cam__save,
+.cam--mini .cam__fs,
+.cam--mini .cam__handoff,
+.cam--mini .mpill__detail,
+.cam--mini .cam__age,
+.cam--mini .ptzstage__keys{ display:none; }
+.cam--mini .frame__tl{ top:var(--s-2);left:var(--s-2);max-width:calc(100% - var(--s-4)); }
+.cam--mini .frame__bl{ bottom:var(--s-2);left:var(--s-2);max-width:calc(100% - var(--s-4)); }
+.cam--mini .mpill--rec{ font-size:var(--t-micro);padding:3px var(--s-2); }
+.cam--mini .cam__label.status--on-media{ font-size:var(--t-micro);padding:3px var(--s-2); }
+@media (hover:hover){
+  .cam--mini .cam__stage:hover .frame{ box-shadow:0 0 0 2px var(--c-line-strong); }
+}
 .camstrip{
   display:flex;gap:var(--s-3);overflow-x:auto;
   -webkit-overflow-scrolling:touch;scrollbar-width:thin;
@@ -4347,21 +4386,20 @@ body.is-locked{
    Centred with align-self for the reason given at the 1024px rule below. */
 @media (max-width:1023px) and (orientation:landscape) and (max-height:540px){
   .cam__stage:not(.is-full){
-    max-width:calc((100vh - var(--chrome-top) - var(--chrome-bottom) - var(--s-6)) * 16 / 9);
+    max-width:calc((100vh - var(--chrome-top) - var(--chrome-bottom) - var(--s-6)) * var(--cam-ratio, 16 / 9));
     width:100%;
     align-self:center;
   }
 }
 
 @media (min-width:1024px){
-  .camwall--focus{
-    grid-template-columns:minmax(0,1fr) 320px;
-    align-items:start;
-  }
+  .camwall--focus{ align-items:start; }
+  /* The operator column is there for a camera with a PTZ head. */
+  .camwall--focus.camwall--operator{ grid-template-columns:minmax(0,1fr) 320px; }
   /* Cap the primary stage so a tall window cannot push the filmstrip and the
      operator column below the fold. */
   .cam--primary .cam__stage{
-    max-width:calc((100vh - 220px) * 16 / 9);
+    max-width:calc((100vh - 220px) * var(--cam-ratio, 16 / 9));
     /* Centre with align-self, NOT auto margins: an auto cross-axis margin
        suppresses `stretch` on a flex item, and the frame's only child is
        absolutely positioned, so there is no in-flow content to give the stage a
@@ -4507,17 +4545,7 @@ body.is-locked{
   border:1px dashed var(--c-on-media-line);border-radius:2px;
 }
 
-/* REC rides beside LIVE while an event records (the box is in the video).
-   On a phone it is just REC, so it stays on LIVE's line in full screen too,
-   where the camera's name sits lower, centred on the exit button; species
-   and confidence are in the readouts under the picture. Wider, the corner
-   takes half the picture, so a narrow card sends REC under LIVE instead of
-   running it into the name in the other corner. */
-.cam__stage .frame__tl{ flex-wrap:wrap;max-width:calc(50% - var(--s-3)); }
-.mpill--rec .mpill__detail{ display:none; }
-@media (min-width:640px){
-  .mpill--rec .mpill__detail{ display:inline; }
-}
+
 
 /* Keyboard jog legend — a fine-pointer affordance, hidden on touch. */
 .ptzstage__keys{ display:none; }
@@ -4590,7 +4618,8 @@ body.is-locked{
 }
 .cam__stage.is-full .ptzstage__keys{
   right:calc((100% + var(--inset-right) - var(--inset-left) - var(--full-w,100%)) / 2 + var(--s-3));
-  bottom:calc((100% + var(--inset-bottom) - var(--inset-top) - var(--full-h,100%)) / 2 + var(--s-3));
+  bottom:calc((100% + var(--inset-bottom) - var(--inset-top) - var(--full-h,100%)) / 2 + var(--s-3)
+    + var(--tap) + var(--s-2));
 }
 
 
@@ -4752,6 +4781,68 @@ body.is-locked{
     width:100%;
     justify-self:center;
   }
+}
+
+
+/* --- THE CLIP PAGE AROUND ITS SIGHTING -----------------------------------
+   The sighting is said whole in the top bar on a phone ("White-tailed Deer,
+   6:04 PM" over "Back Yard · Yesterday · 59 s") and here on a wide screen,
+   which has no top bar. */
+.cliphead{ display:none; }
+@media (min-width:1024px){
+  .cliphead{ display:block; }
+  .cliphead__title{
+    margin:0;font-size:var(--t-lg);font-weight:var(--w-semi);
+    letter-spacing:var(--ls-tight);line-height:var(--lh-snug);
+  }
+  .cliphead__sub{ margin:var(--s-1) 0 0;font-size:var(--t-sm);color:var(--c-text-3); }
+}
+
+/* Under the picture: ‹ 6 of 2145 › and the main action. The position is a
+   place in the set, so it sits between its own arrows. */
+.clipnav{ display:flex;align-items:center;gap:var(--s-1); }
+.clipnav__pos{
+  min-width:0;padding-inline:var(--s-1);
+  font-size:var(--t-sm);font-variant-numeric:tabular-nums;color:var(--c-text-2);
+  white-space:nowrap;
+}
+.clipnav .btn--primary{ flex:none; }
+.clipnav__more{ display:none; }
+@media (min-width:1024px){
+  .clipnav__more{ display:inline-flex; }
+}
+
+/* What was seen, and how sure: the word is the badge's own. */
+.clipsum__line{ display:flex;align-items:center;flex-wrap:wrap;gap:var(--s-2) var(--s-3); }
+.clipsum .badge__conf{
+  font-family:inherit;font-size:var(--t-xs);font-weight:var(--w-semi);
+  letter-spacing:normal;opacity:.85;
+}
+.clipsum__seen{ font-size:var(--t-sm);color:var(--c-text-3); }
+.clipsum__seen:empty{ display:none; }
+.clipsum__job:empty{ display:none; }
+
+/* Details: the pipeline's view of the clip, closed until asked for. */
+.clipdetails{
+  border-top:1px solid var(--c-line-soft);
+}
+.clipdetails__summary{
+  display:flex;align-items:center;justify-content:space-between;gap:var(--s-2);
+  min-height:var(--tap);
+  font-size:var(--t-sm);font-weight:var(--w-semi);color:var(--c-text-2);
+  cursor:pointer;list-style:none;
+  -webkit-tap-highlight-color:transparent;
+}
+.clipdetails__summary::-webkit-details-marker{ display:none; }
+.clipdetails__summary:focus-visible{ outline:2px solid var(--c-focus);outline-offset:2px;border-radius:var(--r-xs); }
+.clipdetails__chev{ transition:transform var(--dur-fast) var(--ease-out); }
+.clipdetails[open] .clipdetails__chev{ transform:rotate(180deg); }
+.clipdetails__body{ padding:var(--s-2) 0 var(--s-4); }
+.clipdetails__head{
+  margin:0;font-size:var(--t-xs);font-weight:var(--w-semi);color:var(--c-text-3);
+}
+@media (prefers-reduced-motion: reduce){
+  .clipdetails__chev{ transition:none; }
 }
 
 

@@ -199,6 +199,9 @@ def main() -> None:
     ap.add_argument("--recording", action="append", default=[], metavar="CAMERA",
                     help="camera id with an event open and a small animal boxed in its "
                          "stream (Live's REC pill); repeatable")
+    ap.add_argument("--live", action="append", default=[], metavar="CAMERA",
+                    help="camera id that streams a test card (default: the first camera "
+                         "only); repeatable")
     ap.add_argument("--stale", action="append", default=[], metavar="CAMERA",
                     help="camera id whose stream dropped 37 hours ago and has not come "
                          "back: its last frame and a full buffer are still in hand "
@@ -226,7 +229,8 @@ def main() -> None:
 
     runtime = configstore.validate(configstore.load_raw(cfg_path))
     (scratch / "storage" / "clips").mkdir(parents=True, exist_ok=True)
-    workers = {cam.id: FakeWorker(cam, live=(i == 0), runtime=runtime)
+    workers = {cam.id: FakeWorker(cam, live=(cam.id in args.live if args.live else i == 0),
+                                  runtime=runtime)
                for i, cam in enumerate(runtime.cameras)}
     for w in workers.values():
         w.storage = scratch / "storage"

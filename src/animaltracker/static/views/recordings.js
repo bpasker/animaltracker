@@ -26,7 +26,7 @@ import { h, clear, on, delegate, keyedList } from '../core/dom.js';
 import { icon } from '../core/icons.js';
 import { api } from '../core/api.js';
 import { router } from '../core/router.js';
-import { store } from '../core/store.js';
+import { store, readLocal, writeLocal } from '../core/store.js';
 import { toast } from '../core/toast.js';
 import { sheet, dialog, menu } from '../core/overlay.js';
 import {
@@ -84,15 +84,22 @@ function sameList(a, b) {
   return true;
 }
 
+/* "Hide dogs" is a standing choice, kept on this device: clearing the
+   filters leaves it as it is, and a link that does not say opens the archive
+   the way it was left. ?dogs=hide in a URL wins. */
+var DOGS_KEY = 'at:hideDogs';
+function dogsPref() { return readLocal(DOGS_KEY, false) === true ? 'hide' : ''; }
+
 /* A filter set is always built through these two, so a new key cannot be
    left out of one of the many places that clear or narrow the filters. */
 function emptyFilters(sort) {
-  return { cameras: [], locations: [], species: [], from: '', to: '', q: '', sort: sort || 'newest' };
+  return { cameras: [], locations: [], species: [], from: '', to: '', q: '', sort: sort || 'newest',
+    dogs: dogsPref() };
 }
 
 function withFilters(f, patch) {
   var next = { cameras: f.cameras, locations: f.locations, species: f.species,
-    from: f.from, to: f.to, q: f.q, sort: f.sort };
+    from: f.from, to: f.to, q: f.q, sort: f.sort, dogs: f.dogs || '' };
   for (var k in patch) if (Object.prototype.hasOwnProperty.call(patch, k)) next[k] = patch[k];
   return next;
 }
@@ -209,6 +216,7 @@ function archiveQuery() {
   if (f.to) out.to = f.to;
   if (f.q) out.q = f.q;
   if (f.sort && f.sort !== 'newest') out.sort = f.sort;
+  if (f.dogs) out.dogs = f.dogs;
   if (S.view === 'month') {
     out.view = 'month';
     out.year = S.year;
@@ -262,8 +270,22 @@ function normaliseDayClip(raw, date) {
   };
 }
 
-function filtersActive(f) {
+/** Filters other than "Hide dogs": the ones the sheet sets and Clear clears. */
+function chosenFilters(f) {
   return !!(f.cameras.length || f.locations.length || f.species.length || f.from || f.to || f.q);
+}
+
+/** Anything that narrows the archive, the dogs included. */
+function filtersActive(f) {
+  return chosenFilters(f) || !!f.dogs;
+}
+
+/** What an empty grid, month or day says about why: "You are filtered to
+    Deer from Otteson. Dogs are hidden." */
+function filterSentence(f) {
+  var said = describeFilters(f);
+  return (said ? 'You are filtered to ' + said + '.' : '') +
+    (f.dogs ? (said ? ' ' : '') + 'Dogs are hidden.' : '');
 }
 
 function describeFilters(f) {
@@ -316,7 +338,8 @@ function readState(ctx) {
       from: from,
       to: to,
       q: q.q || '',
-      sort: sort
+      sort: sort,
+      dogs: q.dogs === 'hide' ? 'hide' : dogsPref()
     }
   };
 }
@@ -324,7 +347,8 @@ function readState(ctx) {
 function sameFilters(a, b) {
   return sameList(a.cameras, b.cameras) && sameList(a.locations, b.locations) &&
     sameList(a.species, b.species) &&
-    a.from === b.from && a.to === b.to && a.q === b.q && a.sort === b.sort;
+    a.from === b.from && a.to === b.to && a.q === b.q && a.sort === b.sort &&
+    (a.dogs || '') === (b.dogs || '');
 }
 
 function apiQuery(f, extra) {
@@ -335,6 +359,7 @@ function apiQuery(f, extra) {
   if (f.from) query.from = f.from;
   if (f.to) query.to = f.to;
   if (f.q) query.q = f.q;
+  if (f.dogs) query.dogs = f.dogs;
   if (extra) for (var k in extra) if (Object.prototype.hasOwnProperty.call(extra, k)) query[k] = extra[k];
   return query;
 }
@@ -348,7 +373,8 @@ function applyFilters(next, opts) {
     from: next.from || null,
     to: next.to || null,
     q: next.q || null,
-    sort: next.sort === 'newest' ? null : next.sort
+    sort: next.sort === 'newest' ? null : next.sort,
+    dogs: next.dogs ? 'hide' : null
   };
   /* In the grid the day lives in from/to, so ?date= would fight it. In the
      month view ?date= is the open day panel and survives a filter change. */
@@ -641,10 +667,16 @@ function gridEmpty() {
     });
   }
 
-  var actions = [{
-    label: 'Clear filters', variant: 'primary',
-    onClick: function () { applyFilters(emptyFilters(f.sort)); }
-  }];
+  var actions = [];
+  if (f.dogs) {
+    actions.push({ label: 'Show dogs', variant: 'primary', onClick: function () { setHideDogs(false); } });
+  }
+  if (chosenFilters(f)) {
+    actions.push({
+      label: 'Clear filters', variant: f.dogs ? 'secondary' : 'primary',
+      onClick: function () { applyFilters(emptyFilters(f.sort)); }
+    });
+  }
   if (f.from || f.to) {
     actions.push({
       label: 'Widen to 30 days',
@@ -667,8 +699,7 @@ function gridEmpty() {
   return emptyState({
     icon: 'filter',
     title: 'No clip matches these filters',
-    body: 'You are filtered to ' + (describeFilters(f) || 'nothing in particular') +
-          '. The archive holds ' + plural(S.archiveTotal, 'clip') + ' in total.',
+    body: filterSentence(f) + ' The archive holds ' + plural(S.archiveTotal, 'clip') + ' in total.',
     cause: staleCause(f) || undefined,
     actions: actions
   });
@@ -822,6 +853,7 @@ function renderCount() {
   var text = S.loading && !shown ? 'Loading the archive…'
     : plural(total, 'clip') + (total > shown ? ' · ' + shown + ' loaded' : '');
   S.els.count.textContent = text;
+  renderDogs();
 
   /* A family listed beside its own species ("Deer", "White-tailed Deer") is
      not one more animal. */
@@ -864,6 +896,7 @@ function loadGrid(force) {
     S.clips = data.clips || [];
     S.total = data.total || 0;
     S.archiveTotal = data.archive_total || 0;
+    S.dogClips = typeof data.dog_clips === 'number' ? data.dog_clips : null;
     S.hasMore = !!data.has_more;
     S.offset = S.clips.length;
     S.facets = data.facets || emptyFacets();
@@ -1092,6 +1125,7 @@ function refreshGrid(limit) {
          the empty state still offered to clear filters that were hiding
          nothing. */
       S.total = typeof data.total === 'number' ? data.total : S.total;
+      if (typeof data.dog_clips === 'number') S.dogClips = data.dog_clips;
       S.archiveTotal = typeof data.archive_total === 'number'
         ? data.archive_total : S.archiveTotal;
       S.facets = data.facets || S.facets;
@@ -1504,7 +1538,8 @@ function buildFilterFields(mode) {
       from: part.from !== undefined ? part.from : c.from,
       to: part.to !== undefined ? part.to : c.to,
       q: part.q !== undefined ? part.q : c.q,
-      sort: part.sort !== undefined ? part.sort : c.sort
+      sort: part.sort !== undefined ? part.sort : c.sort,
+      dogs: c.dogs || ''
     };
     commit(next, opts);
   }
@@ -2242,12 +2277,14 @@ function renderMonth() {
         icon: 'calendar',
         title: 'No clips in ' + monthLabel(S.year, S.month),
         body: filtered
-          ? 'You are filtered to ' + describeFilters(S.filters) + '. Another month may still match.'
+          ? filterSentence(S.filters) + ' Another month may still match.'
           : 'Nothing was recorded in this month.',
         cause: filtered ? staleCause(S.filters) || undefined : undefined,
         actions: filtered ? [
-          { label: 'Clear filters', variant: 'primary',
-            onClick: function () { applyFilters(emptyFilters(S.filters.sort)); } },
+          chosenFilters(S.filters)
+            ? { label: 'Clear filters', variant: 'primary',
+                onClick: function () { applyFilters(emptyFilters(S.filters.sort)); } }
+            : { label: 'Show dogs', variant: 'primary', onClick: function () { setHideDogs(false); } },
           { label: 'Previous month', onClick: function () { stepMonth(-1); } }
         ] : [
           { label: 'Previous month', variant: 'primary', onClick: function () { stepMonth(-1); } }
@@ -2327,6 +2364,7 @@ function loadDay(date, quiet) {
      the family's chip finds it, as in /api/recordings. */
   if (f.cameras.length === 1 && !f.locations.length) q.camera = f.cameras[0];
   if (f.species.length === 1) q.species = f.species[0];
+  if (f.dogs) q.dogs = f.dogs;
 
   api.day(date, q, { signal: signal }).then(function (data) {
     if (!alive() || S.day.date !== date) return;
@@ -2418,11 +2456,13 @@ function renderDayPanelInto(panel) {
       icon: 'filter',
       title: 'Nothing on this day matches',
       body: filtersActive(S.filters)
-        ? 'You are filtered to ' + describeFilters(S.filters) + '. The day itself may still hold clips.'
+        ? filterSentence(S.filters) + ' The day itself may still hold clips.'
         : 'No clip was recorded on ' + (d.date ? longDate(d.date) : 'this day') + '.',
-      actions: filtersActive(S.filters) ? [{
+      actions: chosenFilters(S.filters) ? [{
         label: 'Clear filters', variant: 'primary',
         onClick: function () { applyFilters(emptyFilters(S.filters.sort)); }
+      }] : S.filters.dogs ? [{
+        label: 'Show dogs', variant: 'primary', onClick: function () { setHideDogs(false); }
       }] : []
     }));
     return;
@@ -2627,6 +2667,22 @@ function renderChromeActions() {
   renderCount();
 }
 
+/** Remembered on this device, then applied like any filter. */
+function setHideDogs(hide) {
+  writeLocal(DOGS_KEY, !!hide);
+  applyFilters(withFilters(S.filters, { dogs: hide ? 'hide' : '' }));
+}
+
+function renderDogs() {
+  var btn = S.els.dogsBtn;
+  if (!btn) return;
+  var n = S.dogClips;
+  btn.setAttribute('aria-pressed', S.filters.dogs ? 'true' : 'false');
+  S.els.dogsCount.textContent = typeof n === 'number' ? String(n) : '';
+  S.els.dogsCount.hidden = typeof n !== 'number';
+  btn.setAttribute('aria-label', 'Hide dogs' + (typeof n === 'number' ? ', ' + plural(n, 'clip') : ''));
+}
+
 /* ============================================================================
    VIEW SWITCHING
    ========================================================================= */
@@ -2678,9 +2734,14 @@ function buildShell(root) {
     type: 'button', 'aria-pressed': 'false', 'aria-label': 'Toggle compact density'
   }, icon('list', { size: 'sm' }));
   var count = h('span.count', { 'aria-live': 'polite' });
+  /* A third of the archive is the household's dogs; one tap leaves the
+     wildlife. Its count is the dog clips among the other filters' matches. */
+  var dogsCount = h('span.chip__count');
+  var dogsBtn = h('button.chip.chip--dogs', { type: 'button', 'aria-pressed': 'false' },
+    h('span', 'Hide dogs'), dogsCount);
 
   var toolbar = h('div.row.row--between.row--wrap', seg,
-    h('span.spacer'), sortBtn, densityBtn, count);
+    h('span.spacer'), sortBtn, densityBtn, dogsBtn, count);
 
   var chipRow = h('div.chip-row.chip-row--wrap', { role: 'group', 'aria-label': 'Active filters' });
   chipRow.hidden = true;
@@ -2721,6 +2782,8 @@ function buildShell(root) {
   S.els.segMonth = segMonth;
   S.els.sortBtn = sortBtn;
   S.els.densityBtn = densityBtn;
+  S.els.dogsBtn = dogsBtn;
+  S.els.dogsCount = dogsCount;
   S.els.count = count;
   S.els.chipRow = chipRow;
   S.els.groups = groups;
@@ -2745,6 +2808,7 @@ function wireShell() {
   track(on(els.densityBtn, 'click', function () {
     router.setQuery({ density: S.density === 'compact' ? null : 'compact' });
   }));
+  track(on(els.dogsBtn, 'click', function () { setHideDogs(!S.filters.dogs); }));
   track(on(els.more, 'click', loadMore));
 
   track(on(els.calendar.prev, 'click', function () { stepMonth(-1); }));
@@ -2970,6 +3034,7 @@ export const view = {
       clips: [],
       total: 0,
       archiveTotal: 0,
+      dogClips: null,     /* the household's dogs among the matches (API dog_clips) */
       offset: 0,
       hasMore: false,
       loading: true,

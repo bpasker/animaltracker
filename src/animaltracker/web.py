@@ -8,13 +8,14 @@ import json
 import re
 import numpy as np
 from aiohttp import web
-from typing import Dict, Optional, TYPE_CHECKING
+from typing import Dict, Optional, Tuple, TYPE_CHECKING
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 from urllib.parse import quote, urlsplit
 
-from .species_names import family_label, get_common_name, get_species_icon, species_rank
+from .species_names import family_label, get_common_name, get_species_icon, names_a_dog, species_rank
 from .analysis_recovery import has_analysis_sidecar, is_unclassified_clip
+from .people import animals_in_log
 from . import configstore
 
 # Server's timezone (configurable or auto-detected)
@@ -477,6 +478,97 @@ _EMPTY_GPU_STATS = {
 }
 
 
+POSTER_MAX_WIDTH = 1280
+# A poster is cut to the video's own shape around the animal, so the player is
+# filled and the animal is seen: a deer 6% of a 2688-px frame is a speck on a
+# phone, under the play button. The box takes about POSTER_BOX_SHARE of the
+# cut's width, and the cut is never under POSTER_MIN_SHARE of the frame's.
+POSTER_BOX_SHARE = 0.35
+POSTER_MIN_SHARE = 0.4
+
+
+def poster_sighting(sidecar: Path, total_frames: int) -> Tuple[int, Optional[Tuple[float, float, float, float]]]:
+    """The frame of a clip to show before it plays and the animal's box in it:
+    the accepted sighting of an animal (not a person, ``animals_in_log``) with
+    the best confidence for the size of its box, so a clear, close look beats
+    a sure but distant one. Without a log, or a sighting in it, the middle of
+    the clip and no box."""
+    middle = max(0, total_frames // 2)
+    try:
+        with open(sidecar, encoding='utf-8') as f:
+            entries = json.load(f).get('log_entries') or []
+    except (OSError, ValueError, AttributeError):
+        return middle, None
+    best, best_box, best_score = None, None, 0.0
+    for entry in animals_in_log(entries):
+        try:
+            x1, y1, x2, y2 = (float(v) for v in entry['bbox'][:4])
+            score = float(entry.get('confidence') or 0) * max(0.0, (x2 - x1) * (y2 - y1)) ** 0.5
+            frame_idx = int(entry['frame_idx'])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if score > best_score:
+            best, best_box, best_score = frame_idx, (x1, y1, x2, y2), score
+    if best is None:
+        return middle, None
+    return (min(best, total_frames - 1) if total_frames > 0 else best), best_box
+
+
+def poster_crop(box: Optional[Tuple[float, float, float, float]], width: int, height: int) -> Tuple[int, int, int, int]:
+    """The part of a ``width`` x ``height`` frame to show for an animal in
+    ``box``: the frame's own shape, about POSTER_BOX_SHARE of it the animal,
+    at least POSTER_MIN_SHARE of the frame, moved inside the frame rather than
+    cut by its edge. The whole frame without a box.
+
+    The animal sits a third of the way in from the side of the frame it was
+    on, and a little above the middle: centred, it was under the player's
+    play button, and lower down under its scrubber."""
+    if not box or width <= 0 or height <= 0:
+        return 0, 0, width, height
+    x1, y1, x2, y2 = box
+    bw, bh = max(1.0, x2 - x1), max(1.0, y2 - y1)
+    aspect = width / height
+    crop_w = max(bw / POSTER_BOX_SHARE, bh / POSTER_BOX_SHARE * aspect, width * POSTER_MIN_SHARE)
+    crop_w = min(float(width), crop_w)
+    crop_h = min(float(height), crop_w / aspect)
+    cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
+    across = 1 / 3 if cx < width / 2 else 2 / 3
+    left = min(max(0.0, cx - crop_w * across), width - crop_w)
+    top = min(max(0.0, cy - crop_h * 0.4), height - crop_h)
+    return int(round(left)), int(round(top)), int(round(left + crop_w)), int(round(top + crop_h))
+
+
+def clip_poster_jpeg(clip_path: Path) -> Optional[bytes]:
+    """The frame ``poster_sighting`` picks, cut by ``poster_crop`` and at most
+    POSTER_MAX_WIDTH wide, as a JPEG; None if the clip cannot be read.
+    Blocking."""
+    cap = cv2.VideoCapture(str(clip_path))
+    try:
+        if not cap.isOpened():
+            return None
+        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        index, box = poster_sighting(clip_path.with_suffix('.log.json'), total)
+        if index > 0:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, index)
+        ok, frame = cap.read()
+        if not ok or frame is None:
+            return None
+        height, width = frame.shape[:2]
+        left, top, right, bottom = poster_crop(box, width, height)
+        frame = frame[top:bottom, left:right]
+        height, width = frame.shape[:2]
+        if width > POSTER_MAX_WIDTH:
+            frame = cv2.resize(frame, (POSTER_MAX_WIDTH, round(height * POSTER_MAX_WIDTH / width)),
+                               interpolation=cv2.INTER_AREA)
+        ok, buf = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 82])
+        return buf.tobytes() if ok else None
+    except cv2.error as e:
+        LOGGER.debug("Could not read a poster frame from %s: %s", clip_path, e)
+        return None
+    finally:
+        cap.release()
+
+
 class WebServer:
     def __init__(self, workers: Dict[str, 'StreamWorker'], storage_root: Path, logs_root: Path, port: int = 8080, config_path: Path = None, runtime = None,
                  analysis_registry=None, recovery=None, storage=None):
@@ -573,6 +665,7 @@ class WebServer:
         self.app.router.add_get('/api/recordings', self.handle_recordings_api)
         self.app.router.add_get('/api/recordings/neighbors', self.handle_neighbors_api)
         self.app.router.add_get('/api/clip/{path:.*}', self.handle_clip_api)
+        self.app.router.add_get('/api/poster/{path:.*}', self.handle_clip_poster)
         self.app.router.add_get('/api/cameras', self.handle_cameras_api)
 
         # Calendar API endpoints
@@ -1912,8 +2005,11 @@ class WebServer:
         camera's configured name and location. A species stands for itself
         and, when it is a family's name, for every species in it ("Deer" finds
         the White-tailed Deer too, see ``_species_group``); free text likewise.
+        ``dogs=hide`` leaves out the household's dogs (``names_a_dog``) and
+        nothing else, whatever the other filters ask for.
         """
         cameras = {c for c in (query.get('camera') or '').split(',') if c}
+        hide_dogs = query.get('dogs') == 'hide'
         locations = {loc.strip() for loc in (query.get('location') or '').split(',') if loc.strip()}
         species = {sp for sp in (query.get('species') or '').split(',') if sp}
         date_from = query.get('from') or None
@@ -1929,6 +2025,8 @@ class WebServer:
         out = []
         for clip in clips:
             if scoped and clip['camera'] not in scope:
+                continue
+            if hide_dogs and names_a_dog(clip.get('raw_species') or ''):
                 continue
             if species and clip['species'] not in species and clip.get('species_group') not in species:
                 continue
@@ -1963,7 +2061,11 @@ class WebServer:
 <meta name="color-scheme" content="light dark">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Tracker">
 <title>Animal Tracker</title>
+<link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png?v={v}">
+<link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png?v={v}">
+<link rel="manifest" href="/static/manifest.json?v={v}">
 <link rel="stylesheet" href="/static/tokens.css?v={v}">
 <link rel="stylesheet" href="/static/app.css?v={v}">
 <script>
@@ -2040,11 +2142,18 @@ class WebServer:
             if location:
                 locations[location] = locations.get(location, 0) + 1
 
+        # The household's dogs among the clips the other filters pick, shown
+        # or hidden: the count on the archive's "Hide dogs" switch.
+        with_dogs = (self._filter_clips(clips, {**q, 'dogs': ''})
+                     if q.get('dogs') == 'hide' else matched)
+        dog_clips = sum(1 for clip in with_dogs if names_a_dog(clip.get('raw_species') or ''))
+
         page = matched[offset:offset + limit]
         return web.json_response({
             'clips': [self._clip_to_json(c, identity) for c in page],
             'total': len(matched),
             'archive_total': len(clips),
+            'dog_clips': dog_clips,
             'offset': offset,
             'limit': limit,
             'has_more': offset + limit < len(matched),
@@ -2118,6 +2227,27 @@ class WebServer:
         payload.pop('unfinished', None)
         return web.json_response(payload)
 
+    async def handle_clip_poster(self, request):
+        """GET /api/poster/{path} — the frame where the clip's animal was seen
+        best, cut to the video's shape around it, as a JPEG: the clip page's
+        poster.
+
+        The key frames are square crops, which sat in the wide player with
+        bars either side. Read in an executor thread; nothing is written, so
+        nothing has to be cleaned up when the clip goes.
+        """
+        clip_path = self._confined_clip_path(request.match_info.get('path', ''))
+        if clip_path is None or clip_path.suffix.lower() != '.mp4' or not clip_path.is_file():
+            return web.Response(status=404, text='Clip not found')
+        loop = asyncio.get_running_loop()
+        body = await loop.run_in_executor(None, clip_poster_jpeg, clip_path)
+        if body is None:
+            return web.Response(status=422, text='No frame of this clip could be read')
+        # The video under a name never changes, but a reanalysis that keeps
+        # the name may choose another frame: an hour's cache, not a day's.
+        return web.Response(body=body, content_type='image/jpeg',
+                            headers={'Cache-Control': 'private, max-age=3600'})
+
     async def handle_cameras_api(self, request):
         """GET /api/cameras — identity plus live health for the shell chrome."""
         cameras = []
@@ -2160,8 +2290,10 @@ class WebServer:
         # Get optional filters from query params
         camera = request.query.get('camera')
         species = request.query.get('species')
-        
+
         clips = await self._archive_clips()
+        if request.query.get('dogs') == 'hide':
+            clips = [c for c in clips if not names_a_dog(c.get('raw_species') or '')]
         day_data = self._get_clips_for_date(clips, date_str, camera, species)
         
         return web.json_response(day_data)

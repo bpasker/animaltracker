@@ -288,6 +288,23 @@ def could_be_domestic(species: str) -> bool:
     return any(lineage[:len(domestic)] == domestic[:len(lineage)] for domestic in _domestic_animals())
 
 
+DOMESTIC_DOG_LABEL = "mammalia_carnivora_canidae_canis_familiaris"
+
+
+def names_a_dog(species: str) -> bool:
+    """Whether a clip named ``species`` is one the archive's "Hide dogs" hides.
+
+    The Domestic Dog, and a clip named for the dog family and nothing below
+    it: until labels kept the genus (2026-12-11) and the household's dogs were
+    recognised by their looks (2026-12-19), that is what every clip of them
+    was called. A genus left undecided between a dog and a coyote, and every
+    wild canid, stays in view: hiding the dogs must never hide a coyote.
+    """
+    lineage = species_lineage(species)
+    dog = species_lineage(DOMESTIC_DOG_LABEL)
+    return lineage == dog or lineage == dog[:FAMILY_RANK]
+
+
 @lru_cache(maxsize=1)
 def _domestic_animals() -> FrozenSet[Tuple[str, ...]]:
     return frozenset(species_lineage(label)

@@ -49,7 +49,9 @@ serve(req => archive.answer(req));
 const gone = archive.clips[1].path;
 const { router } = await boot(base, '/app/clips/' + gone, ['recordings', 'detail']);
 const count = () => $('.count').textContent;
-await click(button('Delete'));
+/* Delete is in the clip's ⋯ menu, not on the page. */
+await click(button('More actions for this clip'));
+await click(button('Delete clip'));
 """
 
 

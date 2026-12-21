@@ -1644,6 +1644,66 @@ code,.code{
    field to 150px tall, which inflates the input to ~85px. Height is content
    here; only the side-by-side case shares space. */
 .rail .row--dates > .field{ flex:0 0 auto }
+/* A date filter (recordings.js dateBox). An empty one says "Any date" and
+   keeps the browser's own mm/dd/yyyy hidden behind it until it has focus on a
+   device with a pointer; iPhone Safari draws nothing there at all. */
+.datefield{ position:relative; display:block; min-width:0 }
+.datefield .input{
+  /* iPhone Safari keeps a native date input at its own width (~190px) whatever
+     width and min-width say, which ran From under To and To off the sheet;
+     without the native appearance it takes the width it is given. */
+  -webkit-appearance:none;
+  appearance:none;
+  position:relative;
+  /* One line the height of the box: Safari sets the value at the top of the
+     content box, 3px above where the hint, centred, said "Any date". */
+  height:var(--tap);
+  padding-block:0;
+  padding-right:calc(var(--s-3) + 16px + var(--s-2));
+  line-height:calc(var(--tap) - 2px);
+  text-align:left;
+}
+/* Safari's own margins and alignment on the value: start it where the hint
+   starts. */
+.datefield .input::-webkit-date-and-time-value{ margin:0; text-align:left }
+.datefield__hint,
+.datefield__icon{
+  position:absolute;
+  top:50%;
+  transform:translateY(-50%);
+  pointer-events:none;
+  color:var(--c-text-3);
+}
+.datefield__hint{
+  display:none;
+  left:calc(var(--s-3) + 1px);
+  right:calc(var(--s-3) + 16px + var(--s-2));
+  overflow:hidden;
+  white-space:nowrap;
+  text-overflow:ellipsis;
+  font-size:var(--t-input);
+  line-height:var(--lh-snug);
+}
+.datefield__icon{ right:calc(var(--s-3) + 1px); display:flex }
+.datefield--empty .datefield__hint{ display:block }
+.datefield--empty .input{ color:transparent }
+@media (hover:hover){
+  .datefield--empty:focus-within .datefield__hint{ display:none }
+  .datefield--empty .input:focus{ color:var(--c-text) }
+}
+/* Chrome's own picker button stays, unseen, over the icon: a click there
+   still opens its calendar, and the field shows one icon, not two. */
+.datefield .input::-webkit-calendar-picker-indicator{
+  position:absolute;
+  top:0;
+  right:0;
+  width:calc(var(--s-3) * 2 + 16px);
+  height:100%;
+  margin:0;
+  padding:0;
+  opacity:0;
+  cursor:pointer;
+}
 
 /* Species names can be long ("Bovid (Cattle/Goat/Sheep)"). A chip is flex:none
    so it never shrinks; in the fixed-width rail cap it and let the label

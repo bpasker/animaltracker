@@ -1544,14 +1544,31 @@ function buildFilterFields(mode) {
   var rangeRow = h('div.chip-row.chip-row--wrap', { role: 'group', 'aria-label': 'Quick date ranges' });
   var fromInput = h('input.input', { type: 'date', value: current().from, 'aria-label': 'From date' });
   var toInput = h('input.input', { type: 'date', value: current().to, 'aria-label': 'To date' });
-  on(fromInput, 'change', function () { patch({ from: fromInput.value }); });
-  on(toInput, 'change', function () { patch({ to: toInput.value }); });
+  /* iPhone Safari draws an empty date input as a blank box (desktop browsers
+     draw mm/dd/yyyy), so each field says "Any date" itself and carries a
+     calendar icon. Painted from the input's value wherever that changes. */
+  function dateBox(input) {
+    return h('span.datefield', input,
+      h('span.datefield__hint', { 'aria-hidden': 'true' }, 'Any date'),
+      h('span.datefield__icon', { 'aria-hidden': 'true' }, icon('calendar', { size: 'sm' })));
+  }
+  var fromBox = dateBox(fromInput);
+  var toBox = dateBox(toInput);
+  function paintDates() {
+    fromBox.classList.toggle('datefield--empty', !fromInput.value);
+    toBox.classList.toggle('datefield--empty', !toInput.value);
+  }
+  paintDates();
+  on(fromInput, 'input', paintDates);
+  on(toInput, 'input', paintDates);
+  on(fromInput, 'change', function () { paintDates(); patch({ from: fromInput.value }); });
+  on(toInput, 'change', function () { paintDates(); patch({ to: toInput.value }); });
   var whenSection = h('div.rail__section',
     h('div.rail__label', 'When'),
     rangeRow,
     h('div.row.row--dates',
-      h('label.field', h('span.field__label', 'From'), fromInput),
-      h('label.field', h('span.field__label', 'To'), toInput)));
+      h('label.field', h('span.field__label', 'From'), fromBox),
+      h('label.field', h('span.field__label', 'To'), toBox)));
   wrap.appendChild(whenSection);
 
   /* --- location: every camera, standing under the place it was configured
@@ -1768,6 +1785,7 @@ function buildFilterFields(mode) {
     commit(emptyFilters());
     if (mode.live) return;
     searchInput.value = ''; fromInput.value = ''; toInput.value = '';
+    paintDates();
   });
   var footCount = h('p.rail__foot', { 'aria-live': 'polite' });
   wrap.appendChild(h('div.rail__section', reset, footCount));
@@ -1779,6 +1797,7 @@ function buildFilterFields(mode) {
     searchField.classList.toggle('search--filled', !!c.q);
     if (document.activeElement !== fromInput) fromInput.value = c.from;
     if (document.activeElement !== toInput) toInput.value = c.to;
+    paintDates();
     sortSel.value = c.sort;
 
     keyedList(rangeRow, RANGES, {

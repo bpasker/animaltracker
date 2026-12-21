@@ -544,7 +544,7 @@ export const view = {
 
     var logCount = h('span.t-micro.t-3', { role: 'status', 'aria-live': 'polite', text: '' });
 
-    var logHead = h('div.logview__head',
+    var logHead = h('div.logview__head.logview__head--filters',
       selCamera.field, selLevel.field, selType.field,
       selRange.field, selLimit.field, selTz.field,
       h('span.spacer'),

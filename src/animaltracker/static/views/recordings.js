@@ -744,8 +744,9 @@ function renderGrid() {
       var when = h('span.dayhead__when');
       var count = h('span.dayhead__count');
       head.appendChild(toggle);
-      head.appendChild(title);
-      head.appendChild(when);
+      /* One box for the day and its date, so on a phone the date wraps under
+         "Yesterday" whole rather than splitting beside it. */
+      head.appendChild(h('div.dayhead__label', title, when));
       head.appendChild(count);
       var list = h('ul.clipgrid', { role: 'list' });
       section.appendChild(head);
@@ -1193,7 +1194,7 @@ function buildSelbar() {
 
   var selAll = h('button.btn.btn--secondary.btn--sm', { type: 'button' },
     h('span.btn__label', 'Select all'));
-  var clearBtn = h('button.btn.btn--ghost', { type: 'button' },
+  var clearBtn = h('button.btn.btn--ghost.selbar__clear', { type: 'button' },
     h('span.btn__label', 'Deselect'));
   var reanalyze = h('button.btn.btn--secondary', { type: 'button' },
     icon('sparkle', { size: 'sm', 'class': 'btn__icon' }),
@@ -1201,7 +1202,7 @@ function buildSelbar() {
   var del = h('button.btn.btn--danger', { type: 'button' },
     icon('trash', { size: 'sm', 'class': 'btn__icon' }),
     h('span.btn__label', 'Delete'));
-  var done = h('button.btn.btn--ghost', { type: 'button' },
+  var done = h('button.btn.btn--ghost.selbar__done', { type: 'button' },
     h('span.btn__label', 'Done'));
 
   track(on(selAll, 'click', selectAllMatching));
@@ -1210,10 +1211,12 @@ function buildSelbar() {
   track(on(del, 'click', deleteSelection));
   track(on(done, 'click', function () { setSelectMode(false); }));
 
+  /* "Select all" rides with the count: on a phone the bar is two rows, the
+     count and that offer above, the actions below. */
   var bar = h('div.selbar', { role: 'region', 'aria-label': 'Selection actions' },
-    box,
+    h('div.selbar__head', box, selAll),
     h('span.selbar__sep'),
-    h('div.selbar__actions', selAll, clearBtn, reanalyze, del, done));
+    h('div.selbar__actions', clearBtn, reanalyze, del, done));
 
   S.els.selCount = count;
   S.els.selCountSub = sub;

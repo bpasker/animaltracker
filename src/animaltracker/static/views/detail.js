@@ -182,11 +182,26 @@ function busy(el, isBusy) {
 
 /** A metadata row: label on the left, machine value on the right. */
 function metaRow(label, value, valueClass) {
-  return h('div.row.row--between',
+  var row = h('div.row.row--between.metarow',
     h('dt.t-xs', { text: label, style: { color: 'var(--c-text-3)' } }),
-    h('dd.mono.t-xs', { text: value === null || value === undefined ? '—' : String(value),
-      'class': valueClass || null,
-      style: { margin: '0', textAlign: 'right', minWidth: '0', overflowWrap: 'anywhere' } }));
+    h('dd.mono.t-xs.metarow__value', { 'class': valueClass || null }));
+  setMetaValue(row, value);
+  return row;
+}
+
+/* A long value (the second opinion's sentence, the path) goes under its
+   label, left-aligned: set flush right beside it, on a phone it read as a
+   ragged right-aligned paragraph and the path broke wherever it ran out. */
+function setMetaValue(row, value) {
+  var text = value === null || value === undefined ? '—' : String(value);
+  row.lastElementChild.textContent = text;
+  row.classList.toggle('metarow--long', text.length > 40);
+}
+
+/** True where the page is used by touch alone: no hover, so no keyboard
+    shortcuts to advertise and nothing to "click". */
+function touchScreen() {
+  return !!(window.matchMedia && window.matchMedia('(hover: none)').matches);
 }
 
 /* --------------------------------------------------------------- the model */
@@ -547,7 +562,7 @@ function buildPlayer() {
       h('span', { text: '/' }),
       total,
       h('span.player__spacer'),
-      h('span', { text: 'Space plays · ← → 5 s · , . frame' }),
+      h('span.player__keys', { text: 'Space plays · ← → 5 s · , . frame' }),
       muteBtn));
 
   var notice = h('div.player__notice', { hidden: true, role: 'status' });
@@ -1220,9 +1235,7 @@ function paintMetadata() {
   keyedList(dl, rows, {
     key: function (r) { return r[0]; },
     create: function (r) { return metaRow(r[0], r[1]); },
-    update: function (el, r) {
-      el.lastElementChild.textContent = r[1] === null || r[1] === undefined ? '—' : String(r[1]);
-    }
+    update: function (el, r) { setMetaValue(el, r[1]); }
   });
 }
 
@@ -2063,7 +2076,10 @@ function buildBody() {
     buildKeystrip(),
     h('p.t-xs', {
       style: { margin: '0', color: 'var(--c-text-3)' },
-      text: 'Click a frame to seek the video to that track. Shift+Enter enlarges it.'
+      /* A phone has no Shift+Enter and nothing to click. */
+      text: touchScreen()
+        ? 'Tap a frame to seek the video to that track.'
+        : 'Click a frame to seek the video to that track. Shift+Enter enlarges it.'
     })));
 
   /* --- right: the evidence rail ------------------------------------------ */

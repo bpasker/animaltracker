@@ -1547,20 +1547,19 @@ code,.code{
   gap:var(--s-2);
 }
 
-/* The horizontally scrolling telemetry strip on a live card. */
+/* The telemetry strip on a Monitor pipeline card. It wraps rather than
+   scrolls: as a hidden-scrollbar strip, a phone showed
+   Buffer, Event and half of "TRACKS", with Species and Confidence beyond the
+   card's edge and nothing to say they were there. */
 .readout-strip{
   display:flex;
+  flex-wrap:wrap;
   align-items:center;
-  gap:var(--s-5);
+  gap:var(--s-3) var(--s-5);
   min-height:var(--tap);
-  overflow-x:auto;
-  overscroll-behavior-x:contain;
-  -webkit-overflow-scrolling:touch;
-  scrollbar-width:none;
   padding-inline:var(--inset-left) var(--inset-right);
 }
-.readout-strip::-webkit-scrollbar{ display:none }
-.readout-strip .readout{ flex:none }
+.readout-strip .readout{ flex:none;min-width:0 }
 
 /* On media, over the scrim. */
 .readout--on-media .readout__label{ color:var(--c-on-media-2) }
@@ -1742,10 +1741,13 @@ code,.code{
    <main> breaks momentum scrolling and pull-to-refresh on the phone. So the
    page scrolls, the bars are sticky/fixed, and the rail is sticky.
    ========================================================================= */
+/* Below 1024 nothing sits beside .main, so the shell takes the page colour:
+   in the canvas colour, a page shorter than the screen (an empty archive, a
+   month) ended in a darker band above the tab bar. */
 .shell{
   display:block;
   min-height:100vh;
-  background:var(--c-canvas);
+  background:var(--c-bg);
   isolation:isolate; /* keeps --z-raised card lifts out of the chrome's layer */
 }
 
@@ -1758,6 +1760,9 @@ code,.code{
   display:block;
   min-width:0;                /* lets grids inside actually shrink */
   background:var(--c-bg);
+  /* Every view begins with a heading, a toolbar or the player; without this
+     they sat against the top bar's rule. */
+  padding-top:var(--s-4);
   padding-left:var(--inset-left);
   padding-right:var(--inset-right);
   /* clears the fixed tab bar so the last row is never covered */
@@ -1783,6 +1788,7 @@ code,.code{
     --chrome-bottom:var(--inset-bottom);   /* no tab bar at this size */
   }
   .shell--toolbar{ --toolbar-h:56px; }
+  .shell{ background:var(--c-canvas); }
 
   .shell__body{
     display:grid;
@@ -2002,13 +2008,21 @@ code,.code{
   line-height:var(--lh-snug);
   padding-inline:var(--s-1);
 }
-/* Three lines at most: beside a clip's buttons the column is one word wide,
-   and its camera, date and size ran to nine lines, half a phone's screen. The
-   page below gives them in full. */
+/* Two lines, broken between words, and clipped rather than painted under the
+   buttons beside it: min-width:0 lets the column get narrower than a word. */
+.topbar__name{
+  display:-webkit-box;
+  -webkit-box-orient:vertical;
+  -webkit-line-clamp:2;
+  overflow:hidden;
+}
+/* Two lines at most: beside a clip's buttons the column is narrow, and its
+   camera, date and size ran to nine lines, half a phone's screen. The page
+   below gives them in full. */
 .topbar__title small{
   display:-webkit-box;
   -webkit-box-orient:vertical;
-  -webkit-line-clamp:3;
+  -webkit-line-clamp:2;
   overflow:hidden;
   font-size:var(--t-micro);
   font-weight:var(--w-regular);
@@ -2042,6 +2056,29 @@ code,.code{
   touch-action:manipulation;
 }
 .topbar__status:active{ transform:scale(.97); }
+.topbar__status-icon{ display:none; }
+
+/* A phone page with buttons of its own: the label goes and the camera icon
+   carries the state dot as a badge, so the title keeps its room. With three
+   or more (a clip's back, previous, next and menu) the button goes; Monitor
+   and the tab bar are one tap away. */
+@media (max-width:639px){
+  .topbar--busy .topbar__status{
+    position:relative;
+    justify-content:center;
+    width:var(--tap);
+    padding:0;
+  }
+  .topbar--busy .topbar__status-icon{ display:block; }
+  .topbar--busy .topbar__status-label{ display:none; }
+  .topbar--busy .topbar__status .camrow__dot{
+    position:absolute;
+    top:9px;
+    right:9px;
+    box-shadow:0 0 0 2px var(--c-overlay-solid);
+  }
+  .topbar--crowded .topbar__status{ display:none; }
+}
 
 /* Toolbar row that rides with the bar (the sticky species chip strip).
    Its height is --toolbar-h so .dayhead can stick beneath it. */
@@ -2500,6 +2537,7 @@ code,.code{
 .skiplink:focus-visible,
 .toast__action:focus-visible,
 .selbar__actions > *:focus-visible,
+.selbar__head > .btn:focus-visible,
 .empty__actions > *:focus-visible{
   outline:2px solid var(--c-focus);
   outline-offset:2px;
@@ -3288,8 +3326,33 @@ body.is-locked{
   height:24px;
   background:var(--c-line);
 }
+.selbar__head{
+  flex:none;
+  display:flex;
+  align-items:center;
+  gap:var(--s-2);
+  min-width:0;
+}
+.selbar__head > .btn{ flex:none; }
+
+/* On a phone the five buttons scrolled sideways inside the bar, with Delete
+   and Done off the edge and nothing to say so. Two rows instead: the count
+   and "Select all" above, the actions below in equal shares. Done goes,
+   because the top bar's Cancel does the same; the icons go to make room. */
+@media (max-width:639px){
+  :root{ --float-clear:116px; }
+  .selbar{ flex-wrap:wrap; }
+  .selbar__head{ flex:1 1 100%; justify-content:space-between; }
+  .selbar__count{ flex:0 1 auto; min-width:0; }
+  .selbar__sep{ display:none; }
+  .selbar__actions{ flex:1 1 100%; overflow:visible; }
+  .selbar__actions > *{ flex:1 1 0; min-width:0; padding-inline:var(--s-2); }
+  .selbar__actions .btn__icon,
+  .selbar__done{ display:none; }
+}
 /* Acting: controls disable, and progress is reported in place. */
-.selbar--acting .selbar__actions > *{
+.selbar--acting .selbar__actions > *,
+.selbar--acting .selbar__head > .btn{
   opacity:.5;
   pointer-events:none;
 }
@@ -3718,7 +3781,9 @@ body.is-locked{
   display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;
   overflow:hidden;
 }
-.clip__title .sp-dot{ margin-right:var(--s-2); }
+/* inline-block: in the clamped title the dot is inline, where width and
+   height do nothing, so it drew no dot at all, only its margin. */
+.clip__title .sp-dot{ display:inline-block;vertical-align:middle;margin-right:var(--s-2); }
 .clip__sub{
   margin:0;display:flex;align-items:center;gap:var(--s-2);
   min-width:0;font-size:var(--t-sm);color:var(--c-text-3);
@@ -3769,6 +3834,32 @@ body.is-locked{
   .clip:hover .frame__img{ transform:scale(1.06); }
 }
 .clip:active{ transform:scale(.97); }
+
+/* Selecting, a tap on the card toggles it, and the check box takes the corner
+   the quick-play button had: the two were drawn on top of each other. */
+.clipgrid--select [data-play],
+.cliplist--select [data-play]{ visibility:hidden; }
+
+@media (max-width:639px){
+  /* Two columns leave a card ~170px: "8 hours ago · jessDahuaBack" cut the
+     camera to "jessDahu…". The age and the camera take a line each. */
+  .clip__sub{ flex-direction:column;align-items:flex-start;gap:0; }
+  .clip__sub .clip__sep{ display:none; }
+  .clip__cam{ max-width:100%; }
+  .clip__conf{ margin-left:0;margin-top:var(--s-1); }
+
+  /* Compact on a phone: three across, the species and the clock only. It had
+     no rules below 640px, so the density button changed nothing there. */
+  .clipgrid--compact{
+    grid-template-columns:repeat(3,minmax(0,1fr));
+    gap:var(--s-3) var(--s-2);
+  }
+  .clipgrid--compact .clip{ gap:var(--s-2); }
+  .clipgrid--compact .clip__title{ font-size:var(--t-sm); }
+  .clipgrid--compact .clip__sub,
+  .clipgrid--compact .frame__br,
+  .clipgrid--compact .frame__tr{ display:none; }
+}
 
 @media (min-width:640px){
   .clipgrid{
@@ -3835,12 +3926,21 @@ body.is-locked{
   padding:var(--s-3) 0;margin-bottom:var(--s-1);
   background:var(--c-bg);          /* solid: a gradient let thumbnails show */
 }
+/* The day and its date share a line while they fit; on a phone the date
+   wraps beneath the day as a whole ("Sunday, 20 December"), never word by
+   word beside it, and the count keeps to one line. */
+.dayhead__label{
+  flex:1;min-width:0;
+  display:flex;flex-wrap:wrap;align-items:baseline;gap:0 var(--s-3);
+}
 .dayhead__title{
   margin:0;font-size:var(--t-lg);font-weight:var(--w-semi);
   letter-spacing:var(--ls-tight);line-height:var(--lh-tight);
 }
-.dayhead__when{ font-size:var(--t-sm);color:var(--c-text-3); }
+.dayhead__when{ font-size:var(--t-sm);color:var(--c-text-3);white-space:nowrap; }
+.dayhead__when:empty{ display:none; }
 .dayhead__count{
+  flex:none;white-space:nowrap;
   margin-left:auto;font-size:var(--t-xs);color:var(--c-text-3);
   font-family:var(--font-mono);font-variant-numeric:tabular-nums;
 }
@@ -3910,6 +4010,11 @@ body.is-locked{
 }
 .calendar__dots{ display:flex;gap:2px;margin-top:auto; }
 .calendar__strip{ display:none; }
+/* A phone's square cell is ~48px, and the date, the count and the species
+   dots need ~62: the dots were cut off along the bottom edge. */
+@media (max-width:639px){
+  .calendar__cell{ aspect-ratio:auto;min-height:64px; }
+}
 
 .calendar__cell--empty{
   background:var(--c-bg);
@@ -4175,6 +4280,17 @@ body.is-locked{
   display:flex;align-items:center;gap:var(--s-2);
   padding:var(--s-2) var(--s-3);font-size:var(--t-xs);color:var(--c-text-2);
   min-height:var(--tap);
+}
+
+/* A phone on its side: each camera's picture fits between the top bar and
+   the tab bar, as the clip player does, instead of running under the tab bar.
+   Centred with align-self for the reason given at the 1024px rule below. */
+@media (max-width:1023px) and (orientation:landscape) and (max-height:540px){
+  .cam__stage:not(.is-full){
+    max-width:calc((100vh - var(--chrome-top) - var(--chrome-bottom) - var(--s-6)) * 16 / 9);
+    width:100%;
+    align-self:center;
+  }
 }
 
 @media (min-width:1024px){
@@ -4542,6 +4658,29 @@ body.is-locked{
   font-size:var(--t-micro);color:var(--c-on-media-2);
 }
 
+/* The clip page's capture rows (detail.js metaRow): label left, value right,
+   and a long value (a sentence, a path) under its label, read left to right. */
+.metarow__value{ margin:0;min-width:0;text-align:right;overflow-wrap:anywhere; }
+.metarow--long{ flex-direction:column;align-items:flex-start;gap:2px; }
+.metarow--long .metarow__value{ text-align:left; }
+
+/* No keyboard, no shortcuts: on a phone the line wrapped across the picture
+   and doubled the height of the bar over a 200px-tall video. */
+@media (hover:none){
+  .player__keys{ display:none; }
+}
+
+/* A phone on its side: a full-width 16:9 player is taller than the space
+   between the top bar and the tab bar, so the scrubber sat under the tab bar
+   and the play button on its edge. Fit it to that space instead. */
+@media (max-width:1023px) and (orientation:landscape) and (max-height:540px){
+  .player--capped{
+    max-width:min(100%, calc((100vh - var(--chrome-top) - var(--chrome-bottom) - var(--s-6)) * 16 / 9));
+    width:100%;
+    justify-self:center;   /* not auto margins: see the rule below */
+  }
+}
+
 @media (min-width:1024px){
   /* Never let the player exceed the viewport and push the key frames off. */
   .player--capped{
@@ -4660,8 +4799,12 @@ body.is-locked{
 /* Virtualisation spacers keep the scrollbar honest above 500 rows. */
 .logview__spacer{ display:block;width:100%; }
 
+/* Phone: time, level and the copy button on one line, the message under
+   them. The button had a line of its own below the message, ~50px of empty
+   row under every entry. Its negative margin keeps the 44px target without
+   making the first line 44px tall. */
 .logrow{
-  display:grid;grid-template-columns:auto minmax(0,1fr);
+  display:grid;grid-template-columns:auto minmax(0,1fr) auto;
   gap:2px var(--s-2);align-items:start;
   padding:var(--s-2) var(--s-3);
   border-bottom:1px solid var(--c-line-soft);
@@ -4687,7 +4830,8 @@ body.is-locked{
 .logrow__src{ color:var(--c-text-3);margin-right:var(--s-2); }
 .logrow--error .logrow__src{ color:var(--c-danger-text);opacity:.75; }
 .logrow__copy{
-  grid-column:2;justify-self:end;
+  grid-column:3;grid-row:1;justify-self:end;
+  margin:-12px calc(-1 * var(--s-2)) -12px 0;
   width:var(--tap);height:var(--tap);
   display:grid;place-items:center;
   border:0;background:transparent;color:var(--c-text-3);
@@ -4725,7 +4869,18 @@ body.is-locked{
     align-items:center;gap:var(--s-3);
   }
   .logrow__msg{ grid-column:auto; }
-  .logrow__copy{ grid-column:auto;justify-self:center; }
+  .logrow__copy{ grid-column:auto;grid-row:auto;justify-self:center;margin:0; }
+}
+/* Monitor's six filters, two to a row on a phone instead of one each: they
+   filled a whole screen above the first log line. The buttons pair up too. */
+@media (max-width:639px){
+  .logview__head--filters{
+    display:grid;grid-template-columns:repeat(2,minmax(0,1fr));
+    align-items:end;
+  }
+  .logview__head--filters > .spacer{ display:none; }
+  .logview__head--filters > .field{ min-width:0; }
+  .logview__head--filters .select{ width:100%; }
 }
 @media (pointer:fine) and (min-width:640px){
   /* Dense desktop rows are permitted a 32px icon button. */
@@ -4867,6 +5022,17 @@ body.is-locked{
 .gauge--unavailable{ opacity:.6; }
 .gauge--unavailable .gauge__spark{ display:none; }
 
+/* Two by two on a phone: one to a row, the four system gauges filled the
+   whole first screen of Monitor before anything about the cameras. */
+@media (max-width:639px){
+  .gaugerow{
+    display:grid;gap:var(--s-3);
+    grid-template-columns:repeat(2,minmax(0,1fr));
+  }
+  .gaugerow .gauge{ padding:var(--s-3); }
+  .gaugerow .gauge__head{ flex-wrap:wrap;gap:var(--s-1) var(--s-3); }
+}
+
 @media (min-width:640px){
   .gaugerow{
     display:grid;gap:var(--s-4);
@@ -4911,9 +5077,11 @@ body.is-locked{
   border-top:1px solid var(--c-line-soft);
   display:grid;gap:var(--s-2);
 }
+/* On a phone the name takes what the bar does not need: at a fixed 9rem,
+   "Jess Dahua Back Yard" and "Front Door · Otteson" were both cut short. */
 .capcams__row{
   display:grid;align-items:center;gap:var(--s-1) var(--s-3);
-  grid-template-columns:minmax(0,9rem) minmax(0,1fr);
+  grid-template-columns:minmax(0,1fr) minmax(64px,30%);
 }
 .capcams__name{ min-width:0; }
 .capcams__bar{

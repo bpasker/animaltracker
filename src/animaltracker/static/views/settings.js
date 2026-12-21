@@ -4003,12 +4003,21 @@ function renderNav() {
   }
   keyedList(S.navGeneral, general, { key: function (it) { return it.id; }, create: navButton, update: navUpdate });
 
+  /* Two cameras may share a name (a "Front Door" at each house); the nav then
+     showed two identical tabs. Those get their location, or their id. */
+  var named = {};
+  S.draft.order.forEach(function (camId) {
+    var n = S.draft.cameras[camId].name || camId;
+    named[n] = (named[n] || 0) + 1;
+  });
   var cams = [];
   for (var c = 0; c < S.draft.order.length; c++) {
     var id = S.draft.order[c];
     var cam = S.draft.cameras[id];
     var sw = statusWord(cam);
-    cams.push({ id: id, label: cam.name || id, iconName: 'camera', meta: sw.word, metaCls: sw.cls });
+    var label = cam.name || id;
+    if (named[label] > 1) label += ' (' + (cam.location || id) + ')';
+    cams.push({ id: id, label: label, iconName: 'camera', meta: sw.word, metaCls: sw.cls });
   }
   keyedList(S.navCameras, cams, { key: function (it) { return it.id; }, create: navButton, update: navUpdate });
 }

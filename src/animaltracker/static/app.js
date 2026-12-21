@@ -211,12 +211,20 @@ function buildShell(root) {
     h('div.appbar__end', paletteBtn, shell.themeswitch));
 
   /* --- mobile top bar ---------------------------------------------------- */
-  shell.title = h('h1.topbar__title', { tabIndex: -1 }, 'Animal Tracker');
+  /* The name has a box of its own so it can be clipped to two lines: beside
+     a page's buttons on a phone, "Recordings" ran under the Cameras button. */
+  shell.titleText = h('span.topbar__name', 'Animal Tracker');
+  shell.title = h('h1.topbar__title', { tabIndex: -1 }, shell.titleText);
   shell.subtitle = h('small');
   shell.title.appendChild(shell.subtitle);
 
-  shell.statusBtn = h('button.topbar__status', { type: 'button' },
-    h('span.camrow__dot'), h('span', 'Cameras'));
+  /* The dot is the cameras' worst state (renderStatusButton). On a phone page
+     with buttons of its own the label goes and the camera icon stands in. */
+  shell.statusDot = h('span.camrow__dot');
+  shell.statusBtn = h('button.topbar__status', { type: 'button', 'aria-label': 'Cameras' },
+    icon('camera', { size: 'sm', 'class': 'topbar__status-icon' }),
+    shell.statusDot,
+    h('span.topbar__status-label', 'Cameras'));
   shell.statusBtn.addEventListener('click', openCameraSheet);
 
   shell.actions = h('div.topbar__actions');
@@ -418,6 +426,27 @@ function renderRailCameras(shell) {
       el.setAttribute('aria-label', (c.name || c.id) + ', ' + w.word + '. Open Live.');
     }
   });
+}
+
+/* The phone's Cameras button: its dot is the worst camera's state, and its
+   name says the counts, since the label may be hidden behind the icon. Until
+   the first answer (or when there is none) the dot stays the neutral grey. */
+function renderStatusButton(shell) {
+  var cams = store.get('cameras') || [];
+  var counts = { live: 0, stale: 0, offline: 0 };
+  cams.forEach(function (c) { counts[cameraWords(c).dot] += 1; });
+  var known = cams.length && !store.get('camerasError');
+  var worst = !known ? '' : (counts.offline ? 'offline' : (counts.stale ? 'stale' : 'live'));
+  shell.statusDot.className = 'camrow__dot' + (worst ? ' camrow__dot--' + worst : '');
+  var said = [];
+  if (known) {
+    if (counts.live) said.push(counts.live + ' live');
+    if (counts.stale) said.push(counts.stale + ' stale');
+    if (counts.offline) said.push(counts.offline + ' down');
+  } else if (store.get('camerasError')) {
+    said.push('health unavailable');
+  }
+  shell.statusBtn.setAttribute('aria-label', 'Cameras' + (said.length ? ', ' + said.join(', ') : ''));
 }
 
 function renderRailFoot(shell) {
@@ -785,7 +814,7 @@ function boot() {
   function renderChrome() {
     var c = store.get('chrome') || {};
 
-    shell.title.firstChild.nodeValue = c.title || 'Animal Tracker';
+    shell.titleText.textContent = c.title || 'Animal Tracker';
     shell.subtitle.textContent = c.subtitle || '';
     shell.subtitle.hidden = !c.subtitle;
     document.title = (c.title ? c.title + ' · ' : '') + 'Animal Tracker';
@@ -801,6 +830,12 @@ function boot() {
       acts.forEach(function (el) { shell.actions.appendChild(el); });
       shell._actions = acts.slice();
     }
+    /* How much the page's own buttons leave for the title on a phone: two
+       shrink the Cameras button to its icon, three or more (a clip's back,
+       previous, next and menu) leave no room for it at all. app.css acts on
+       these below 640px only. */
+    shell.topbar.classList.toggle('topbar--busy', acts.length >= 2);
+    shell.topbar.classList.toggle('topbar--crowded', acts.length >= 3);
 
     if (c.toolbar) {
       if (shell.toolbarSlot.firstChild !== c.toolbar) {
@@ -844,11 +879,15 @@ function boot() {
   }
   store.select(['chrome', 'railCollapsed'], renderChrome);
 
-  store.select(['cameras', 'camerasError', 'camerasLoaded'], function () { renderRailCameras(shell); });
+  store.select(['cameras', 'camerasError', 'camerasLoaded'], function () {
+    renderRailCameras(shell);
+    renderStatusButton(shell);
+  });
   store.select(['system'], function () { renderRailFoot(shell); });
   store.select(['savedViews'], function () { renderSavedViews(shell); });
 
   renderRailCameras(shell);
+  renderStatusButton(shell);
   renderRailFoot(shell);
   renderSavedViews(shell);
 

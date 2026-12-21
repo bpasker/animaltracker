@@ -1712,6 +1712,11 @@ code,.code{
 .rail .chip > span:not(.chip__count):not(.chip__dot):not(.chip__sub){
   overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0;
 }
+/* A camera's name in full, on two lines if it must: cut short, two cameras
+   at one place could read the same. */
+.rail .locgroup__cams .chip > span:not(.chip__count):not(.chip__dot):not(.chip__sub){
+  white-space:normal;text-align:left;
+}
 .spacer    { flex:1 1 auto }
 
 
@@ -2319,22 +2324,21 @@ code,.code{
   align-items:center;
   gap:var(--s-2);
   padding:var(--s-2) var(--s-3) var(--s-1);
-  font-size:var(--t-micro);
+  font-size:var(--t-sm);
   font-weight:var(--w-semi);
-  letter-spacing:var(--ls-caps);
-  text-transform:uppercase;
-  color:var(--c-text-3);
+  color:var(--c-text);
 }
+.sheet .rail__fields{ padding-inline:0; }
+.rail__fields .rail__label,
+.rail__fields .rail__note{ padding-inline:0; }
 .rail__label .count{
   margin-left:auto;
   font-family:var(--font-mono);
   font-variant-numeric:tabular-nums;
-  letter-spacing:var(--ls-normal);
-  text-transform:none;
   font-weight:var(--w-regular);
 }
 /* Under a label, what its chips are counted over: "Seen at Otteson" when a
-   location narrows the species. Sentence case, unlike the label above it. */
+   location narrows the species. */
 .rail__note{
   margin:0;
   padding:0 var(--s-3) var(--s-1);
@@ -2380,10 +2384,7 @@ code,.code{
 .locgroup--flat .locgroup__cams{ margin-left:0; padding-left:0; border-left:0 }
 .locgroup__none{
   padding:var(--s-1) var(--s-3) 0;
-  font-size:var(--t-micro);
-  font-weight:var(--w-semi);
-  letter-spacing:var(--ls-caps);
-  text-transform:uppercase;
+  font-size:var(--t-xs);
   color:var(--c-text-3);
 }
 
@@ -3122,10 +3123,8 @@ body.is-locked{
 
 .menu__label{
   padding:var(--s-2) var(--s-3) var(--s-1);
-  font-size:var(--t-micro);
+  font-size:var(--t-xs);
   font-weight:var(--w-semi);
-  letter-spacing:var(--ls-caps);
-  text-transform:uppercase;
   color:var(--c-text-3);
 }
 .menu__sep{
@@ -3173,6 +3172,14 @@ body.is-locked{
   opacity:.5;
   pointer-events:none;
 }
+/* An item that switches on and off says which it is. */
+.menu__box{
+  flex:none;display:grid;place-items:center;width:20px;height:20px;
+  border:1px solid var(--c-line-control);border-radius:var(--r-xs);
+}
+.menu__box .i{ visibility:hidden; }
+.menu__item[aria-checked="true"] .menu__box{ background:var(--c-accent);border-color:var(--c-accent); }
+.menu__item[aria-checked="true"] .menu__box .i{ visibility:visible;color:var(--c-on-accent); }
 .menu__item--danger,
 .menu__item--danger .i{ color:var(--c-danger-text); }
 @media (hover:hover){
@@ -3863,15 +3870,22 @@ body.is-locked{
   margin:0;display:flex;align-items:center;gap:var(--s-2);
   min-width:0;font-size:var(--t-sm);color:var(--c-text-3);
 }
-.clip__sep{
-  flex:none;width:3px;height:3px;border-radius:var(--r-pill);
-  background:currentColor;opacity:.6;
-}
 .clip__when{ font-variant-numeric:tabular-nums;flex:none; }
+.clip__when:empty{ display:none; }
+.clip__when:empty + .clip__cam{ margin-left:0; }
 .clip__cam{
-  color:var(--c-text-2);min-width:0;
+  color:var(--c-text-2);min-width:0;margin-left:auto;
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
 }
+/* The one thing on a card that is not about every clip: solid, where the
+   clock beside it is a scrim. */
+.clip__flag .mpill{
+  background:var(--c-accent);color:var(--c-on-accent);
+  font-family:var(--font-sans);font-size:var(--t-xs);letter-spacing:normal;
+  padding:var(--s-1) var(--s-2);
+}
+.clip__flag[hidden]{ display:none; }
+.clip__play{ bottom:var(--s-1);right:var(--s-1); }
 .clip__conf{ margin-left:auto; }
 
 /* Unclassified: different weight AND style, not merely a different hue. */
@@ -3916,11 +3930,10 @@ body.is-locked{
 .cliplist--select [data-play]{ visibility:hidden; }
 
 @media (max-width:639px){
-  /* Two columns leave a card ~170px: "8 hours ago · jessDahuaBack" cut the
-     camera to "jessDahu…". The age and the camera take a line each. */
+  /* Two columns leave a card ~170px, too narrow for "8 hours ago" and
+     "Front Door, Asker" side by side. They take a line each. */
   .clip__sub{ flex-direction:column;align-items:flex-start;gap:0; }
-  .clip__sub .clip__sep{ display:none; }
-  .clip__cam{ max-width:100%; }
+  .clip__cam{ max-width:100%;margin-left:0; }
   .clip__conf{ margin-left:0;margin-top:var(--s-1); }
 
   /* Compact on a phone: three across, the species and the clock only. It had
@@ -3932,8 +3945,9 @@ body.is-locked{
   .clipgrid--compact .clip{ gap:var(--s-2); }
   .clipgrid--compact .clip__title{ font-size:var(--t-sm); }
   .clipgrid--compact .clip__sub,
-  .clipgrid--compact .frame__br,
-  .clipgrid--compact .frame__tr{ display:none; }
+  .clipgrid--compact .frame__br{ display:none; }
+  .clipgrid--compact .frame__tl{ top:var(--s-1);left:var(--s-1); }
+  .clipgrid--compact .frame__bl{ bottom:var(--s-1);left:var(--s-1); }
 }
 
 @media (min-width:640px){
@@ -3947,6 +3961,100 @@ body.is-locked{
   }
   .clipgrid--compact .clip__sub{ font-size:var(--t-xs); }
 }
+
+
+/* ============================================================================
+   4b · THE ANIMALS (.animals) — a picture of every kind recorded, rarest first
+   A strip that scrolls to the true screen edge on a phone; on a desktop one
+   row that fills the width. The count sits on the picture so that a name of
+   two lines ("Dog or coyote") does not push its neighbours' about.
+   ========================================================================= */
+.animals{
+  display:flex;gap:var(--s-2);
+  list-style:none;
+  margin:0 calc(var(--s-4) * -1);
+  padding:var(--s-1) calc(var(--s-4) + var(--inset-right)) var(--s-1)
+          calc(var(--s-4) + var(--inset-left));
+  overflow-x:auto;overscroll-behavior-x:contain;
+  -webkit-overflow-scrolling:touch;scrollbar-width:none;
+  position:relative;                      /* offsetLeft of a tile is from here */
+}
+.animals[hidden]{ display:none; }
+.animals::-webkit-scrollbar{ display:none; }
+.animals__item{ flex:0 0 76px;min-width:0; }
+.animal{
+  position:relative;
+  display:flex;flex-direction:column;gap:var(--s-1);
+  width:100%;height:100%;padding:0;border:0;background:none;
+  color:var(--c-text-2);text-align:left;cursor:pointer;
+  border-radius:var(--r-md);
+  touch-action:manipulation;-webkit-tap-highlight-color:transparent;
+}
+.animal__pic{
+  position:relative;display:block;width:100%;aspect-ratio:1;overflow:hidden;
+  border-radius:var(--r-md);background:var(--c-surface-sunken);
+  transition:box-shadow var(--dur-fast) var(--ease-out);
+}
+.animal__pic img{
+  position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:block;
+}
+/* Unusual is several animals, and its picture is too. */
+.animal__pic--four{ display:grid;grid-template-columns:1fr 1fr;grid-auto-rows:1fr;gap:1px; }
+.animal__pic--four img{ position:static;min-width:0;min-height:0; }
+.animal__pic--four img:first-child:nth-last-child(3){ grid-row:span 2; }
+.animal__count{
+  position:absolute;left:var(--s-1);top:var(--s-1);
+  padding:2px 6px;border-radius:var(--r-xs);
+  background:var(--c-media-scrim);color:var(--c-on-media);
+  font-size:var(--t-micro);font-weight:var(--w-semi);
+  font-variant-numeric:tabular-nums;line-height:var(--lh-snug);
+}
+.animal__name{
+  padding-top:2px;                        /* clear of the picked tile's ring */
+  font-size:var(--t-xs);font-weight:var(--w-medium);line-height:var(--lh-snug);
+  display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;
+}
+.animals__item--unusual .animal__name{ color:var(--c-accent-text);font-weight:var(--w-semi); }
+.animals__item--unusual .animal__count{ background:var(--c-accent);color:var(--c-on-accent); }
+.animal[aria-pressed="true"] .animal__pic{
+  box-shadow:0 0 0 2px var(--c-bg), 0 0 0 5px var(--c-accent);
+}
+.animal[aria-pressed="true"] .animal__name{ color:var(--c-text); }
+.animal:focus-visible{ outline:none; }
+.animal:focus-visible .animal__pic{
+  box-shadow:0 0 0 2px var(--c-bg), 0 0 0 4px var(--c-focus), 0 0 0 7px var(--c-focus-halo);
+}
+@media (hover:hover){
+  .animal:hover{ color:var(--c-text); }
+  .animal:hover img{ filter:brightness(1.08); }
+}
+@media (min-width:640px){
+  .animals{
+    margin-inline:calc(var(--s-6) * -1);
+    padding-inline:calc(var(--s-6) + var(--inset-left)) calc(var(--s-6) + var(--inset-right));
+  }
+}
+@media (min-width:1024px){
+  .animals{ gap:var(--s-3); }
+  .animals__item{ flex:1 1 0;min-width:60px;max-width:112px; }
+}
+
+/* The toolbar above them is one line at every width. The count is in the
+   phone's title bar, so there it is only read out. */
+.rec-toolbar{ flex-wrap:nowrap;gap:var(--s-2); }
+.rec-toolbar .btn{ flex:none;white-space:nowrap; }
+@media (max-width:1023px){
+  .rec-toolbar .count{
+    position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);
+  }
+}
+@media (max-width:639px){
+  .rec-toolbar .seg__btn .i{ display:none; }
+  .rec-toolbar .seg__btn{ padding-inline:var(--s-3); }
+  .rec-toolbar .btn{ gap:var(--s-1); }
+  .rec-toolbar .btn--sm{ padding-inline:var(--s-3); }
+}
+.btn--on{ background:var(--c-accent-wash);border-color:var(--c-accent-line);color:var(--c-accent-text); }
 
 
 /* ============================================================================
@@ -3992,13 +4100,13 @@ body.is-locked{
    The mockup's bare top:0 let this paint over the app bar. It is offset from
    --chrome-top (never a literal), plus the local toolbar height.
    ========================================================================= */
-.daygroup + .daygroup{ margin-top:var(--s-8); }
+.daygroup + .daygroup{ margin-top:var(--s-6); }
 .dayhead{
   position:sticky;
   top:calc(var(--chrome-top) + var(--toolbar-h,48px));
   z-index:var(--z-daybar);
-  display:flex;align-items:baseline;gap:var(--s-3);
-  padding:var(--s-3) 0;margin-bottom:var(--s-1);
+  display:flex;align-items:center;gap:var(--s-3);
+  padding:var(--s-1) 0;margin-bottom:var(--s-1);
   background:var(--c-bg);          /* solid: a gradient let thumbnails show */
 }
 /* The day and its date share a line while they fit; on a phone the date
@@ -4016,10 +4124,12 @@ body.is-locked{
 .dayhead__when:empty{ display:none; }
 .dayhead__count{
   flex:none;white-space:nowrap;
-  margin-left:auto;font-size:var(--t-xs);color:var(--c-text-3);
-  font-family:var(--font-mono);font-variant-numeric:tabular-nums;
+  font-size:var(--t-xs);color:var(--c-text-3);
+  font-variant-numeric:tabular-nums;
 }
+/* At the end of the line, so the heading starts where its clips do. */
 .dayhead__toggle{
+  order:1;margin-right:calc(var(--s-3) * -1);align-self:center;
   flex:none;width:var(--tap);height:var(--tap);
   display:grid;place-items:center;
   border:0;background:transparent;color:var(--c-text-2);
@@ -4083,12 +4193,24 @@ body.is-locked{
   font-size:var(--t-micro);color:var(--c-text-3);
   font-variant-numeric:tabular-nums;
 }
-.calendar__dots{ display:flex;gap:2px;margin-top:auto; }
+/* A day with something unusual says what: the reason to open it. A phone's
+   cell has room for a mark only; the names are in its label and its sheet. */
+.calendar__unusual{
+  max-width:100%;
+  font-size:var(--t-xs);font-weight:var(--w-semi);line-height:var(--lh-snug);
+  color:var(--c-accent-text);
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+}
+.calendar__unusual:empty{ display:none; }
+.calendar__cell--unusual{ border-color:var(--c-accent-line); }
 .calendar__strip{ display:none; }
-/* A phone's square cell is ~48px, and the date, the count and the species
-   dots need ~62: the dots were cut off along the bottom edge. */
+/* A phone's square cell is ~48px: the date, the count and the mark need more. */
 @media (max-width:639px){
-  .calendar__cell{ aspect-ratio:auto;min-height:64px; }
+  .calendar__cell{ aspect-ratio:auto;min-height:60px; }
+  .calendar__unusual{
+    width:100%;height:6px;margin-top:auto;border-radius:var(--r-pill);
+    background:var(--c-accent);font-size:0;
+  }
 }
 
 .calendar__cell--empty{
@@ -4396,6 +4518,14 @@ body.is-locked{
   .camwall--focus{ align-items:start; }
   /* The operator column is there for a camera with a PTZ head. */
   .camwall--focus.camwall--operator{ grid-template-columns:minmax(0,1fr) 320px; }
+  /* Without one the other cameras take a column of their own: under the
+     picture they were cut off by the bottom of a laptop's screen. */
+  .camwall--beside{ grid-template-columns:minmax(0,1fr) 220px; }
+  .camwall--beside .camstrip{
+    flex-direction:column;overflow-x:visible;overflow-y:auto;padding:2px;
+    max-height:calc(100vh - 160px);
+  }
+  .camwall--beside .camstrip__item{ width:100%; }
   /* Cap the primary stage so a tall window cannot push the filmstrip and the
      operator column below the fold. */
   .cam--primary .cam__stage{
@@ -4820,6 +4950,30 @@ body.is-locked{
 }
 .clipsum__seen{ font-size:var(--t-sm);color:var(--c-text-3); }
 .clipsum__seen:empty{ display:none; }
+.clipsum__unusual{
+  padding:var(--s-1) var(--s-2);border-radius:var(--r-xs);
+  background:var(--c-accent);color:var(--c-on-accent);
+  font-size:var(--t-xs);font-weight:var(--w-semi);
+}
+.clipsum__more{
+  align-self:flex-start;display:inline-flex;align-items:center;min-height:var(--control-h);
+  font-size:var(--t-sm);color:var(--c-accent-text);text-underline-offset:3px;
+}
+.clipsum__unusual[hidden],.clipsum__more[hidden]{ display:none; }
+
+/* Monitor's newest clips: the animal, then when and where. */
+.recent{
+  display:flex;align-items:center;gap:var(--s-3);min-height:var(--tap);
+  padding:var(--s-1) 0;border-radius:var(--r-sm);
+  color:var(--c-text);text-decoration:none;touch-action:manipulation;
+}
+.recent__pic{ flex:none;width:80px; }
+.recent__text{ display:flex;flex-direction:column;min-width:0; }
+.recent__line{ display:flex;align-items:center;flex-wrap:wrap;gap:var(--s-1) var(--s-2); }
+.recent__name{ font-size:var(--t-base);font-weight:var(--w-medium); }
+.recent__meta{ font-size:var(--t-sm);color:var(--c-text-3);overflow-wrap:anywhere; }
+.recent:focus-visible{ outline:2px solid var(--c-focus);outline-offset:2px; }
+@media (hover:hover){ .recent:hover .recent__name{ color:var(--c-accent-text); } }
 .clipsum__job:empty{ display:none; }
 
 /* Details: the pipeline's view of the clip, closed until asked for. */

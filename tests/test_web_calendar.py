@@ -14,7 +14,7 @@ from datetime import datetime
 import pytest
 
 from animaltracker import web as web_mod
-from animaltracker.web import WebServer
+from animaltracker.web import WebServer, clip_kind
 
 
 # --------------------------------------------------------------------------
@@ -480,6 +480,7 @@ def test_get_clips_for_date_single_clip_full_shape(server):
         "species": "Whitetail Deer",
         "raw_species": "mammalia_cervidae_odocoileus_virginianus",
         "species_icon": got["species_icon"],
+        "kind": clip_kind(c),
         "size_mb": 3.0,
         "filename": "1712775909_deer.mp4",
         "thumbnails": [{"url": "/clips/cam2/a_thumb_deer.jpg", "species": "Deer"}],

@@ -48,6 +48,7 @@ def test_they_are_the_neighbours_in_the_archive_list(server, query):
     for i, clip in enumerate(listed):
         status, body = get(server.handle_neighbors_api, path=clip["path"], **query)
         assert status == 200
+        body.pop("sighting")
         assert body == {
             "prev": listed[i - 1] if i else None,
             "next": listed[i + 1] if i + 1 < len(listed) else None,
@@ -61,7 +62,17 @@ def test_a_clip_outside_the_list_has_none(server):
     status, body = get(server.handle_neighbors_api, path=path, camera="cam2")
 
     assert status == 200
+    body.pop("sighting")
     assert body == {"prev": None, "next": None, "index": None, "total": 4}
+
+
+def test_it_says_how_often_this_animal_is_seen_on_this_camera(server):
+    """The line under the clip page's name, which leads to the others."""
+    _, body = get(server.handle_neighbors_api, path=f"cam1/2026/09/07/{BASE}_bird.mp4", q="deer")
+
+    # Counted on the camera, whatever the list being paged through holds.
+    assert body["sighting"] == {
+        "by": "kind", "name": "Bird", "count": 2, "unusual": False, "plain": False}
 
 
 def test_a_path_is_required(server):

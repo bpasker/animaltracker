@@ -36,7 +36,7 @@ import { store, markClipDeleting } from '../core/store.js';
 import {
   clockTime, longDate, dayKey, dayLabel, fileSize, durationClock, speciesClass,
   isUnclassified, pct, confidenceSegments, joinMeta, filmClass, parseServerTime,
-  plural, timeAgo
+  plural, timeAgo, cameraLabel, grouped
 } from '../core/format.js';
 
 /* Poll cadence while a reanalyze job is in flight. Slow enough that a 75-day
@@ -55,7 +55,7 @@ var LOG_ROWS = 200;               /* a long clip's sidecar has thousands of entr
    These are the archive's own URL keys (recordings.js archiveQuery), so Back
    can hand them straight back; loadNeighbors() translates them for the API. */
 var FILTER_KEYS = ['cameras', 'camera', 'location', 'species', 'from', 'to', 'q', 'sort',
-                   'dogs', 'view', 'year', 'month', 'date'];
+                   'kind', 'unusual', 'hide', 'dogs', 'view', 'year', 'month', 'date'];
 
 var S = null;
 
@@ -134,23 +134,6 @@ function cameraName(id) {
     if (list[i].id === id) return list[i].name || list[i].id;
   }
   return id || 'unknown camera';
-}
-
-/** The camera as the page names it: two cameras are both "Front Door", and
-    one of those names carries its location. */
-function cameraLabel(id) {
-  var list = store.get('cameras') || [];
-  var mine = null;
-  var shared = 0;
-  for (var i = 0; i < list.length; i++) {
-    if (list[i].id === id) mine = list[i];
-  }
-  if (!mine) return cameraName(id);
-  var name = mine.name || mine.id;
-  for (var j = 0; j < list.length; j++) {
-    if ((list[j].name || list[j].id) === name) shared += 1;
-  }
-  return shared > 1 && mine.location ? name + ' · ' + mine.location : name;
 }
 
 /** "59 s", "2 min 5 s": a length, where "2:05" would read as a time of day. */
@@ -374,7 +357,7 @@ function sightingSubtitle() {
   var said = day ? dayLabel(day) : null;
   var d = duration();
   return joinMeta(
-    cameraLabel(clip.camera),
+    cameraLabel(clip.camera, store.get('cameras')),
     said ? (said.relative || said.full) : '',
     d ? spokenDuration(d) : ''
   );
@@ -530,7 +513,7 @@ function neighborsQuery(query) {
   var q = {};
   var cameras = query.cameras || query.camera;
   if (cameras) q.camera = cameras;
-  ['location', 'species', 'from', 'to', 'q', 'sort', 'dogs'].forEach(function (k) {
+  ['location', 'species', 'from', 'to', 'q', 'sort', 'kind', 'unusual', 'hide', 'dogs'].forEach(function (k) {
     if (query[k]) q[k] = query[k];
   });
   if (query.date && !q.from && !q.to) { q.from = query.date; q.to = query.date; }
@@ -545,7 +528,8 @@ function loadNeighbors() {
       prev: n.prev || null,
       next: n.next || null,
       index: typeof n.index === 'number' ? n.index : null,
-      total: num(n.total, 0)
+      total: num(n.total, 0),
+      sighting: n.sighting || null
     };
     if (S.neighbors.index === null && S.els.live) {
       S.els.live.textContent =
@@ -566,8 +550,27 @@ function loadNeighbors() {
   });
 }
 
+/** How rare this animal is on this camera, as a way to the others like it:
+    "One of 5 Cat clips from Front Door, Asker". */
+function paintSighting() {
+  var line = S.els.sighting;
+  var flag = S.els.unusual;
+  if (!line || !flag || !S.clip) return;
+  var n = S.neighbors && S.neighbors.sighting;
+  line.hidden = !n || !!n.plain;
+  flag.hidden = !n || !n.unusual;
+  if (line.hidden) return;
+  var where = cameraLabel(S.clip.camera, store.get('cameras'));
+  line.textContent = n.count === 1 ? 'The only ' + n.name + ' clip from ' + where
+    : 'One of ' + grouped(n.count) + ' ' + n.name + ' clips from ' + where;
+  var q = { cameras: S.clip.camera };
+  q[n.by === 'species' ? 'species' : 'kind'] = n.name;
+  line.setAttribute('href', router.href('/recordings', q));
+}
+
 function paintNeighbors() {
   var n = S.neighbors;
+  paintSighting();
   var prev = S.els.prevBtn;
   var next = S.els.nextBtn;
   if (prev) {
@@ -1193,6 +1196,8 @@ function buildSummary() {
     h('span'),
     h('span.badge__conf'));
   var seen = h('span.clipsum__seen');
+  var unusual = h('span.clipsum__unusual', { hidden: true }, 'Unusual here');
+  var sighting = h('a.clipsum__more', { href: '#', hidden: true });
   var status = h('p.t-sm', {
     role: 'status', 'aria-live': 'polite',
     style: { margin: '0', color: 'var(--c-text-2)' }
@@ -1200,10 +1205,12 @@ function buildSummary() {
   var meters = h('div.clipsum__job');
   S.els.spBadge = badge;
   S.els.spSeen = seen;
+  S.els.unusual = unusual;
+  S.els.sighting = sighting;
   S.els.spStatus = status;
   S.els.spJob = meters;
   return h('section.clipsum.stack.stack--tight', { 'aria-label': 'What was seen' },
-    h('div.clipsum__line', badge, seen), meters, status);
+    h('div.clipsum__line', badge, unusual, seen), sighting, meters, status);
 }
 
 function paintSummary() {

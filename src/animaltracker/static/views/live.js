@@ -2140,6 +2140,8 @@ function applyLayout() {
   });
   S.operator.hidden = !operated;
   S.wall.classList.toggle('camwall--operator', operated && desktopFocus);
+  /* Without a PTZ panel the other cameras stand beside the picture. */
+  S.wall.classList.toggle('camwall--beside', desktopFocus && !operated && rows.length > 1);
 
   if (desktopFocus) {
     var others = rows.filter(function (c) { return c.id !== S.primary; });

@@ -848,6 +848,79 @@ def taxon_display_name(taxon: str) -> str:
     return name if name.lower().endswith("family") else f"{name} family"
 
 
+# What the archive calls a taxon that ``get_common_name`` only knows by a
+# broader group's name. Not in SPECIES_MAP, because the names there are also
+# what a typed name matches, and an ignore list that matches deletes the clip.
+_ARCHIVE_NAMES: Dict[str, str] = {
+    "mammalia_carnivora_canidae_canis": "Dog or coyote",
+    "mammalia_carnivora_canidae_vulpes": "Fox",
+    "mammalia_carnivora_canidae_urocyon": "Gray Fox",
+    "mammalia_rodentia_sciuridae_tamiasciurus": "Red Squirrel",
+}
+
+
+def archive_name(species: str) -> str:
+    """The name a clip carries in the archive: ``get_common_name``, except
+    where that would hide what was seen. A pheasant-like bird was only "Bird"
+    and a pig only "Mammal", among a dozen clips that really were no more
+    than that."""
+    label = "_".join((species or "").lower().replace("-", "_").split())
+    if label in _ARCHIVE_NAMES:
+        return _ARCHIVE_NAMES[label]
+    name = get_common_name(species)
+    if label in SPECIES_MAP or label in _common_names() or species_rank(label) < FAMILY_RANK:
+        return name
+    family = family_label(label)
+    class_, _, below = family.partition("_")
+    if f"{_MAP_CLASSES.get(class_, class_)}_{below}" in SPECIES_MAP:
+        return name
+    return _FAMILY_NAMES.get(species_lineage(family)[-1], name)
+
+
+# --- Kinds: how the archive sorts its clips for someone browsing them --------
+
+UNIDENTIFIED_KIND = "Not identified"
+
+# Genera whose animals share an everyday name of their own, not their family's.
+_KIND_OF_GENUS = {"tamias": "Chipmunk", "neotamias": "Chipmunk", "vulpes": "Fox", "urocyon": "Fox"}
+_KIND_OF_FAMILY = {"bovidae": "Cattle/Goat/Sheep"}
+
+
+def animal_kind(species: str) -> str:
+    """The kind of animal a clip is filed under: "Deer", "Bird", "Coyote".
+
+    One entry for each animal a person would tell apart, however far down the
+    analysis got: "Deer" is the family and the White-tailed Deer, "Raccoon"
+    both "Raccoon Family" and "Raccoon". A mammal whose own name says it is
+    something else is its own kind, so a coyote is not filed under the dogs
+    nor a groundhog under the squirrels. Birds are one kind, and so is every
+    other class. ``UNIDENTIFIED_KIND`` when the label stops above the family.
+    """
+    lineage = species_lineage(species)
+    if not lineage:
+        return UNIDENTIFIED_KIND
+    if lineage[0] != "mammalia":
+        name = get_common_name(lineage[0])
+        return "Person" if name == "Human" else name
+    if species_rank(species) < FAMILY_RANK:
+        return UNIDENTIFIED_KIND
+    if names_a_dog(species):
+        return "Dog"
+    if len(lineage) > FAMILY_RANK and lineage[FAMILY_RANK] in _KIND_OF_GENUS:
+        return _KIND_OF_GENUS[lineage[FAMILY_RANK]]
+    own = archive_name(species)
+    family = _KIND_OF_FAMILY.get(lineage[FAMILY_RANK - 1]) or archive_name(family_label(species))
+    if family.endswith(" Family"):
+        family = family[:-len(" Family")]
+    if lineage[FAMILY_RANK - 1] == "canidae":
+        return own              # a wild canid, or a genus left undecided: never "Dog"
+    if species_rank(species) == FAMILY_RANK or own == family:
+        return family
+    if any(species_matches(species, " ".join(words)) for words in _name_alternatives(family)):
+        return family
+    return own
+
+
 def format_species_display(species: str, include_scientific: bool = False) -> str:
     """Format a species name for display.
     

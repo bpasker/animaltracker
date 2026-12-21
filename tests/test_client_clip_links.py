@@ -35,8 +35,8 @@ def test_every_clip_link_carries_the_archive_s_place():
 
 def test_the_clip_page_keeps_every_key_the_archive_writes():
     written = keys_written_by("archiveQuery", RECORDINGS)
-    assert written == {"cameras", "location", "species", "from", "to", "q", "sort", "dogs",
-                       "view", "year", "month", "date"}
+    assert written == {"cameras", "location", "species", "from", "to", "q", "sort", "kind", "unusual",
+                       "hide", "view", "year", "month", "date"}
     kept = set(re.findall(r"'([a-z]+)'", re.search(r"var FILTER_KEYS = \[(.*?)\];", DETAIL, re.S).group(1)))
     assert written <= kept
 
@@ -44,5 +44,5 @@ def test_the_clip_page_keeps_every_key_the_archive_writes():
 def test_the_neighbour_lookup_speaks_the_list_api_s_dialect():
     body = re.search(r"function neighborsQuery\(.*?\n}\n", DETAIL, re.S).group(0)
     assert "query.cameras || query.camera" in body and "q.camera = cameras" in body
-    for key in ("location", "species", "from", "to", "q", "sort", "dogs"):
+    for key in ("location", "species", "from", "to", "q", "sort", "kind", "unusual", "hide", "dogs"):
         assert f"'{key}'" in body

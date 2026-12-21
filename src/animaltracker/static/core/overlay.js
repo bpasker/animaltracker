@@ -483,7 +483,7 @@ export function menu(anchor, items, opts) {
     (function (it) {
       var btn = h('button.menu__item', {
         type: 'button',
-        role: it.checked === undefined ? 'menuitem' : 'menuitemradio',
+        role: it.checked === undefined ? 'menuitem' : (it.keep ? 'menuitemcheckbox' : 'menuitemradio'),
         tabIndex: -1,
         'class': it.danger ? 'menu__item--danger' : null,
         'aria-checked': it.checked === undefined ? null : (it.checked ? 'true' : 'false'),
@@ -491,10 +491,21 @@ export function menu(anchor, items, opts) {
         'aria-disabled': it.disabled ? 'true' : null
       });
       if (it.icon) btn.appendChild(icon(it.icon, { size: 'sm' }));
+      if (it.keep) btn.appendChild(h('span.menu__box', { 'aria-hidden': 'true' }, icon('check', { size: 'sm' })));
       btn.appendChild(h('span', { text: it.label }));
       if (it.hint) btn.appendChild(h('span.menu__hint', { text: it.hint }));
       btn.addEventListener('click', function () {
         if (it.disabled) return;
+        if (it.keep) {
+          /* A list of things to switch on and off: it stays up for the next
+             one. The page may shorten under it, which scrolls it; that is
+             not the person scrolling away. */
+          it.checked = !it.checked;
+          btn.setAttribute('aria-checked', it.checked ? 'true' : 'false');
+          settling = Date.now() + 800;
+          if (it.onSelect) it.onSelect();
+          return;
+        }
         close();
         if (it.onSelect) it.onSelect();
       });
@@ -504,6 +515,7 @@ export function menu(anchor, items, opts) {
   }
 
   var closed = false;
+  var settling = 0;
   var offs = [];
   function close() {
     if (closed) return;
@@ -567,7 +579,7 @@ export function menu(anchor, items, opts) {
     offs.push(on(window, 'scroll', function (ev) {
       /* Capturing, so this also hears the menu's own list scrolling: a long
          one closed the moment it was scrolled, its end out of reach. */
-      if (el.contains(ev.target)) return;
+      if (el.contains(ev.target) || Date.now() < settling) return;
       close();
     }, true));
     offs.push(on(window, 'resize', close));

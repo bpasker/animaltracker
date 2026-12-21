@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import itertools
 import os
+from datetime import datetime
 
 import pytest
 
@@ -70,12 +71,12 @@ def test_it_shows_the_five_newest_clips_newest_first(server):
     ]
 
 
-def test_the_time_is_a_formatted_clock_string(server):
+def test_the_time_is_a_full_time_the_page_can_word(server):
     write_clip(server, "cam1", "2026-09-19", "1789000000_bird.mp4", 1789000000)
 
     stamp = recent(server)[0]["time"]
 
-    assert len(stamp) == 8 and stamp.count(":") == 2
+    assert datetime.fromisoformat(stamp).timestamp() == 1789000000
 
 
 def test_an_empty_archive_gives_an_empty_panel_not_an_error(server):

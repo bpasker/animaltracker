@@ -4,6 +4,7 @@
    WHAT LIVES IN THE URL (and nowhere else)
      view=grid|month   cameras=cam1,cam2   species=Deer,Raccoon
      location=Asker,Otteson                (every camera configured there)
+     kind=Cat          unusual=1           hide=Dog,Squirrel
      from=YYYY-MM-DD   to=YYYY-MM-DD       date=YYYY-MM-DD
      year=2026         month=9             q=text   sort=newest
      density=compact
@@ -30,7 +31,7 @@ import { store, readLocal, writeLocal } from '../core/store.js';
 import { toast } from '../core/toast.js';
 import { sheet, dialog, menu } from '../core/overlay.js';
 import {
-  clockTime, dayLabel, longDate, monthLabel, timeAgo, mb, plural,
+  clockTime, dayLabel, longDate, monthLabel, timeAgo, mb, plural, grouped,
   speciesClass, filmClass, joinMeta, dateFromKey, keyFromDate,
   confidenceSegments, isUnclassified, DAY_NAMES_SHORT
 } from '../core/format.js';
@@ -46,13 +47,14 @@ var UNDO_MS = 6000;
 var LONG_PRESS_MS = 500;
 var REFRESH_MS = 60000;
 var DESKTOP = '(min-width: 1024px)';
+var UNUSUAL = '*unusual';      /* its tile among the animals; no kind is called that */
 
 var SORTS = [
-  { value: 'newest', label: 'Newest first' },
-  { value: 'oldest', label: 'Oldest first' },
-  { value: 'species', label: 'Species A–Z' },
-  { value: 'camera', label: 'Camera' },
-  { value: 'largest', label: 'Largest first' }
+  { value: 'newest', label: 'Newest first', brief: 'Newest' },
+  { value: 'oldest', label: 'Oldest first', brief: 'Oldest' },
+  { value: 'species', label: 'Species A–Z', brief: 'Species' },
+  { value: 'camera', label: 'Camera', brief: 'Camera' },
+  { value: 'largest', label: 'Largest first', brief: 'Largest' }
 ];
 
 var RANGES = [
@@ -84,22 +86,29 @@ function sameList(a, b) {
   return true;
 }
 
-/* "Hide dogs" is a standing choice, kept on this device: clearing the
-   filters leaves it as it is, and a link that does not say opens the archive
-   the way it was left. ?dogs=hide in a URL wins. */
+/* The animals left out of Recordings are a standing choice, kept on this
+   device: clearing the filters leaves it as it is, and a link that does not
+   say opens the archive the way it was left. ?hide= in a URL wins. A device
+   that had "Hide dogs" on (2026-12-21) still hides them. */
+var HIDE_KEY = 'at:hideAnimals';
 var DOGS_KEY = 'at:hideDogs';
-function dogsPref() { return readLocal(DOGS_KEY, false) === true ? 'hide' : ''; }
+function hidePref() {
+  var list = readLocal(HIDE_KEY, null);
+  if (Array.isArray(list)) return list.filter(function (k) { return typeof k === 'string' && !!k; });
+  return readLocal(DOGS_KEY, false) === true ? ['Dog'] : [];
+}
 
 /* A filter set is always built through these two, so a new key cannot be
    left out of one of the many places that clear or narrow the filters. */
 function emptyFilters(sort) {
-  return { cameras: [], locations: [], species: [], from: '', to: '', q: '', sort: sort || 'newest',
-    dogs: dogsPref() };
+  return { cameras: [], locations: [], species: [], kinds: [], unusual: false,
+    from: '', to: '', q: '', sort: sort || 'newest', hide: hidePref() };
 }
 
 function withFilters(f, patch) {
   var next = { cameras: f.cameras, locations: f.locations, species: f.species,
-    from: f.from, to: f.to, q: f.q, sort: f.sort, dogs: f.dogs || '' };
+    kinds: f.kinds || [], unusual: !!f.unusual,
+    from: f.from, to: f.to, q: f.q, sort: f.sort, hide: f.hide || [] };
   for (var k in patch) if (Object.prototype.hasOwnProperty.call(patch, k)) next[k] = patch[k];
   return next;
 }
@@ -128,10 +137,18 @@ function camMeta(id) {
   return { name: id, location: '' };
 }
 
-/** "Front Door (Otteson2)" — the name, with the id when the two differ. */
+/** A camera by its name, and its place when another camera shares the name:
+    "Back Yard", but "Front Door, Asker" beside "Front Door, Otteson". */
 function camText(id) {
   var m = camMeta(id);
-  return m.name === id ? id : m.name + ' (' + id + ')';
+  var ids = {};
+  (S ? [S.universe.cameras, S.facets.cameras] : []).concat([store.get('cameras') || []])
+    .forEach(function (list) {
+      (list || []).forEach(function (e) {
+        if ((e.name || '') === m.name) ids[e.value !== undefined ? e.value : e.id] = true;
+      });
+    });
+  return Object.keys(ids).length > 1 ? m.name + ', ' + (m.location || id) : m.name;
 }
 
 /** Where a camera scope points, as the species note says it: "at Otteson",
@@ -216,7 +233,9 @@ function archiveQuery() {
   if (f.to) out.to = f.to;
   if (f.q) out.q = f.q;
   if (f.sort && f.sort !== 'newest') out.sort = f.sort;
-  if (f.dogs) out.dogs = f.dogs;
+  if (f.kinds.length) out.kind = f.kinds.join(',');
+  if (f.unusual) out.unusual = '1';
+  if (f.hide.length) out.hide = f.hide.join(',');
   if (S.view === 'month') {
     out.view = 'month';
     out.year = S.year;
@@ -230,9 +249,10 @@ function clipHref(path) {
   return router.href('/clips/' + api.encodePath(path), archiveQuery());
 }
 
-/** "White-tailed Deer, 6:42 PM · cam1" — the accessible name of a card. */
+/** "White-tailed Deer, 6:42 PM, Back Yard" — the accessible name of a card. */
 function clipLabel(clip) {
-  return joinMeta(clip.species || 'Unclassified', clockTime(clip.time), clip.camera);
+  return [clip.species || 'Unclassified', clockTime(clip.time), clip.camera ? camText(clip.camera) : '']
+    .filter(function (part) { return !!part; }).join(', ') + (clip.unusual ? ', unusual' : '');
 }
 
 /** The frame that shows what the card says: the server's pick, else the first
@@ -260,6 +280,8 @@ function normaliseDayClip(raw, date) {
     species: raw.species,
     raw_species: raw.raw_species,
     species_group: raw.species_group || null,
+    kind: raw.kind || null,
+    unusual: !!raw.unusual,
     date: date,
     time: date + 'T' + (raw.time || '00:00:00'),
     size_mb: raw.size_mb,
@@ -270,26 +292,31 @@ function normaliseDayClip(raw, date) {
   };
 }
 
-/** Filters other than "Hide dogs": the ones the sheet sets and Clear clears. */
+/** Filters other than the hidden animals: the ones Clear clears. */
 function chosenFilters(f) {
-  return !!(f.cameras.length || f.locations.length || f.species.length || f.from || f.to || f.q);
+  return !!(f.cameras.length || f.locations.length || f.species.length || f.kinds.length ||
+    f.unusual || f.from || f.to || f.q);
 }
 
-/** Anything that narrows the archive, the dogs included. */
+/** Anything that narrows the archive, the hidden animals included. */
 function filtersActive(f) {
-  return chosenFilters(f) || !!f.dogs;
+  return chosenFilters(f) || !!f.hide.length;
 }
 
 /** What an empty grid, month or day says about why: "You are filtered to
-    Deer from Otteson. Dogs are hidden." */
+    Deer from Otteson. Dog and Squirrel clips are hidden." */
 function filterSentence(f) {
   var said = describeFilters(f);
+  var hidden = f.hide.length < 2 ? f.hide.join('')
+    : f.hide.slice(0, -1).join(', ') + ' and ' + f.hide[f.hide.length - 1];
   return (said ? 'You are filtered to ' + said + '.' : '') +
-    (f.dogs ? (said ? ' ' : '') + 'Dogs are hidden.' : '');
+    (hidden ? (said ? ' ' : '') + hidden + ' clips are hidden.' : '');
 }
 
 function describeFilters(f) {
   var parts = [];
+  if (f.unusual) parts.push('unusual animals');
+  if (f.kinds.length) parts.push(f.kinds.join(', '));
   if (f.q) parts.push('matching “' + f.q + '”');
   if (f.species.length) parts.push(f.species.join(', '));
   /* A location and a camera picked singly are one scope, hence "or". */
@@ -339,16 +366,18 @@ function readState(ctx) {
       to: to,
       q: q.q || '',
       sort: sort,
-      dogs: q.dogs === 'hide' ? 'hide' : dogsPref()
+      kinds: splitList(q.kind),
+      unusual: q.unusual === '1' || q.unusual === 'true',
+      hide: q.hide !== undefined ? splitList(q.hide) : (q.dogs === 'hide' ? ['Dog'] : hidePref())
     }
   };
 }
 
 function sameFilters(a, b) {
   return sameList(a.cameras, b.cameras) && sameList(a.locations, b.locations) &&
-    sameList(a.species, b.species) &&
-    a.from === b.from && a.to === b.to && a.q === b.q && a.sort === b.sort &&
-    (a.dogs || '') === (b.dogs || '');
+    sameList(a.species, b.species) && sameList(a.kinds, b.kinds) &&
+    sameList(a.hide, b.hide) && a.unusual === b.unusual &&
+    a.from === b.from && a.to === b.to && a.q === b.q && a.sort === b.sort;
 }
 
 function apiQuery(f, extra) {
@@ -359,7 +388,9 @@ function apiQuery(f, extra) {
   if (f.from) query.from = f.from;
   if (f.to) query.to = f.to;
   if (f.q) query.q = f.q;
-  if (f.dogs) query.dogs = f.dogs;
+  if (f.kinds.length) query.kind = f.kinds.join(',');
+  if (f.unusual) query.unusual = '1';
+  if (f.hide.length) query.hide = f.hide.join(',');
   if (extra) for (var k in extra) if (Object.prototype.hasOwnProperty.call(extra, k)) query[k] = extra[k];
   return query;
 }
@@ -374,7 +405,10 @@ function applyFilters(next, opts) {
     to: next.to || null,
     q: next.q || null,
     sort: next.sort === 'newest' ? null : next.sort,
-    dogs: next.dogs ? 'hide' : null
+    kind: next.kinds.length ? next.kinds.join(',') : null,
+    unusual: next.unusual ? '1' : null,
+    hide: next.hide.length ? next.hide.join(',') : null,
+    dogs: null                    /* links made before `hide` */
   };
   /* In the grid the day lives in from/to, so ?date= would fight it. In the
      month view ?date= is the open day panel and survives a filter change. */
@@ -479,21 +513,21 @@ function buildCard(clip) {
     tabIndex: -1,
     'aria-label': 'Play ' + clipLabel(clip) + ' without leaving the archive'
   }, icon('play', { size: 'sm' }));
-  media.appendChild(h('span.frame__tr', { style: { zIndex: '6' } }, play));
-
+  /* In the corner under the animal: the crops are centred on it, and the
+     button used to sit on its head. */
+  media.appendChild(h('span.frame__br.clip__play', play));
   media.appendChild(h('span.frame__bl', h('span.mpill', { text: clockTime(clip.time) })));
-  if (clip.size_mb !== undefined && clip.size_mb !== null) {
-    media.appendChild(h('span.frame__br', h('span.mpill', { text: mb(clip.size_mb) })));
-  }
+  var flag = h('span.frame__tl.clip__flag', h('span.mpill.mpill--accent', 'Unusual'));
+  flag.hidden = !clip.unusual || S.filters.unusual;   /* there, every card would say it */
+  media.appendChild(flag);
 
   var title = h('h3.clip__title', h('span.sp-dot'),
     h('span', { text: clip.species || 'Unclassified' }));
   if (isUnclassified(clip.species)) art.classList.add('clip--unclassified');
 
   var sub = h('div.clip__sub',
-    h('span.clip__when', { text: timeAgo(clip.time) }),
-    h('span.clip__sep', '·'),
-    h('span.clip__cam', { text: clip.camera || 'unknown camera' }));
+    h('span.clip__when', { text: clipNote(clip) }),
+    h('span.clip__cam', { text: clip.camera ? camText(clip.camera) : 'Unknown camera' }));
   if (clip.confidence !== undefined && clip.confidence !== null) {
     sub.appendChild(h('span.meter.clip__conf', {
       'role': 'img',
@@ -510,11 +544,23 @@ function buildCard(clip) {
   li.appendChild(art);
 
   li._parts = { link: link, check: check, checkLabel: checkLabel, art: art, play: play,
-    media: media, img: null, pill: null, src: null,
+    media: media, img: null, pill: null, src: null, flag: flag,
     title: title.lastChild, dot: title.firstChild,
     when: sub.querySelector('.clip__when'), cam: sub.querySelector('.clip__cam') };
   paintFrame(li, clip);
   return li;
+}
+
+/** Beside the camera under the name: the date, where the heading does not
+    say it, or how big the clip is when that is the order asked for. Under a
+    day's heading nothing: the day is above and the time is on the picture. */
+function clipNote(clip) {
+  if (S.filters.sort === 'largest' && typeof clip.size_mb === 'number') return mb(clip.size_mb);
+  var day = dateFromKey(clip.date);
+  if (!day) return timeAgo(clip.time);
+  if (grouping() === 'day') return '';
+  return DAY_NAMES_SHORT[day.getDay()] + ' ' + day.getDate() + ' ' +
+    monthLabel(day.getFullYear(), day.getMonth() + 1).slice(0, 3);
 }
 
 /** Put the key frame, or the reason there is none, into the media box.
@@ -587,8 +633,9 @@ function updateCard(li, clip) {
   p.checkLabel.textContent = 'Select ' + label;
   if (p.link.textContent !== label) p.link.textContent = label;
   paintFrame(li, clip);
-  if (p.when) p.when.textContent = timeAgo(clip.time);
-  if (p.cam) p.cam.textContent = clip.camera || 'unknown camera';
+  p.flag.hidden = !clip.unusual || S.filters.unusual;
+  if (p.when) p.when.textContent = clipNote(clip);
+  if (p.cam) p.cam.textContent = clip.camera ? camText(clip.camera) : 'Unknown camera';
   var selected = S.selected.has(clip.path);
   p.art.classList.toggle('clip--selected', selected);
   p.check.checked = selected;
@@ -668,12 +715,12 @@ function gridEmpty() {
   }
 
   var actions = [];
-  if (f.dogs) {
-    actions.push({ label: 'Show dogs', variant: 'primary', onClick: function () { setHideDogs(false); } });
+  if (f.hide.length) {
+    actions.push({ label: 'Show hidden animals', variant: 'primary', onClick: function () { setHidden([]); } });
   }
   if (chosenFilters(f)) {
     actions.push({
-      label: 'Clear filters', variant: f.dogs ? 'secondary' : 'primary',
+      label: 'Clear filters', variant: f.hide.length ? 'secondary' : 'primary',
       onClick: function () { applyFilters(emptyFilters(f.sort)); }
     });
   }
@@ -699,7 +746,7 @@ function gridEmpty() {
   return emptyState({
     icon: 'filter',
     title: 'No clip matches these filters',
-    body: filterSentence(f) + ' The archive holds ' + plural(S.archiveTotal, 'clip') + ' in total.',
+    body: filterSentence(f) + ' The archive holds ' + grouped(S.archiveTotal) + ' clips in total.',
     cause: staleCause(f) || undefined,
     actions: actions
   });
@@ -730,25 +777,62 @@ function visibleClips() {
   return unmasked(S.clips);
 }
 
-function groupByDay(clips) {
+/** What the clips are listed under. By day, as they were recorded; by the
+    thing they are sorted on when that is not the time; and by month when the
+    filters leave a clip here and a clip there. Fifty unusual animals over
+    two months were forty headings with one card each, a screen apiece on a
+    phone. */
+function grouping() {
+  var sort = S.filters.sort;
+  if (sort === 'species' || sort === 'camera') return sort;
+  if (sort === 'largest') return 'none';
+  return S.byMonth ? 'month' : 'day';
+}
+
+/** Decided once for a set of filters, on its first page: a list that changed
+    its headings while it was being scrolled would lose the reader's place. */
+function isSparse(clips) {
+  if (!chosenFilters(S.filters)) return false;
+  var days = {};
+  clips.forEach(function (c) { days[c.date] = true; });
+  var n = Object.keys(days).length;
+  return n > 3 && clips.length / n < 3;
+}
+
+function groupClips(clips) {
+  var by = grouping();
   var groups = [];
   var index = {};
   for (var i = 0; i < clips.length; i++) {
     var c = clips[i];
     var key = c.date || 'undated';
+    if (by === 'month' && /^\d{4}-\d{2}/.test(key)) key = key.slice(0, 7);
+    else if (by === 'species') key = c.species || 'Unclassified';
+    else if (by === 'camera') key = c.camera || 'unknown';
+    else if (by === 'none') key = 'all';
     if (index[key] === undefined) {
       index[key] = groups.length;
-      groups.push({ key: key, date: c.date, clips: [] });
+      groups.push({ key: by === 'day' ? key : by + ':' + key, by: by, date: c.date, first: c, clips: [] });
     }
     groups[index[key]].clips.push(c);
   }
   return groups;
 }
 
+function groupHeading(g) {
+  if (g.by === 'species') return { title: g.first.species || 'Unclassified', when: '' };
+  if (g.by === 'camera') return { title: camText(g.first.camera), when: '' };
+  if (g.by === 'month' && /^\d{4}-\d{2}/.test(g.date || '')) {
+    return { title: monthLabel(Number(g.date.slice(0, 4)), Number(g.date.slice(5, 7))), when: '' };
+  }
+  var label = dayLabel(g.date);
+  return { title: label.relative || label.full, when: label.relative ? label.full : '' };
+}
+
 function renderGrid() {
   var host = S.els.groups;
   var clips = visibleClips();
-  var groups = groupByDay(clips);
+  var groups = groupClips(clips);
 
   if (S.loading && !clips.length) {
     groups = [{ key: '__skel__', skeleton: SKEL_FIRST, clips: [] }];
@@ -799,16 +883,16 @@ function renderGrid() {
         p.list.setAttribute('aria-hidden', 'true');
         return;
       }
-      p.head.hidden = false;
+      p.head.hidden = g.by === 'none';
       p.list.removeAttribute('aria-hidden');
-      var label = dayLabel(g.date);
-      p.title.textContent = label.relative || label.full;
-      p.when.textContent = label.relative ? label.full : '';
+      var label = groupHeading(g);
+      p.title.textContent = label.title;
+      p.when.textContent = label.when;
       p.count.textContent = plural(g.clips.length, 'clip');
       var collapsed = S.collapsed.has(g.key);
       section.classList.toggle('daygroup--collapsed', collapsed);
       p.toggle.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
-      p.toggle.setAttribute('aria-label', (collapsed ? 'Expand ' : 'Collapse ') + label.full);
+      p.toggle.setAttribute('aria-label', (collapsed ? 'Expand ' : 'Collapse ') + (label.when || label.title));
       p.list.className = 'clipgrid' +
         (S.density === 'compact' ? ' clipgrid--compact' : '') +
         (S.selectMode ? ' clipgrid--select' : '');
@@ -849,21 +933,19 @@ function renderCount() {
   var shown = visibleClips().length;
   /* The server still counts a clip whose delete, from its own page, is in
      its Undo window; this view's own deletes are taken off S.total already. */
-  var total = S.total - S.clips.filter(function (c) { return deletedElsewhere(c.path); }).length;
-  var text = S.loading && !shown ? 'Loading the archive…'
-    : plural(total, 'clip') + (total > shown ? ' · ' + shown + ' loaded' : '');
+  var going = S.clips.filter(function (c) { return deletedElsewhere(c.path); }).length;
+  var total = S.total - going;
+  var whole = S.archiveTotal - going;
+  var some = filtersActive(S.filters) && total < whole;
+  var text = S.loading && !shown ? 'Loading…'
+    : grouped(total) + (some ? ' of ' + grouped(whole) : '') +
+      ((some ? whole : total) === 1 ? ' clip' : ' clips');
   S.els.count.textContent = text;
-  renderDogs();
+  renderAnimals();
 
-  /* A family listed beside its own species ("Deer", "White-tailed Deer") is
-     not one more animal. */
-  var speciesCount = (S.universe.species || []).filter(function (f) { return !f.group; }).length;
   store.setChrome({
     title: 'Recordings',
-    subtitle: S.loading && !shown ? 'Loading…' : joinMeta(
-      plural(total, 'clip'),
-      speciesCount ? plural(speciesCount, 'species', 'species') : '',
-      S.total < S.archiveTotal ? 'of ' + S.archiveTotal : ''),
+    subtitle: text,
     actions: S.chromeActions,
     toolbar: null,
     rail: S.els.rail,
@@ -896,9 +978,10 @@ function loadGrid(force) {
     S.clips = data.clips || [];
     S.total = data.total || 0;
     S.archiveTotal = data.archive_total || 0;
-    S.dogClips = typeof data.dog_clips === 'number' ? data.dog_clips : null;
+    takeAnimals(data);
     S.hasMore = !!data.has_more;
     S.offset = S.clips.length;
+    S.byMonth = isSparse(S.clips);
     S.facets = data.facets || emptyFacets();
     renderGrid();
     renderFilterUI();
@@ -1065,6 +1148,7 @@ function refreshGrid(limit) {
            every finished analysis kept the same card (clips are keyed by
            camera and event time), which is exactly when it matters. */
         if (!('analysis' in inc)) cur.analysis = null;
+        if (!('unusual' in inc)) cur.unusual = false;
         Object.assign(cur, inc);
       }
       var complete = !data.has_more;
@@ -1125,7 +1209,7 @@ function refreshGrid(limit) {
          the empty state still offered to clear filters that were hiding
          nothing. */
       S.total = typeof data.total === 'number' ? data.total : S.total;
-      if (typeof data.dog_clips === 'number') S.dogClips = data.dog_clips;
+      takeAnimals(data);
       S.archiveTotal = typeof data.archive_total === 'number'
         ? data.archive_total : S.archiveTotal;
       S.facets = data.facets || S.facets;
@@ -1489,7 +1573,7 @@ function chipButton(spec) {
   if (spec.dotClass) btn.appendChild(h('span.chip__dot', { 'class': spec.dotClass }));
   btn.appendChild(h('span', { text: spec.label }));
   if (spec.count !== undefined && spec.count !== null) {
-    btn.appendChild(h('span.chip__count', { text: String(spec.count) }));
+    btn.appendChild(h('span.chip__count', { text: grouped(spec.count) }));
   }
   on(btn, 'click', spec.onClick);
   return btn;
@@ -1509,6 +1593,21 @@ function facetRows(list, selected) {
   return rows;
 }
 
+/** The species chips by kind of animal, the rarest kind first and each kind's
+    own names together; what could not be told goes last. By count alone the
+    one Blue Jay was the last of thirty chips. */
+function rarestFirst(list) {
+  var place = {};
+  S.animals.forEach(function (a, i) { place[a.value] = i; });
+  var size = {};
+  (list || []).forEach(function (f) { size[f.kind] = Math.max(size[f.kind] || 0, f.count); });
+  function rank(f) { return place[f.kind] === undefined ? S.animals.length : place[f.kind]; }
+  return (list || []).slice().sort(function (a, b) {
+    return rank(a) - rank(b) || (size[a.kind] || 0) - (size[b.kind] || 0) ||
+      b.count - a.count || a.value.localeCompare(b.value);
+  });
+}
+
 /**
  * mode.live === true  -> every change goes straight to the URL (desktop rail)
  * mode.live === false -> changes mutate a draft; the caller applies on Show
@@ -1523,30 +1622,24 @@ function buildFilterFields(mode) {
   function commit(next, opts) {
     if (mode.live) applyFilters(next, opts || { replace: false });
     else {
-      draft.cameras = next.cameras; draft.locations = next.locations; draft.species = next.species;
-      draft.from = next.from; draft.to = next.to; draft.q = next.q; draft.sort = next.sort;
+      Object.assign(draft, next);
       if (mode.onDraft) mode.onDraft(draft);
       paint();
     }
   }
   function patch(part, opts) {
     var c = current();
-    var next = {
-      cameras: part.cameras || c.cameras.slice(),
-      locations: part.locations || c.locations.slice(),
-      species: part.species || c.species.slice(),
-      from: part.from !== undefined ? part.from : c.from,
-      to: part.to !== undefined ? part.to : c.to,
-      q: part.q !== undefined ? part.q : c.q,
-      sort: part.sort !== undefined ? part.sort : c.sort,
-      dogs: c.dogs || ''
-    };
-    commit(next, opts);
+    commit(withFilters({
+      cameras: c.cameras.slice(), locations: c.locations.slice(), species: c.species.slice(),
+      kinds: c.kinds.slice(), unusual: c.unusual, hide: c.hide.slice(),
+      from: c.from, to: c.to, q: c.q, sort: c.sort
+    }, part), opts);
   }
 
   var wrap = h('div.rail__fields');
 
-  /* --- search --- */
+  /* --- search: in the sheet only. On a desktop the top bar has the field,
+     and the rail drew a second one beside it for the same thing. --- */
   var searchInput = h('input.search__input', {
     type: 'search', autocomplete: 'off', spellcheck: 'false',
     placeholder: 'Species, camera or location',
@@ -1573,7 +1666,7 @@ function buildFilterFields(mode) {
     patch({ q: '' });
     searchInput.focus();
   });
-  wrap.appendChild(h('div.rail__section', h('div.rail__label', 'Search'), searchField));
+  if (!mode.live) wrap.appendChild(h('div.rail__section', h('div.rail__label', 'Search'), searchField));
 
   /* --- when --- */
   var rangeRow = h('div.chip-row.chip-row--wrap', { role: 'group', 'aria-label': 'Quick date ranges' });
@@ -1604,8 +1697,6 @@ function buildFilterFields(mode) {
     h('div.row.row--dates',
       h('label.field', h('span.field__label', 'From'), fromBox),
       h('label.field', h('span.field__label', 'To'), toBox)));
-  wrap.appendChild(whenSection);
-
   /* --- location: every camera, standing under the place it was configured
      with. The location chip is the parent of a tree: it is on when every
      camera there is on, and the URL then names the location itself, so a
@@ -1723,7 +1814,7 @@ function buildFilterFields(mode) {
           p.head.setAttribute('aria-pressed', locState(g, cc));
           p.head.setAttribute('aria-label', g.location + ', every camera there');
           var cnt = p.head.querySelector('.chip__count');
-          if (cnt) cnt.textContent = g.count === null ? '0' : String(g.count);
+          if (cnt) cnt.textContent = g.count === null ? '0' : grouped(g.count);
         } else {
           p.head.hidden = !named;
         }
@@ -1748,10 +1839,14 @@ function buildFilterFields(mode) {
             chip.setAttribute('aria-pressed', on ? 'true' : 'false');
             chip.setAttribute('aria-label', f.name === f.value ? f.value : f.name + ', ' + f.value);
             if (chip._label) chip._label.textContent = f.name;
-            chip._sub.textContent = f.name === f.value ? '' : f.value;
-            chip._sub.hidden = f.name === f.value;
+            /* The id only where the name does not settle it: cameras stand
+               under their place, and the id cut "Jess Dahua Back Yard" to
+               "J…" beside it. */
+            var twins = g.cameras.filter(function (x) { return x.name === f.name; }).length > 1;
+            chip._sub.textContent = twins ? f.value : '';
+            chip._sub.hidden = !twins;
             var cnt = chip.querySelector('.chip__count');
-            if (cnt) cnt.textContent = f.count === null ? '0' : String(f.count);
+            if (cnt) cnt.textContent = f.count === null ? '0' : grouped(f.count);
           }
         });
       }
@@ -1803,27 +1898,7 @@ function buildFilterFields(mode) {
       });
   }
 
-  /* --- sort --- */
-  var sortSel = h('select.select__el', { 'aria-label': 'Sort clips' });
-  SORTS.forEach(function (s) {
-    sortSel.appendChild(h('option', { value: s.value, text: s.label }));
-  });
-  on(sortSel, 'change', function () { patch({ sort: sortSel.value }); });
-  wrap.appendChild(h('div.rail__section',
-    h('div.rail__label', 'Sort'),
-    h('div.select.select--rail', sortSel, h('span.select__chevron', icon('chevron-down', { size: 'sm' })))));
-
-  /* --- reset --- */
-  var reset = h('button.btn.btn--ghost.btn--block', { type: 'button' },
-    h('span.btn__label', 'Reset every filter'));
-  on(reset, 'click', function () {
-    commit(emptyFilters());
-    if (mode.live) return;
-    searchInput.value = ''; fromInput.value = ''; toInput.value = '';
-    paintDates();
-  });
-  var footCount = h('p.rail__foot', { 'aria-live': 'polite' });
-  wrap.appendChild(h('div.rail__section', reset, footCount));
+  wrap.appendChild(whenSection);
 
   function paint() {
     var c = current();
@@ -1833,7 +1908,6 @@ function buildFilterFields(mode) {
     if (document.activeElement !== fromInput) fromInput.value = c.from;
     if (document.activeElement !== toInput) toInput.value = c.to;
     paintDates();
-    sortSel.value = c.sort;
 
     keyedList(rangeRow, RANGES, {
       key: function (r) { return 'r' + r.value; },
@@ -1866,7 +1940,10 @@ function buildFilterFields(mode) {
     spRow.setAttribute('aria-label', place ? 'Species seen ' + place : 'Species');
     spRow.setAttribute('aria-busy', sp.pending ? 'true' : 'false');
 
-    keyedList(spRow, facetRows(sp.list, c.species), {
+    var offered = (sp.list || []).filter(function (f) {
+      return !f.same_as || c.species.indexOf(f.value) >= 0;
+    });
+    keyedList(spRow, facetRows(rarestFirst(offered), c.species), {
       key: function (f) { return 's' + f.value; },
       create: function (f) {
         return chipButton({
@@ -1884,13 +1961,11 @@ function buildFilterFields(mode) {
       update: function (el, f) {
         el.setAttribute('aria-pressed', current().species.indexOf(f.value) >= 0 ? 'true' : 'false');
         var cnt = el.querySelector('.chip__count');
-        if (cnt) cnt.textContent = f.count === null ? '0' : String(f.count);
+        if (cnt) cnt.textContent = f.count === null ? '0' : grouped(f.count);
         var dot = el.querySelector('.chip__dot');
         if (dot) dot.className = 'chip__dot ' + speciesClass(f.value);
       }
     });
-
-    footCount.textContent = S.loading ? 'Counting…' : plural(S.total, 'clip') + ' match';
   }
 
   paint();
@@ -1970,6 +2045,7 @@ function openFilterSheet() {
     },
     onClose: function () {
       if (built) built.destroy();
+      stopCounting();
       /* unmount closes every sheet and the close animation outlives it. */
       if (!S) return;
       var i = S.sheets.indexOf(handle);
@@ -1985,14 +2061,41 @@ function openFilterSheet() {
   var foot = h('div.sheet__foot.sheet__foot--filter', resetBtn, showBtn);
   handle.el.appendChild(foot);
 
-  function updateFoot() { /* the count comes from the live archive, not the draft */ }
+  /* What Show will show, counted for the draft as it stands. */
+  var label = showBtn.querySelector('.btn__label');
+  var asking = null, timer = null;
+  function stopCounting() {
+    if (timer) window.clearTimeout(timer);
+    timer = null;
+    if (asking) asking.abort();
+    asking = null;
+  }
+  function say(total) {
+    label.textContent = total ? 'Show ' + grouped(total) + (total === 1 ? ' clip' : ' clips')
+      : 'No clips match';
+  }
+  function updateFoot() {
+    stopCounting();
+    if (!built) return;
+    /* What is on screen already is counted already. */
+    if (sameFilters(built.draft, S.filters) && !S.loading) { say(S.total); return; }
+    timer = window.setTimeout(function () {
+      if (!alive()) return;
+      var mine = asking = new AbortController();
+      api.recordings(apiQuery(built.draft, { limit: 1, offset: 0 }), { signal: mine.signal })
+        .then(function (data) { if (asking === mine) say(data.total); },
+          function () { if (asking === mine) label.textContent = 'Show clips'; });
+    }, 150);
+  }
+
+  updateFoot();
 
   on(showBtn, 'click', function () {
     if (built) applyFilters(built.draft);
     handle.close(null);
   });
   on(resetBtn, 'click', function () {
-    applyFilters(emptyFilters());
+    applyFilters(emptyFilters(S.filters.sort));
     handle.close(null);
   });
 }
@@ -2123,14 +2226,22 @@ function monthDayIndex() {
   var index = {};
   unmasked(S.monthClips || []).forEach(function (c) {
     var key = c.date;
-    if (!index[key]) index[key] = { count: 0, species: [], thumbs: [] };
+    if (!index[key]) index[key] = { count: 0, unusual: [], thumbs: [] };
     var slot = index[key];
     slot.count++;
-    if (slot.species.indexOf(c.species) < 0) slot.species.push(c.species);
+    if (c.unusual && slot.unusual.indexOf(c.species) < 0) slot.unusual.push(c.species);
+    /* The unusual ones first: a day's four pictures were its first four
+       clips, which are dogs. */
     var t = thumbUrl(c);
-    if (t && slot.thumbs.length < 4) slot.thumbs.push(t);
+    if (t && c.unusual) slot.thumbs.unshift(t);
+    else if (t) slot.thumbs.push(t);
   });
   return index;
+}
+
+function ordinal(n) {
+  var teen = n % 100 >= 11 && n % 100 <= 13;
+  return n + (teen ? 'th' : ({ 1: 'st', 2: 'nd', 3: 'rd' })[n % 10] || 'th');
 }
 
 function renderMonth() {
@@ -2150,33 +2261,30 @@ function renderMonth() {
   S.els.monthBtn.textContent = monthLabel(S.year, S.month);
 
   /* --- summary --- */
-  var total = 0, speciesSet = {}, busiest = null, busiestCount = 0;
-  function tally(key, count, species) {
+  var total = 0, busiest = null, busiestCount = 0, unusualDays = 0;
+  function tally(key, count, unusual) {
     total += count;
-    species.forEach(function (s) { speciesSet[s] = 1; });
+    if ((unusual || []).length) unusualDays++;
     if (count > busiestCount) { busiestCount = count; busiest = key; }
   }
   if (days) {
     for (var n in days) {
       if (!Object.prototype.hasOwnProperty.call(days, n)) continue;
       tally(keyFromDate(new Date(S.year, S.month - 1, parseInt(n, 10))),
-        days[n].count || 0, days[n].species || []);
+        days[n].count || 0, days[n].unusual);
     }
   } else {
     for (var k in index) {
       if (!Object.prototype.hasOwnProperty.call(index, k)) continue;
-      tally(k, index[k].count, index[k].species);
+      tally(k, index[k].count, index[k].unusual);
     }
   }
-  var speciesCount = Object.keys(speciesSet).length;
   S.els.monthStats.textContent = S.monthLoading ? 'Counting this month…'
-    : joinMeta(
-      plural(total, 'clip'),
-      speciesCount ? plural(speciesCount, 'species', 'species') : '',
-      busiest ? 'busiest ' + longDate(busiest).replace(/,.*/, '') + ' ' +
-        dateFromKey(busiest).getDate() + ' (' + busiestCount + ')' : '',
-      filtered ? 'filtered' : '',
-      S.monthTruncated && !days ? 'first ' + S.monthClips.length + ' only' : '');
+    : grouped(total) + (total === 1 ? ' clip' : ' clips') + (filtered ? ' match' : '') +
+      (unusualDays ? ', something unusual on ' + plural(unusualDays, 'day') : '') +
+      (busiest ? '. Busiest: ' + longDate(busiest).replace(/,.*/, '') + ' the ' +
+        ordinal(dateFromKey(busiest).getDate()) + ', ' + plural(busiestCount, 'clip') + '.' : '.') +
+      (S.monthTruncated && !days ? ' Only the first ' + S.monthClips.length + ' are counted.' : '');
 
   /* --- grid --- */
   var first = new Date(S.year, S.month - 1, 1);
@@ -2192,8 +2300,8 @@ function renderMonth() {
     cells.push({
       key: key, day: d, date: key,
       count: days ? (base ? base.count : 0) : (slot ? slot.count : 0),
-      species: base ? (base.species || []) : (slot ? slot.species : []),
-      thumbs: slot ? slot.thumbs : [],
+      unusual: base ? (base.unusual || []) : (slot ? slot.unusual : []),
+      thumbs: slot ? slot.thumbs.slice(0, 4) : [],
       future: key > today,
       loading: S.monthLoading
     });
@@ -2208,7 +2316,7 @@ function renderMonth() {
       },
         h('span.calendar__num', { text: String(c.day) }),
         h('span.calendar__count'),
-        h('span.calendar__dots'),
+        h('span.calendar__unusual'),
         h('span.calendar__strip'));
       return cell;
     },
@@ -2216,7 +2324,7 @@ function renderMonth() {
       if (c.blank) return;
       var num = cell.querySelector('.calendar__num');
       var count = cell.querySelector('.calendar__count');
-      var dots = cell.querySelector('.calendar__dots');
+      var seen = cell.querySelector('.calendar__unusual');
       var strip = cell.querySelector('.calendar__strip');
       num.textContent = String(c.day);
       cell.classList.toggle('calendar__cell--skel', !!c.loading);
@@ -2226,14 +2334,14 @@ function renderMonth() {
       if (c.date === today) cell.setAttribute('aria-current', 'date');
       else cell.removeAttribute('aria-current');
       cell.setAttribute('aria-pressed', S.day.date === c.date ? 'true' : 'false');
+      cell.classList.toggle('calendar__cell--unusual', !!c.unusual.length && !c.loading);
+      seen.textContent = c.loading || !c.unusual.length ? ''
+        : c.unusual[0] + (c.unusual.length > 1 ? ' +' + (c.unusual.length - 1) : '');
       cell.setAttribute('aria-label', longDate(c.date) + ', ' +
-        (c.count ? plural(c.count, 'clip') : 'no clips'));
+        (c.count ? plural(c.count, 'clip') : 'no clips') +
+        (c.unusual.length ? ', unusual: ' + c.unusual.join(', ') : ''));
       cell.tabIndex = (S.monthFocus === c.date) ? 0 : -1;
 
-      keyedList(dots, c.species.slice(0, 3).map(function (sp) { return { sp: sp }; }), {
-        key: function (x) { return x.sp; },
-        create: function (x) { return h('span.sp-dot', { 'class': speciesClass(x.sp) }); }
-      });
       keyedList(strip, c.thumbs.map(function (u, i) { return { u: u, i: i }; }), {
         key: function (x) { return 't' + x.i; },
         create: function (x) {
@@ -2284,7 +2392,7 @@ function renderMonth() {
           chosenFilters(S.filters)
             ? { label: 'Clear filters', variant: 'primary',
                 onClick: function () { applyFilters(emptyFilters(S.filters.sort)); } }
-            : { label: 'Show dogs', variant: 'primary', onClick: function () { setHideDogs(false); } },
+            : { label: 'Show hidden animals', variant: 'primary', onClick: function () { setHidden([]); } },
           { label: 'Previous month', onClick: function () { stepMonth(-1); } }
         ] : [
           { label: 'Previous month', variant: 'primary', onClick: function () { stepMonth(-1); } }
@@ -2364,7 +2472,9 @@ function loadDay(date, quiet) {
      the family's chip finds it, as in /api/recordings. */
   if (f.cameras.length === 1 && !f.locations.length) q.camera = f.cameras[0];
   if (f.species.length === 1) q.species = f.species[0];
-  if (f.dogs) q.dogs = f.dogs;
+  if (f.kinds.length) q.kind = f.kinds.join(',');
+  if (f.unusual) q.unusual = '1';
+  if (f.hide.length) q.hide = f.hide.join(',');
 
   api.day(date, q, { signal: signal }).then(function (data) {
     if (!alive() || S.day.date !== date) return;
@@ -2461,8 +2571,8 @@ function renderDayPanelInto(panel) {
       actions: chosenFilters(S.filters) ? [{
         label: 'Clear filters', variant: 'primary',
         onClick: function () { applyFilters(emptyFilters(S.filters.sort)); }
-      }] : S.filters.dogs ? [{
-        label: 'Show dogs', variant: 'primary', onClick: function () { setHideDogs(false); }
+      }] : S.filters.hide.length ? [{
+        label: 'Show hidden animals', variant: 'primary', onClick: function () { setHidden([]); }
       }] : []
     }));
     return;
@@ -2667,20 +2777,134 @@ function renderChromeActions() {
   renderCount();
 }
 
-/** Remembered on this device, then applied like any filter. */
-function setHideDogs(hide) {
-  writeLocal(DOGS_KEY, !!hide);
-  applyFilters(withFilters(S.filters, { dogs: hide ? 'hide' : '' }));
+/* ============================================================================
+   THE ANIMALS — what has been here, rarest first
+   A picture of every kind of animal among the clips, above the clips
+   themselves. The archive is nine tenths dogs, squirrels, deer and rabbits:
+   sorted by how many there are, the way every list here used to be, the one
+   coyote came last, below the fold of the filter rail.
+   ========================================================================= */
+
+function takeAnimals(data) {
+  if (Array.isArray(data.animals)) S.animals = data.animals;
+  if (data.unusual) S.unusual = data.unusual;
 }
 
-function renderDogs() {
-  var btn = S.els.dogsBtn;
-  if (!btn) return;
-  var n = S.dogClips;
-  btn.setAttribute('aria-pressed', S.filters.dogs ? 'true' : 'false');
-  S.els.dogsCount.textContent = typeof n === 'number' ? String(n) : '';
-  S.els.dogsCount.hidden = typeof n !== 'number';
-  btn.setAttribute('aria-label', 'Hide dogs' + (typeof n === 'number' ? ', ' + plural(n, 'clip') : ''));
+/** Remembered on this device, then applied like any filter. */
+function setHidden(kinds) {
+  writeLocal(HIDE_KEY, kinds);
+  applyFilters(withFilters(S.filters, {
+    hide: kinds,
+    kinds: S.filters.kinds.filter(function (k) { return kinds.indexOf(k) < 0; })
+  }));
+}
+
+function openHideMenu(anchor) {
+  var f = S.filters;
+  var items = [{ group: 'Leave out of Recordings' }];
+  var listed = {};
+  /* The commonest first here: those are the ones anyone wants gone. */
+  S.animals.slice().sort(function (a, b) { return b.count - a.count; }).forEach(function (a) {
+    listed[a.value] = true;
+    items.push(row(a.value, a.count));
+  });
+  f.hide.forEach(function (k) { if (!listed[k]) items.push(row(k, 0)); });
+  if (items.length === 1) items.push({ label: 'Nothing recorded yet', disabled: true });
+  function row(kind, count) {
+    return { label: kind, hint: grouped(count), keep: true, checked: f.hide.indexOf(kind) >= 0,
+      onSelect: function () {
+        if (!alive()) return;
+        var now = S.filters.hide.slice();
+        var at = now.indexOf(kind);
+        if (at >= 0) now.splice(at, 1); else now.push(kind);
+        setHidden(now);
+      } };
+  }
+  menu(anchor, items, { label: 'Animals to leave out', align: 'right' });
+}
+
+/** One animal at a time: a tap on another moves to it, a second tap on the
+    same one goes back to everything. */
+function pickAnimal(value) {
+  var f = S.filters;
+  if (value === UNUSUAL) {
+    applyFilters(withFilters(f, { unusual: !f.unusual, kinds: [], species: [] }));
+    return;
+  }
+  var only = f.kinds.length === 1 && f.kinds[0] === value;
+  applyFilters(withFilters(f, { unusual: false, kinds: only ? [] : [value], species: [] }));
+}
+
+function renderAnimals() {
+  var host = S.els.animals;
+  if (!host) return;
+  var f = S.filters;
+  var tiles = [];
+  if (S.unusual.count || f.unusual) {
+    tiles.push({ value: UNUSUAL, name: 'Unusual', count: S.unusual.count,
+      pictures: S.unusual.thumbnails || [], on: f.unusual });
+  }
+  var listed = {};
+  S.animals.forEach(function (a) {
+    listed[a.value] = true;
+    if (f.hide.indexOf(a.value) >= 0 && f.kinds.indexOf(a.value) < 0) return;
+    tiles.push({ value: a.value, name: a.value, count: a.count,
+      pictures: a.thumbnail ? [a.thumbnail] : [], on: f.kinds.indexOf(a.value) >= 0 });
+  });
+  /* Picked, and not among these clips: its tile stays, or it could not be
+     switched off. */
+  f.kinds.forEach(function (k) {
+    if (!listed[k]) tiles.push({ value: k, name: k, count: 0, pictures: [], on: true });
+  });
+  /* One kind of animal is nothing to choose between. */
+  host.hidden = tiles.length < 2 && !f.kinds.length && !f.unusual;
+
+  keyedList(host, tiles, {
+    key: function (t) { return t.value; },
+    create: function (t) {
+      var btn = h('button.animal', { type: 'button', 'data-animal': t.value });
+      btn._parts = { pic: h('span.animal__pic', { 'aria-hidden': 'true' }),
+        name: h('span.animal__name', { text: t.name }), count: h('span.animal__count') };
+      btn.appendChild(btn._parts.pic);
+      btn.appendChild(btn._parts.name);
+      btn.appendChild(btn._parts.count);
+      var li = h('li.animals__item', { 'class': t.value === UNUSUAL ? 'animals__item--unusual' : null }, btn);
+      li._btn = btn;
+      return li;
+    },
+    update: function (li, t) {
+      var btn = li._btn, p = btn._parts;
+      btn.setAttribute('aria-pressed', t.on ? 'true' : 'false');
+      btn.setAttribute('aria-label', t.name + ', ' + plural(t.count, 'clip'));
+      p.count.textContent = grouped(t.count);
+      p.pic.classList.toggle('animal__pic--four', t.pictures.length > 1);
+      p.pic.classList.toggle('animal__pic--none', !t.pictures.length);
+      keyedList(p.pic, t.pictures.slice(0, 4).map(function (u, i) { return { u: u, i: i }; }), {
+        key: function (x) { return 'p' + x.i; },
+        create: function (x) { return h('img', { src: x.u, alt: '', decoding: 'async' }); },
+        update: function (img, x) { if (img.getAttribute('src') !== x.u) img.setAttribute('src', x.u); }
+      });
+    }
+  });
+
+  /* The picked tile is brought into view once per choice: a link to the dogs
+     opens with their tile far off to the right. */
+  var picked = f.unusual ? UNUSUAL : f.kinds[0] || '';
+  if (picked !== S.animalShown && tiles.length) {
+    S.animalShown = picked;
+    var on_ = host.querySelector('.animal[aria-pressed="true"]');
+    if (on_ && host.scrollWidth > host.clientWidth) {
+      var li = on_.parentNode;
+      host.scrollLeft = li.offsetLeft - (host.clientWidth - li.offsetWidth) / 2;
+    }
+  }
+
+  var n = f.hide.length;
+  clear(S.els.hideBtn).appendChild(h('span.btn__label', 'Hide'));
+  if (n) S.els.hideBtn.appendChild(h('span.btn__count', { text: String(n) }));
+  S.els.hideBtn.appendChild(icon('chevron-down', { size: 'sm', 'class': 'btn__icon' }));
+  S.els.hideBtn.setAttribute('aria-label', n ? 'Hidden animals: ' + f.hide.join(', ') : 'Hide animals');
+  S.els.hideBtn.classList.toggle('btn--on', !!n);
 }
 
 /* ============================================================================
@@ -2693,16 +2917,16 @@ function renderMode() {
   S.els.monthHost.hidden = !isMonth;
   S.els.segGrid.setAttribute('aria-pressed', isMonth ? 'false' : 'true');
   S.els.segMonth.setAttribute('aria-pressed', isMonth ? 'true' : 'false');
-  S.els.densityBtn.hidden = isMonth;
   S.els.sortBtn.hidden = isMonth;
   clear(S.els.sortBtn).appendChild(h('span.btn__label', { text: sortLabel(S.filters.sort) }));
   S.els.sortBtn.appendChild(icon('chevron-down', { size: 'sm', 'class': 'btn__icon' }));
-  S.els.densityBtn.setAttribute('aria-pressed', S.density === 'compact' ? 'true' : 'false');
+  S.els.sortBtn.setAttribute('aria-label', 'Order: ' + sortLabel(S.filters.sort));
+  S.els.count.hidden = isMonth;            /* the month has a count of its own */
 }
 
 function sortLabel(value) {
-  for (var i = 0; i < SORTS.length; i++) if (SORTS[i].value === value) return SORTS[i].label;
-  return 'Newest first';
+  for (var i = 0; i < SORTS.length; i++) if (SORTS[i].value === value) return SORTS[i].brief;
+  return 'Newest';
 }
 
 function openSortMenu(anchor) {
@@ -2712,7 +2936,11 @@ function openSortMenu(anchor) {
       checked: S.filters.sort === s.value,
       onSelect: function () { router.setQuery({ sort: s.value === 'newest' ? null : s.value }); }
     };
-  }), { label: 'Sort clips' });
+  }).concat([
+    { separator: true },
+    { label: 'Smaller cards', keep: true, checked: S.density === 'compact',
+      onSelect: function () { router.setQuery({ density: S.density === 'compact' ? null : 'compact' }); } }
+  ]), { label: 'Order and size' });
 }
 
 /* ============================================================================
@@ -2729,19 +2957,14 @@ function buildShell(root) {
   var seg = h('div.seg', { role: 'group', 'aria-label': 'Archive layout' }, segGrid, segMonth);
 
   var sortBtn = h('button.btn.btn--secondary.btn--sm', { type: 'button', 'aria-haspopup': 'menu' },
-    h('span.btn__label', 'Newest first'));
-  var densityBtn = h('button.icon-btn', {
-    type: 'button', 'aria-pressed': 'false', 'aria-label': 'Toggle compact density'
-  }, icon('list', { size: 'sm' }));
+    h('span.btn__label', 'Newest'));
+  var hideBtn = h('button.btn.btn--secondary.btn--sm', { type: 'button', 'aria-haspopup': 'menu' },
+    h('span.btn__label', 'Hide'));
   var count = h('span.count', { 'aria-live': 'polite' });
-  /* A third of the archive is the household's dogs; one tap leaves the
-     wildlife. Its count is the dog clips among the other filters' matches. */
-  var dogsCount = h('span.chip__count');
-  var dogsBtn = h('button.chip.chip--dogs', { type: 'button', 'aria-pressed': 'false' },
-    h('span', 'Hide dogs'), dogsCount);
+  var toolbar = h('div.row.rec-toolbar', seg, count, h('span.spacer'), sortBtn, hideBtn);
 
-  var toolbar = h('div.row.row--between.row--wrap', seg,
-    h('span.spacer'), sortBtn, densityBtn, dogsBtn, count);
+  var animals = h('ul.animals', { role: 'list', 'aria-label': 'Animals, rarest first' });
+  animals.hidden = true;
 
   var chipRow = h('div.chip-row.chip-row--wrap', { role: 'group', 'aria-label': 'Active filters' });
   chipRow.hidden = true;
@@ -2774,16 +2997,15 @@ function buildShell(root) {
 
   root.appendChild(h('h1.visually-hidden', { tabIndex: -1 }, 'Recordings'));
   root.appendChild(live);
-  root.appendChild(h('div.stack', toolbar, chipRow, gridHost, monthHost));
+  root.appendChild(h('div.stack', toolbar, animals, chipRow, gridHost, monthHost));
 
   S.els.live = live;
   S.els.seg = seg;
   S.els.segGrid = segGrid;
   S.els.segMonth = segMonth;
   S.els.sortBtn = sortBtn;
-  S.els.densityBtn = densityBtn;
-  S.els.dogsBtn = dogsBtn;
-  S.els.dogsCount = dogsCount;
+  S.els.hideBtn = hideBtn;
+  S.els.animals = animals;
   S.els.count = count;
   S.els.chipRow = chipRow;
   S.els.groups = groups;
@@ -2805,10 +3027,10 @@ function wireShell() {
   track(on(els.segGrid, 'click', function () { router.setQuery({ view: null, date: null }); }));
   track(on(els.segMonth, 'click', function () { router.setQuery({ view: 'month' }); }));
   track(on(els.sortBtn, 'click', function () { openSortMenu(els.sortBtn); }));
-  track(on(els.densityBtn, 'click', function () {
-    router.setQuery({ density: S.density === 'compact' ? null : 'compact' });
+  track(on(els.hideBtn, 'click', function () { openHideMenu(els.hideBtn); }));
+  track(delegate(els.animals, 'click', '.animal', function (ev, btn) {
+    pickAnimal(btn.getAttribute('data-animal'));
   }));
-  track(on(els.dogsBtn, 'click', function () { setHideDogs(!S.filters.dogs); }));
   track(on(els.more, 'click', loadMore));
 
   track(on(els.calendar.prev, 'click', function () { stepMonth(-1); }));
@@ -2870,6 +3092,17 @@ function wireShell() {
   track(on(els.groups, 'pointercancel', cancelPress));
   track(on(els.groups, 'pointermove', cancelPress));
   track(on(window, 'scroll', function () { cancelPress(null); }, { passive: true }));
+
+  /* The cards name their cameras from this list, which may land after them. */
+  var named = '';
+  track(store.select('cameras', function (state) {
+    if (!alive()) return;
+    var names = JSON.stringify((state.cameras || []).map(function (c) { return [c.id, c.name, c.location]; }));
+    if (names === named) return;
+    named = names;
+    renderGrid();
+    renderActiveChips();
+  }));
 
   /* A clip deleted from its own page leaves the list now, comes back on
      Undo, and once it is off the disk the counts are fetched again. */
@@ -3034,7 +3267,9 @@ export const view = {
       clips: [],
       total: 0,
       archiveTotal: 0,
-      dogClips: null,     /* the household's dogs among the matches (API dog_clips) */
+      byMonth: false,     /* the matches are thin on the ground: a heading a month */
+      animals: [],        /* every kind among the matches, rarest first (API animals) */
+      unusual: { count: 0, thumbnails: [] },
       offset: 0,
       hasMore: false,
       loading: true,

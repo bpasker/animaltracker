@@ -199,6 +199,24 @@ export function plural(n, one, many) {
   return n + ' ' + word;
 }
 
+/** A camera by its name, and its place when another camera shares the name:
+    "Back Yard", but "Front Door, Asker" beside "Front Door, Otteson". `cams`
+    is the shell's list ({ id, name, location }). */
+export function cameraLabel(id, cams) {
+  var list = cams || [];
+  var mine = null;
+  for (var i = 0; i < list.length; i++) if (list[i].id === id) mine = list[i];
+  if (!mine) return id ? String(id) : 'Unknown camera';
+  var name = mine.name || mine.id;
+  var shared = list.filter(function (c) { return (c.name || c.id) === name; }).length > 1;
+  return shared ? name + ', ' + (mine.location || mine.id) : name;
+}
+
+/** 2148 as "2,148". */
+export function grouped(n) {
+  return String(Math.round(Number(n) || 0)).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+}
+
 /* --- Species colour channel ------------------------------------------------
    The stylesheet ships nine species token trios. Anything outside them lands
    on --unknown, which is italic and differently weighted, not merely a

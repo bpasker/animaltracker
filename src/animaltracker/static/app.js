@@ -239,7 +239,7 @@ function buildShell(root) {
   shell.railViewSlot = h('div.rail__section');
   shell.railFoot = h('div.rail__foot');
   shell.rail = h('aside.rail', { 'aria-label': 'Filters and camera health' },
-    shell.railCams, shell.railViewSlot, shell.railSaved, shell.railFoot);
+    shell.railViewSlot, shell.railSaved, shell.railCams, shell.railFoot);
 
   /* --- main -------------------------------------------------------------- */
   shell.main = h('main.main#main', { tabIndex: -1 });
@@ -499,7 +499,7 @@ function loadSavedViews() {
 function currentFilterQuery() {
   var q = (router.current && router.current.query) || {};
   var out = {};
-  ['cameras', 'location', 'species', 'from', 'to', 'q', 'sort'].forEach(function (k) {
+  ['cameras', 'location', 'kind', 'unusual', 'species', 'hide', 'from', 'to', 'q', 'sort'].forEach(function (k) {
     if (q[k]) out[k] = q[k];
   });
   return out;
@@ -524,7 +524,7 @@ function renderSavedViews(shell) {
 
   if (!views.length) {
     list.appendChild(h('p.savedviews__empty',
-      'Filter the archive, then save the view so the same work queue is one click away.'));
+      'Set some filters and save them here, to come back to in one click.'));
   }
 
   views.forEach(function (v) {
@@ -852,9 +852,16 @@ function boot() {
         clear(shell.railViewSlot).appendChild(c.rail);
       }
       shell.railViewSlot.hidden = false;
+      /* Saved views are filters too, so they stand with the filters. */
+      if (shell.railSaved.nextSibling !== shell.railCams) {
+        shell.rail.insertBefore(shell.railSaved, shell.railCams);
+      }
     } else {
       clear(shell.railViewSlot);
       shell.railViewSlot.hidden = true;
+      if (shell.railCams.nextSibling !== shell.railSaved) {
+        shell.rail.insertBefore(shell.railCams, shell.railSaved);
+      }
     }
 
     /* The selection bar is chrome, not a modal: a child of .shell. */

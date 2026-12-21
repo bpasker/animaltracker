@@ -32,10 +32,26 @@ export class Archive {
     const scoped = !!(q.camera || places.length);
     const inScope = c => !scoped || among(c.camera, q.camera || '-') ||
       places.indexOf((ids[c.camera] || {}).location) >= 0;
+    const kind = c => c.kind || c.species;
+    const hidden = c => q.hide && among(kind(c), q.hide) && !among(kind(c), q.kind || '-');
     const out = this.clips.filter(c => inScope(c) && among(c.species, q.species) &&
+      among(kind(c), q.kind) && !hidden(c) && (!q.unusual || c.unusual) &&
       (!q.from || c.date >= q.from) && (!q.to || c.date <= q.to));
     out.sort((a, b) => (q.sort === 'oldest' ? a.epoch - b.epoch : b.epoch - a.epoch));
     return out;
+  }
+
+  /** The row of animals: every kind the place and dates hold, rarest first. */
+  animals(q) {
+    const asked = Object.assign({}, q, { kind: '', unusual: '', species: '', hide: '' });
+    const kinds = {};
+    this.matching(asked).forEach(c => {
+      const k = c.kind || c.species;
+      (kinds[k] = kinds[k] || { value: k, count: 0, thumbnail: c.thumbnail }).count++;
+    });
+    return { animals: Object.values(kinds).sort((a, b) => a.count - b.count),
+             unusual: { count: this.matching(Object.assign(asked, { unusual: '1', hide: q.hide })).length,
+                        thumbnails: [] } };
   }
 
   list(q) {
@@ -49,7 +65,8 @@ export class Archive {
       if (where) places[where] = (places[where] || 0) + 1;
     });
     const ids = this.cameras;
-    return { clips: all.slice(at, at + limit).map(c => Object.assign({}, c)), total: all.length,
+    return { ...this.animals(q),
+             clips: all.slice(at, at + limit).map(c => Object.assign({}, c)), total: all.length,
              archive_total: this.clips.length, has_more: at + limit < all.length,
              facets: {
                cameras: !ids ? [] : Object.keys(cams).sort().map(value => ({

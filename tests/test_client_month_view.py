@@ -100,8 +100,7 @@ await settle();
 report(Object.assign(out, { filtered: counts(), filteredStats: stats() }));
 """)
     assert r["counts"] == {str(d): 71 if d == 10 else 70 for d in range(1, 11)}
-    assert r["stats"].startswith("701 clips · 3 species")
-    assert "busiest Thursday 10 (71)" in r["stats"]
+    assert r["stats"] == "701 clips. Busiest: Thursday the 10th, 71 clips."
     assert "only" not in r["stats"]
     assert r["filtered"] == {str(d): 70 for d in range(1, 11)}
     assert "700 clips" in r["filteredStats"]

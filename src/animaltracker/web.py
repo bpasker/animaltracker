@@ -8,12 +8,16 @@ import json
 import re
 import numpy as np
 from aiohttp import web
+from collections import Counter, defaultdict
 from typing import Dict, Optional, Tuple, TYPE_CHECKING
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 from urllib.parse import quote, urlsplit
 
-from .species_names import family_label, get_common_name, get_species_icon, names_a_dog, species_rank
+from .species_names import (
+    FAMILY_RANK, UNIDENTIFIED_KIND, animal_kind, archive_name, family_label, get_common_name,
+    get_species_icon, species_rank,
+)
 from .analysis_recovery import has_analysis_sidecar, is_unclassified_clip
 from .people import animals_in_log
 from . import configstore
@@ -81,6 +85,62 @@ def _query_int(raw, default: int, low: int, high: int) -> int:
     except (TypeError, ValueError):
         value = default
     return max(low, min(high, value))
+
+
+MANUAL_KIND = 'Manual clip'
+
+# Kinds that say nothing about which animal it was, or are none: never unusual,
+# however few there are, and last in the archive's row of animals.
+PLAIN_KINDS = frozenset({UNIDENTIFIED_KIND, 'Person', 'Human', 'Vehicle', MANUAL_KIND})
+
+# An animal is unusual on a camera that has recorded it in at most this share
+# of its clips. Per camera, because what is everyday in one yard is news at
+# another door: on 2026-12-21 the back yard had 147 raccoons and the front door
+# one. Below UNUSUAL_MIN_CLIPS there is no telling what is usual yet.
+UNUSUAL_SHARE = 0.02
+UNUSUAL_MIN_CLIPS = 20
+
+
+def clip_kind(clip: dict) -> str:
+    """The kind of animal a clip is filed under (``animal_kind``)."""
+    return clip.get('kind') or animal_kind(clip.get('raw_species') or '')
+
+
+def mark_sightings(clips: list) -> None:
+    """Give every clip its ``kind``, and ``unusual`` to the ones that stand out.
+
+    A clip stands out when its kind is rare on its camera (a raccoon at the
+    front door), or when its species is a rare one of an everyday kind (a red
+    squirrel among the greys); the mark says which, 'kind' or 'species'. The
+    species a kind is most often named for never is: labels only began to carry
+    one in 2026-12, so the first few Eastern Cottontails were rare names for
+    the usual rabbit.
+    """
+    def few(count: int, of: int) -> bool:
+        return of >= UNUSUAL_MIN_CLIPS and count <= max(1, UNUSUAL_SHARE * of)
+
+    totals, kinds, named = Counter(), Counter(), defaultdict(Counter)
+    for clip in clips:
+        raw = clip.get('raw_species') or ''
+        clip['kind'] = MANUAL_KIND if clip.get('date') == 'Manual' else animal_kind(raw)
+        where = (clip['camera'], clip['kind'])
+        totals[clip['camera']] += 1
+        kinds[where] += 1
+        closer = species_rank(raw) > FAMILY_RANK or (
+            species_rank(raw) == FAMILY_RANK and not raw.lower().startswith('mammal'))
+        if closer and clip['species'] != clip['kind']:
+            named[where][clip['species']] += 1
+
+    for clip in clips:
+        where = (clip['camera'], clip['kind'])
+        if clip['kind'] in PLAIN_KINDS:
+            continue
+        names = named[where]
+        count = names.get(clip['species'], 0)
+        if few(kinds[where], totals[clip['camera']]):
+            clip['unusual'] = 'kind'
+        elif count and count < max(names.values()) and few(count, kinds[where]):
+            clip['unusual'] = 'species'
 
 
 def primary_thumbnail(clip: dict):
@@ -1487,6 +1547,7 @@ class WebServer:
 
         # Sort by time descending
         clips.sort(key=_by_time, reverse=True)
+        mark_sightings(clips)
         return clips
 
     def _listed_clips(self, directory):
@@ -1639,8 +1700,8 @@ class WebServer:
                 # Remove trailing legacy index numbers (e.g., "bird_1" -> "bird")
                 raw_species = re.sub(r'_\d+$', '', raw_species)
 
-            species = get_common_name(raw_species)
-            group = get_common_name(family_label(raw_species))
+            species = archive_name(raw_species)
+            group = archive_name(family_label(raw_species))
         else:
             species = group = "Unknown"
 
@@ -1710,7 +1771,7 @@ class WebServer:
             if raw_species:
                 raw_species_list.append(raw_species)
                 # Use the common name mapping
-                common_name = get_common_name(raw_species)
+                common_name = archive_name(raw_species)
                 if common_name and common_name not in species_list:
                     species_list.append(common_name)
         
@@ -1774,6 +1835,7 @@ class WebServer:
                 years_data[year]['months'][month]['days'][day_key] = {
                     'count': 0,
                     'species': set(),
+                    'unusual': set(),
                     'cameras': set(),
                     'first_clip_time': clip_time.strftime('%H:%M'),
                     'last_clip_time': clip_time.strftime('%H:%M'),
@@ -1787,6 +1849,9 @@ class WebServer:
                 if sp and sp != 'Unknown':
                     day_data['species'].add(sp)
             
+            if clip.get('unusual'):
+                day_data['unusual'].add(species)
+
             # Update time range
             clip_time_str = clip_time.strftime('%H:%M')
             if clip_time_str < day_data['first_clip_time']:
@@ -1810,6 +1875,7 @@ class WebServer:
                     result_years[str(year)]['months'][str(month)]['days'][str(day)] = {
                         'count': day_data['count'],
                         'species': sorted(list(day_data['species'])),
+                        **({'unusual': sorted(day_data['unusual'])} if day_data['unusual'] else {}),
                         'cameras': sorted(list(day_data['cameras'])),
                         'first_clip_time': day_data['first_clip_time'],
                         'last_clip_time': day_data['last_clip_time']
@@ -1879,6 +1945,9 @@ class WebServer:
                 'thumbnails': day_thumbs,
                 'thumbnail': primary_thumbnail({'species': clip_species, 'thumbnails': day_thumbs}),
             }
+            clip_data['kind'] = clip_kind(clip)
+            if clip.get('unusual'):
+                clip_data['unusual'] = True
             if group:
                 clip_data['species_group'] = group
             analysis = self._analysis_state(clip['path'], clip.get('unfinished'))
@@ -1988,6 +2057,9 @@ class WebServer:
             'thumbnails': clip.get('thumbnails', []),
             'thumbnail': primary_thumbnail(clip),
         }
+        payload['kind'] = clip_kind(clip)
+        if clip.get('unusual'):
+            payload['unusual'] = True
         if clip.get('species_group'):
             payload['species_group'] = clip['species_group']
         analysis = self._analysis_state(clip['path'], clip.get('unfinished'))
@@ -2005,13 +2077,23 @@ class WebServer:
         camera's configured name and location. A species stands for itself
         and, when it is a family's name, for every species in it ("Deer" finds
         the White-tailed Deer too, see ``_species_group``); free text likewise.
-        ``dogs=hide`` leaves out the household's dogs (``names_a_dog``) and
-        nothing else, whatever the other filters ask for.
+
+        ``kind`` keeps the kinds of animal it lists (``animal_kind``) and
+        ``unusual=1`` the clips ``mark_sightings`` marked. ``hide`` leaves out
+        the kinds it lists, except what ``kind`` or ``species`` asks for by
+        name: a link to the dogs shows them on a device that hides them. A
+        family's name ("Dog/Canid") is not that; it finds the rest of it.
+        ``dogs=hide``, from links made on 2026-12-21, is ``hide=Dog``.
         """
         cameras = {c for c in (query.get('camera') or '').split(',') if c}
-        hide_dogs = query.get('dogs') == 'hide'
+        kinds = {k for k in (query.get('kind') or '').split(',') if k}
+        hidden = {k for k in (query.get('hide') or '').split(',') if k}
+        if query.get('dogs') == 'hide':
+            hidden.add('Dog')
+        unusual = query.get('unusual') in ('1', 'true')
         locations = {loc.strip() for loc in (query.get('location') or '').split(',') if loc.strip()}
         species = {sp for sp in (query.get('species') or '').split(',') if sp}
+        hidden -= kinds
         date_from = query.get('from') or None
         date_to = query.get('to') or None
         text = (query.get('q') or '').strip().lower()
@@ -2026,7 +2108,13 @@ class WebServer:
         for clip in clips:
             if scoped and clip['camera'] not in scope:
                 continue
-            if hide_dogs and names_a_dog(clip.get('raw_species') or ''):
+            if kinds and clip_kind(clip) not in kinds:
+                continue
+            if hidden and clip_kind(clip) in hidden and not (
+                    clip['species'] in species
+                    and species_rank(clip.get('raw_species') or '') > FAMILY_RANK):
+                continue
+            if unusual and not clip.get('unusual'):
                 continue
             if species and clip['species'] not in species and clip.get('species_group') not in species:
                 continue
@@ -2039,7 +2127,8 @@ class WebServer:
                 meta = identity.get(clip['camera']) or {}
                 haystack = (
                     f"{clip['species']} {clip['camera']} {clip['filename']} "
-                    f"{meta.get('name', '')} {meta.get('location', '')} {clip.get('species_group', '')}"
+                    f"{meta.get('name', '')} {meta.get('location', '')} {clip.get('species_group', '')} "
+                    f"{clip_kind(clip)}"
                 ).lower()
                 if text not in haystack:
                     continue
@@ -2130,6 +2219,8 @@ class WebServer:
         locations: Dict[str, int] = {}
         species: Dict[str, int] = {}
         families = set()
+        kind_of: Dict[str, str] = {}
+        members: Dict[str, set] = defaultdict(set)      # family -> closer names under it
         for clip in matched:
             cam = clip['camera']
             cameras[cam] = cameras.get(cam, 0) + 1
@@ -2138,22 +2229,20 @@ class WebServer:
                     species[name] = species.get(name, 0) + 1
             if clip.get('species_group'):
                 families.add(clip['species_group'])
+            kind_of[clip['species']] = clip_kind(clip)
+            if clip.get('species_group'):
+                kind_of.setdefault(clip['species_group'], animal_kind(family_label(clip.get('raw_species') or '')))
+                members[clip['species_group']].add(clip['species'])
             location = (identity.get(cam) or {}).get('location') or ''
             if location:
                 locations[location] = locations.get(location, 0) + 1
-
-        # The household's dogs among the clips the other filters pick, shown
-        # or hidden: the count on the archive's "Hide dogs" switch.
-        with_dogs = (self._filter_clips(clips, {**q, 'dogs': ''})
-                     if q.get('dogs') == 'hide' else matched)
-        dog_clips = sum(1 for clip in with_dogs if names_a_dog(clip.get('raw_species') or ''))
 
         page = matched[offset:offset + limit]
         return web.json_response({
             'clips': [self._clip_to_json(c, identity) for c in page],
             'total': len(matched),
             'archive_total': len(clips),
-            'dog_clips': dog_clips,
+            **self._animals_seen(clips, q),
             'offset': offset,
             'limit': limit,
             'has_more': offset + limit < len(matched),
@@ -2172,12 +2261,50 @@ class WebServer:
                 'species': sorted(
                     # ``group``: a family whose clips also count under a
                     # closer name, so a count of species can leave it out.
-                    ({'value': k, 'count': v, **({'group': True} if k in families else {})}
+                    # ``same_as``: every clip of the family carries the one
+                    # closer name, so its chip would only say it twice.
+                    ({'value': k, 'count': v, 'kind': kind_of.get(k, UNIDENTIFIED_KIND),
+                      **({'group': True} if k in families else {}),
+                      **({'same_as': next(iter(members[k]))}
+                         if len(members[k]) == 1 and v == species[next(iter(members[k]))] else {})}
                      for k, v in species.items()),
                     key=lambda x: (-x['count'], x['value']),
                 ),
             },
         })
+
+    def _animals_seen(self, clips: list, query: dict) -> dict:
+        """The archive's row of animals: every kind among the clips the place,
+        date and text filters pick, rarest first, with its newest picture.
+
+        Counted without the filters the row itself sets, or picking the cat
+        would leave nothing but the cat. The hidden kinds are in it, so the
+        list they are chosen from can show them; the unusual clips' total
+        leaves them out, as the grid does.
+        """
+        asked = {k: v for k, v in query.items()
+                 if k not in ('kind', 'unusual', 'species', 'hide', 'dogs')}
+        kinds: Dict[str, dict] = {}
+        for clip in self._filter_clips(clips, asked):     # newest first
+            seen = kinds.setdefault(clip_kind(clip), {'count': 0, 'thumbnail': None})
+            seen['count'] += 1
+            if seen['thumbnail'] is None:
+                seen['thumbnail'] = primary_thumbnail(clip)
+
+        shown = {k: v for k, v in query.items() if k in ('hide', 'dogs')}
+        unusual = self._filter_clips(clips, {**asked, **shown, 'unusual': '1'})
+        pictures: Dict[str, str] = {}
+        for clip in unusual:
+            url = primary_thumbnail(clip)
+            if url:
+                pictures.setdefault(clip_kind(clip), url)
+        return {
+            'animals': sorted(
+                ({'value': k, **seen, **({'plain': True} if k in PLAIN_KINDS else {})}
+                 for k, seen in kinds.items()),
+                key=lambda a: (a['value'] in PLAIN_KINDS, a['count'], a['value'])),
+            'unusual': {'count': len(unusual), 'thumbnails': list(pictures.values())[:4]},
+        }
 
     async def handle_neighbors_api(self, request):
         """GET /api/recordings/neighbors?path=<clip> — the clips either side of one.
@@ -2190,7 +2317,8 @@ class WebServer:
         path = q.get('path')
         if not path:
             return web.json_response({'error': 'Missing path parameter'}, status=400)
-        matched = self._matching_clips(await self._archive_clips(), q)
+        clips = await self._archive_clips()
+        matched = self._matching_clips(clips, q)
         index = next((i for i, clip in enumerate(matched) if clip['path'] == path), None)
         before = after = None
         if index is not None:
@@ -2199,7 +2327,21 @@ class WebServer:
                 before = self._clip_to_json(matched[index - 1], identity)
             if index + 1 < len(matched):
                 after = self._clip_to_json(matched[index + 1], identity)
-        return web.json_response({'prev': before, 'next': after, 'index': index, 'total': len(matched)})
+        answer = {'prev': before, 'next': after, 'index': index, 'total': len(matched)}
+        clip = next((c for c in clips if c['path'] == path), None)
+        if clip is not None:
+            # What the clip page says about how rare this is on its camera.
+            by = 'species' if clip.get('unusual') == 'species' else 'kind'
+            name = clip['species'] if by == 'species' else clip_kind(clip)
+            answer['sighting'] = {
+                'by': by,
+                'name': name,
+                'count': sum(1 for c in clips if c['camera'] == clip['camera']
+                             and (c['species'] if by == 'species' else clip_kind(c)) == name),
+                'unusual': bool(clip.get('unusual')),
+                'plain': clip_kind(clip) in PLAIN_KINDS,
+            }
+        return web.json_response(answer)
 
     async def handle_clip_api(self, request):
         """GET /api/clip/{path} — detail for one clip, including track timing."""
@@ -2292,8 +2434,8 @@ class WebServer:
         species = request.query.get('species')
 
         clips = await self._archive_clips()
-        if request.query.get('dogs') == 'hide':
-            clips = [c for c in clips if not names_a_dog(c.get('raw_species') or '')]
+        clips = self._filter_clips(clips, {
+            k: v for k, v in request.query.items() if k in ('kind', 'unusual', 'hide', 'dogs')})
         day_data = self._get_clips_for_date(clips, date_str, camera, species)
         
         return web.json_response(day_data)
@@ -3015,7 +3157,7 @@ class WebServer:
                             start_sec = first_frame / video_fps
                             end_sec = last_frame / video_fps
                             
-                            common_name = get_common_name(species_name)
+                            common_name = archive_name(species_name)
                             
                             # Store by track index for new-format thumbnails
                             tracks_by_index[track_idx] = {
@@ -3298,8 +3440,10 @@ class WebServer:
                     recent_clips.append({
                         'path': clip['path'],
                         'species': clip['species'],
-                        'time': clip['time'].strftime('%H:%M:%S'),
+                        'time': clip['time'].isoformat(),
                         'camera': clip['camera'],
+                        'thumbnail': primary_thumbnail(clip),
+                        'unusual': bool(clip.get('unusual')),
                     })
         except Exception as err:  # noqa: BLE001 - telemetry is best effort
             LOGGER.debug("Recent clips unavailable: %s", err)

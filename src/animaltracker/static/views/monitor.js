@@ -41,7 +41,7 @@ import { store } from '../core/store.js';
 import { router } from '../core/router.js';
 import { api } from '../core/api.js';
 import { toast } from '../core/toast.js';
-import { plural, joinMeta, shortAgo } from '../core/format.js';
+import { plural, joinMeta, shortAgo, clockTime, dayKey, dayLabel, cameraLabel } from '../core/format.js';
 
 /* --- Tuning --------------------------------------------------------------- */
 
@@ -675,12 +675,10 @@ export const view = {
           criticalToasts[reading[0]] = null;
         });
 
-      setSubtitle(joinMeta(
-        'cpu ' + fmtPct(sys.cpu_percent) + '%',
-        'mem ' + fmtPct(sys.memory_percent) + '%',
-        'disk ' + fmtPct(sys.disk_percent) + '%',
-        plural((data.cameras || []).length, 'camera', 'cameras')
-      ));
+      /* The gauges are right below; under the title only what needs a look. */
+      var disk = num(sys.disk_percent);
+      setSubtitle(plural((data.cameras || []).length, 'camera', 'cameras') +
+        (disk !== null && disk >= WARN_AT ? ', disk ' + Math.floor(disk) + '% full' : ''));
     }
 
     function renderDetector(data) {
@@ -907,7 +905,8 @@ export const view = {
             status: status, dot: dot, label: label, age: age,
             name: name, sub: sub, meter: meter, meterSr: meterSr,
             buffer: rBuffer.value, event: rEvent.value, tracks: rTracks.value,
-            species: rSpecies.value, conf: rConf.value, viewLog: viewLog
+            species: rSpecies.value, conf: rConf.value, viewLog: viewLog,
+            during: [rSpecies.el, rConf.el]
           };
           return li;
         },
@@ -952,6 +951,9 @@ export const view = {
           p.event.textContent = active
             ? 'recording ' + (Math.round((num(cam.event_duration) || 0) * 10) / 10) + 's'
             : 'idle';
+
+          /* Between events there is no species and no confidence to show. */
+          p.during.forEach(function (el) { el.hidden = !active; });
 
           p.tracks.textContent = String(num(cam.tracks_active) === null ? '--' : cam.tracks_active) +
             (cam.tracking_enabled ? '' : ' (off)');
@@ -1010,13 +1012,14 @@ export const view = {
         key: function (clip, i) { return String(clip.path || i); },
 
         create: function () {
-          var name = h('span.camrow__name', { text: '' });
-          var meta = h('span.camrow__meta', { text: '' });
-          var link = h('a.camrow', { href: '#' },
-            h('span.camrow__dot.camrow__dot--rec', { 'aria-hidden': 'true' }),
-            name, meta);
+          var img = h('img.frame__img', { alt: '', decoding: 'async', hidden: true });
+          var name = h('span.recent__name', { text: '' });
+          var flag = h('span.clipsum__unusual', { hidden: true }, 'Unusual');
+          var meta = h('span.recent__meta', { text: '' });
+          var link = h('a.recent', { href: '#' },
+            h('span.frame.frame--sm.recent__pic', img), h('span.recent__text', h('span.recent__line', name, flag), meta));
           var li = h('li', link);
-          li._parts = { link: link, name: name, meta: meta };
+          li._parts = { link: link, name: name, meta: meta, img: img, flag: flag };
           return li;
         },
 
@@ -1024,11 +1027,21 @@ export const view = {
           var p = li._parts;
           var species = prettySpecies(clip.species);
           p.name.textContent = species;
-          p.meta.textContent = joinMeta(clip.camera, clip.time);
+          var where = cameraLabel(clip.camera, store.get('cameras'));
+          /* The five newest can reach back past midnight. */
+          var day = dayLabel(dayKey(clip.time));
+          var when = (day.relative === 'Today' ? '' : (day.relative || day.full) + ', ') +
+            clockTime(clip.time);
+          p.meta.textContent = when + ', ' + where;
+          p.flag.hidden = !clip.unusual;
+          p.img.hidden = !clip.thumbnail;
+          if (clip.thumbnail && p.img.getAttribute('src') !== clip.thumbnail) {
+            p.img.setAttribute('src', clip.thumbnail);
+          }
           p.link.setAttribute('href',
             router.href('/clips/' + api.encodePath(String(clip.path || ''))));
           p.link.setAttribute('aria-label',
-            species + ' on ' + (clip.camera || 'camera') + ' at ' + (clip.time || ''));
+            species + ' on ' + where + ' at ' + when);
         }
       });
     }

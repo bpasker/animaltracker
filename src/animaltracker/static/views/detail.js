@@ -36,7 +36,7 @@ import { store, markClipDeleting } from '../core/store.js';
 import {
   clockTime, longDate, dayKey, dayLabel, fileSize, durationClock, speciesClass,
   isUnclassified, pct, confidenceSegments, joinMeta, filmClass, parseServerTime,
-  plural, timeAgo, cameraLabel, grouped
+  plural, timeAgo, cameraLabel, grouped, clipName, firstSighting
 } from '../core/format.js';
 
 /* Poll cadence while a reanalyze job is in flight. Slow enough that a 75-day
@@ -75,6 +75,8 @@ function freshState() {
     fps: 15,
     activeTrack: -1,
     dragging: false,
+    atStart: true,      /* nothing played or sought yet: see leaveStart() */
+    jumpTo: null,       /* where to go once the video's header is read */
     logOpen: false,
     neighbors: null,        /* { prev, next, index, total } */
     job: null,              /* { started, startedAt, lines[], done, adopted } */
@@ -273,6 +275,7 @@ function buildTracks(clip, logData) {
       index: num(th.track_index, i),
       trackId: th.track_id === undefined ? null : th.track_id,
       species: th.species || (clip && clip.species) || 'Unknown',
+      name: th.pet || th.species || (clip && clip.species) || 'Unknown',
       url: th.url || (th.path ? api.thumbUrl(th.path) : ''),
       path: th.path || '',
       confidence: num(th.confidence, null),
@@ -347,7 +350,7 @@ function sightingTitle() {
   var clip = S.clip;
   if (!clip) return 'Clip';
   var time = clockTime(clip.time);
-  return (clip.species || 'Unclassified') + (time ? ', ' + time : '');
+  return clipName(clip) + (time ? ', ' + time : '');
 }
 
 function sightingSubtitle() {
@@ -576,13 +579,13 @@ function paintNeighbors() {
   if (prev) {
     prev.disabled = !(n && n.prev);
     prev.setAttribute('aria-label', n && n.prev
-      ? 'Previous clip: ' + (n.prev.species || 'Unclassified') + ', ' + clockTime(n.prev.time)
+      ? 'Previous clip: ' + clipName(n.prev) + ', ' + clockTime(n.prev.time)
       : 'Previous clip in this result set');
   }
   if (next) {
     next.disabled = !(n && n.next);
     next.setAttribute('aria-label', n && n.next
-      ? 'Next clip: ' + (n.next.species || 'Unclassified') + ', ' + clockTime(n.next.time)
+      ? 'Next clip: ' + clipName(n.next) + ', ' + clockTime(n.next.time)
       : 'Next clip in this result set');
   }
   if (S.els.position) {
@@ -618,7 +621,7 @@ function buildPlayer() {
     preload: 'metadata',
     controls: false,
     tabIndex: -1,
-    'aria-label': 'Recording of ' + (clip ? clip.species : 'a clip') + ' on ' + cameraName(clip && clip.camera)
+    'aria-label': 'Recording of ' + (clip ? clipName(clip) : 'a clip') + ' on ' + cameraName(clip && clip.camera)
   });
   video.playsInline = true;
   video.setAttribute('playsinline', '');
@@ -712,6 +715,7 @@ function wirePlayer() {
 
   keep(on(v, 'loadedmetadata', function () {
     if (isFinite(v.duration) && v.duration > 0) S.duration = v.duration;
+    if (S.jumpTo !== null) jumpVideo(S.jumpTo);
     paintScrub();
     paintLanes();
     paintMetadata();
@@ -723,6 +727,7 @@ function wirePlayer() {
   }));
   keep(on(v, 'progress', paintBuffered));
   keep(on(v, 'play', function () {
+    leaveStart();       /* played by a media key, not by our button */
     player.classList.add('player--playing');
     S.els.playBtn.setAttribute('aria-label', 'Pause');
     hideNotice();
@@ -819,7 +824,31 @@ function duration() {
 
 function currentTime() {
   var v = S.els.video;
+  if (S.atStart && !(v && v.currentTime)) return firstSighting(S.tracks);
+  if (S.jumpTo !== null) return S.jumpTo;
   return v && isFinite(v.currentTime) ? v.currentTime : 0;
+}
+
+/* Until something is played or sought, the clip stands at the animal: a
+   recording opens with ten seconds from before the sighting, and Play used to
+   show an empty yard for that long. The scrubber's knob says so, and the lead
+   is one drag away. The video itself is not moved before Play, because a seek
+   takes the poster down. */
+function leaveStart() {
+  if (!S.atStart) return;
+  var at = currentTime();
+  S.atStart = false;
+  jumpVideo(at);
+}
+
+/* A video that has not read its header yet (an iPhone saving data loads
+   nothing before Play) is moved as soon as it has. */
+function jumpVideo(t) {
+  var v = S.els.video;
+  if (!v) return;
+  S.jumpTo = isFinite(v.duration) ? null : t;
+  if (S.jumpTo !== null) return;
+  try { v.currentTime = t; } catch (e) { /* plays from where it is */ }
 }
 
 function frameStep() {
@@ -830,6 +859,8 @@ function togglePlay() {
   var v = S.els.video;
   if (!v) return;
   if (v.paused) {
+    if (v.ended) jumpVideo(firstSighting(S.tracks));      /* a replay starts there too */
+    leaveStart();
     var p = v.play();
     if (p && p.catch) {
       p.catch(function (err) {
@@ -860,12 +891,10 @@ function hideNotice() {
 }
 
 function seekTo(t, quiet) {
-  var v = S.els.video;
   var d = duration();
   var clamped = Math.max(0, Math.min(d || 0, t));
-  if (v) {
-    try { v.currentTime = clamped; } catch (e) { /* seeking before metadata */ }
-  }
+  S.atStart = false;
+  jumpVideo(clamped);
   if (!quiet) hideNotice();
   paintScrub(clamped);
   syncActiveFromTime(clamped);
@@ -999,7 +1028,7 @@ function paintKeystrip() {
         }
         if (img.getAttribute('src') !== tr.url) img.setAttribute('src', tr.url);
         img.alt = 'Key frame for track ' + (tr.trackId === null ? (i + 1) : tr.trackId) +
-          ', ' + tr.species;
+          ', ' + tr.name;
       } else if (img) {
         frame.removeChild(img);
       }
@@ -1007,7 +1036,7 @@ function paintKeystrip() {
       var caption = el.lastElementChild;
       caption.textContent = durationClock(tr.start) +
         (tr.end !== null ? '–' + durationClock(tr.end) : '');
-      el.setAttribute('aria-label', tr.species + ', track ' +
+      el.setAttribute('aria-label', tr.name + ', track ' +
         (tr.trackId === null ? (i + 1) : tr.trackId) + ', starts at ' + durationClock(tr.start) +
         '. Activates to seek the video here; shift+Enter enlarges the frame.');
     }
@@ -1045,7 +1074,7 @@ function paintTrackChips() {
 
       var kids = el.children;
       kids[0].textContent = '#' + (tr.trackId === null ? (i + 1) : tr.trackId);
-      kids[1].textContent = tr.species;
+      kids[1].textContent = tr.name;
       kids[2].textContent = joinMeta(
         durationClock(tr.start) + (tr.end !== null ? '–' + durationClock(tr.end) : ''),
         tr.duration !== null ? tr.duration.toFixed(1) + ' s' : null,
@@ -1068,7 +1097,7 @@ function paintTrackChips() {
       kids[3].hidden = !note;
 
       el.setAttribute('aria-label', 'Seek to track ' +
-        (tr.trackId === null ? (i + 1) : tr.trackId) + ', ' + tr.species +
+        (tr.trackId === null ? (i + 1) : tr.trackId) + ', ' + tr.name +
         ', at ' + durationClock(tr.start));
     }
   });
@@ -1118,11 +1147,11 @@ function openLightbox(startIndex) {
     if (imgEl) {
       imgEl.setAttribute('src', tr.url || '');
       imgEl.alt = 'Key frame for track ' + (tr.trackId === null ? (index + 1) : tr.trackId) +
-        ', ' + tr.species + ', at ' + durationClock(tr.start);
+        ', ' + tr.name + ', at ' + durationClock(tr.start);
     }
     if (capEl) {
       capEl.textContent = joinMeta(
-        tr.species,
+        tr.name,
         'track ' + (tr.trackId === null ? (index + 1) : tr.trackId),
         durationClock(tr.start) + (tr.end !== null ? '–' + durationClock(tr.end) : ''),
         tr.confidence !== null ? pct(tr.confidence) + ' confidence' : null
@@ -1224,9 +1253,10 @@ function paintSummary() {
   badge.className = 'badge badge--lg ' + speciesClass(species) +
     (isUnclassified(species) ? ' badge--unclassified' : '') +
     (best !== null && best < 0.5 ? ' badge--low' : '');
-  badge.children[1].textContent = species;
+  var name = clipName(clip);
+  badge.children[1].textContent = name;
   badge.children[2].textContent = confidenceWord(best);
-  badge.setAttribute('aria-label', species + ', ' + confidenceWord(best).toLowerCase() +
+  badge.setAttribute('aria-label', name + ', ' + confidenceWord(best).toLowerCase() +
     (best === null ? '' : ' (' + pct(best) + ')'));
   badge.title = best === null ? 'No score' : pct(best) + ' confidence';
   var n = S.tracks.length;
@@ -1274,7 +1304,7 @@ function paintSpeciesPanel() {
     },
     update: function (el, tr, key, i) {
       var head = el.firstElementChild;
-      head.children[0].textContent = tr.species +
+      head.children[0].textContent = tr.name +
         ' · track ' + (tr.trackId === null ? (i + 1) : tr.trackId);
       head.children[1].textContent = tr.confidence === null ? 'n/a' : tr.confidence.toFixed(2);
       var meter = el.lastElementChild;
@@ -1282,7 +1312,7 @@ function paintSpeciesPanel() {
       meter.style.setProperty('--n', String(n));
       meter.style.setProperty('--of', '8');
       meter.classList.remove('meter--indeterminate');
-      meter.setAttribute('aria-label', tr.species + ' confidence ' +
+      meter.setAttribute('aria-label', tr.name + ' confidence ' +
         (tr.confidence === null ? 'unavailable' : pct(tr.confidence)));
     }
   });
@@ -1530,7 +1560,7 @@ function startReanalyze(overrides) {
     });
     return;
   }
-  var species = (S.clip && S.clip.species) || 'this clip';
+  var species = S.clip && S.clip.species ? clipName(S.clip) : 'this clip';
   S.job = {
     startedAt: Date.now(),
     startedLabel: clockTime(Date.now() / 1000),
@@ -2010,8 +2040,8 @@ function paintProcessingLog() {
 function confirmDelete() {
   var clip = S.clip;
   if (!clip) return;
-  var species = clip.species || 'Unclassified';
-  var label = species + ' · ' + clockTime(clip.time) + ' · ' + fileSize(clip.size);
+  var name = clipName(clip);
+  var label = name + ' · ' + clockTime(clip.time) + ' · ' + fileSize(clip.size);
   var path = S.path;
   var query = S.query;
   var cancelled = false;
@@ -2028,13 +2058,13 @@ function confirmDelete() {
       onUndo: function () {
         cancelled = true;
         markClipDeleting(path, null);
-        toast.info('Delete cancelled', { detail: species + ' is still on disk.' });
+        toast.info('Delete cancelled', { detail: name + ' is still on disk.' });
       },
       onExpire: function () {
         if (cancelled) return;
         api.deleteClip(path).then(function () {
           markClipDeleting(path, 'gone');
-          toast.success('1 clip removed from disk', { detail: species + ' · ' + fileSize(clip.size) + ' freed' });
+          toast.success('1 clip removed from disk', { detail: name + ' · ' + fileSize(clip.size) + ' freed' });
         }, function (err) {
           markClipDeleting(path, null);
           toast.error('Could not delete 1 clip', {

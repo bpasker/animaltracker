@@ -41,7 +41,7 @@ import { store } from '../core/store.js';
 import { router } from '../core/router.js';
 import { api } from '../core/api.js';
 import { toast } from '../core/toast.js';
-import { plural, joinMeta, shortAgo, clockTime, dayKey, dayLabel, cameraLabel } from '../core/format.js';
+import { plural, joinMeta, shortAgo, clockTime, dayKey, dayLabel, cameraLabel, clipName } from '../core/format.js';
 
 /* --- Tuning --------------------------------------------------------------- */
 
@@ -1025,7 +1025,7 @@ export const view = {
 
         update: function (li, clip) {
           var p = li._parts;
-          var species = prettySpecies(clip.species);
+          var species = clip.pets ? clipName(clip) : prettySpecies(clip.species);
           p.name.textContent = species;
           var where = cameraLabel(clip.camera, store.get('cameras'));
           /* The five newest can reach back past midnight. */

@@ -9,6 +9,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
+from urllib.parse import quote
 
 import requests
 
@@ -351,7 +352,7 @@ class PushoverNotifier:
                 "priority": priority,
                 "sound": sound or "pushover",
             }
-            # Add clickable URL to video if web_base_url is configured
+            # Link to the clip's page if web_base_url is configured
             clip_url = self._build_clip_url(ctx)
             if clip_url:
                 data["url"] = clip_url
@@ -387,7 +388,12 @@ class PushoverNotifier:
         return sent
 
     def _build_clip_url(self, ctx: NotificationContext) -> Optional[str]:
-        """Build a clickable URL to the clip if web_base_url is configured."""
+        """The clip's page in the web app, if web_base_url is configured.
+
+        The page, never the file: a link to ``/clips/<name>.mp4`` opened the
+        bare video in the phone's browser, with no name, no timeline and no
+        way to the next clip.
+        """
         if not ctx.web_base_url or not ctx.storage_root or not ctx.clip_path:
             return None
         
@@ -407,11 +413,10 @@ class PushoverNotifier:
                     clips_idx = parts.index("clips")
                     rel_path = Path(*parts[clips_idx + 1:])
                 else:
-                    rel_path = clip_path.name
+                    rel_path = Path(clip_path.name)
             
-            # Build URL: base_url/clips/relative_path
             base_url = ctx.web_base_url.rstrip("/")
-            return f"{base_url}/clips/{rel_path}"
+            return f"{base_url}/app/clips/{quote(rel_path.as_posix(), safe='/')}"
         except Exception as e:
             LOGGER.warning("Failed to build clip URL: %s", e)
             return None

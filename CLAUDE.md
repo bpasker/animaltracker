@@ -131,7 +131,10 @@ The system uses a two-stage detection approach:
   never as a `[:, :, ::-1]` view, which holds the GIL for 25 ms.
 - `tracker.py` - ByteTrack object tracking with persistent IDs
   `TrackInfo.best_frame` and `species_best_frames` share one copy of the
-  frame; copy it before drawing.
+  frame; copy it before drawing. Which frame a track keeps is its best
+  picture (`key_frames.py`), not its surest sighting: every comparison goes
+  through `TrackInfo._worth`, and a pass that joins tracks hands their
+  pictures over with `adopt_pictures`.
   ByteTrack needs one box to overlap the next, so an animal that covers its
   own length between two sampled frames is never tracked (22% of
   jessDahuaBack's accepted detections, 2026-12). A clip's analysis therefore
@@ -144,6 +147,19 @@ The system uses a two-stage detection approach:
   two different animals in two of three spliced clips. Species that contradict
   each other at the order level are not joined there, and it runs in two
   rounds because a second animal's first box is often a bare "animal".
+- `key_frames.py` - which sighting makes an animal's best picture: the key
+  frame (card thumbnail, alert photo) of every track. Score: confidence cubed
+  x box size x 0.7 per frame edge the box touches x blur, where blur is the
+  box's sharpness at 160 px (`measure`) against the track's own median, and
+  only ever counts against a sighting. Before (2026-12-21) it was the surest
+  sighting, and of an animal seen well nearly every frame reads 0.95-1.00.
+  Sharpness must never count for a picture: branches, a tree trunk or the
+  feeder's pole across a deer, and busy grass behind a blurred rabbit, are
+  the sharpest boxes of their tracks. Lower the confidence power and those
+  win again (tried at 2). The median is only known once the track is whole,
+  so the frame kept while it grew may not be the best: `missing_key_frame`
+  says so and `_find_missing_key_frames` reads it again from the clip. Judge
+  a change on picture sheets of real tracks, old pick beside new.
 - `postprocess.py` - Clip post-analysis, track merging, species finalization
   Frames come through `ClipReader`: OpenCV answers a read it gave up on (30 s
   on a stalled archive) like the end of the file, so frames running out well
@@ -475,6 +491,15 @@ The system uses a two-stage detection approach:
   veil and hatch that mark a frozen frame. In full screen the picture is
   letterboxed, so anything drawn over it must take the `--full-w/--full-h`
   box (app.css "FULL SCREEN") or it lands on the bars.
+  A clip is called by `clipName` (`core/format.js`): the household's dog by its
+  own name (`pets`, from `_pets_named`, which reads the sidecars of the clips
+  being sent and remembers them; the archive scan reads none), anything else by
+  its species. Colour, filters and search still go by the species.
+  Play starts at `firstSighting`, 1.5 s before the first animal: a clip opens
+  with ten seconds of empty yard. The clip page does not seek before Play, as
+  a seek takes the poster down; until then `S.atStart` stands in for the time.
+  `.player__bar` takes no taps itself, only its controls do: on a phone it lies
+  over the play button.
   A clip deleted from its own page is marked in `store.deletingClips`
   (`markClipDeleting`) while its Undo is up; any list of clips leaves those
   out. The shell moves focus to a view's `h1` only when the view mounts or

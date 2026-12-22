@@ -95,6 +95,27 @@ def _unit(looks: Sequence[np.ndarray]) -> np.ndarray:
     return rows / norms
 
 
+# How the post-processor's ``pet_recognized`` entry says whose track it is.
+_RECOGNIZED = re.compile(r"Looks like (.+?): likeness ")
+
+
+def pets_in_log(log: object) -> Dict[int, str]:
+    """The household's dogs a clip's log recognised: ``{track id: name}``.
+
+    Tracks are recognised before they are merged, so an id here may be of a
+    track that is part of another one in the summary.
+    """
+    entries = log.get("log_entries") if isinstance(log, dict) else None
+    found: Dict[int, str] = {}
+    for entry in entries if isinstance(entries, list) else ():
+        if not isinstance(entry, dict) or entry.get("event") != "pet_recognized":
+            continue
+        said = _RECOGNIZED.match(str(entry.get("reason") or ""))
+        if said and isinstance(entry.get("track_id"), int):
+            found[entry["track_id"]] = said.group(1)
+    return found
+
+
 def pets_dir(storage_root: Path, camera_id: str) -> Path:
     return Path(storage_root) / "pets" / camera_id
 

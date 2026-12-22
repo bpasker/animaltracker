@@ -33,7 +33,7 @@ import { sheet, dialog, menu } from '../core/overlay.js';
 import {
   clockTime, dayLabel, longDate, monthLabel, timeAgo, mb, plural, grouped,
   speciesClass, filmClass, joinMeta, dateFromKey, keyFromDate,
-  confidenceSegments, isUnclassified, DAY_NAMES_SHORT
+  confidenceSegments, isUnclassified, clipName, firstSighting, DAY_NAMES_SHORT
 } from '../core/format.js';
 
 /* --- constants ----------------------------------------------------------- */
@@ -251,7 +251,7 @@ function clipHref(path) {
 
 /** "White-tailed Deer, 6:42 PM, Back Yard" — the accessible name of a card. */
 function clipLabel(clip) {
-  return [clip.species || 'Unclassified', clockTime(clip.time), clip.camera ? camText(clip.camera) : '']
+  return [clipName(clip), clockTime(clip.time), clip.camera ? camText(clip.camera) : '']
     .filter(function (part) { return !!part; }).join(', ') + (clip.unusual ? ', unusual' : '');
 }
 
@@ -278,6 +278,7 @@ function normaliseDayClip(raw, date) {
     filename: raw.filename,
     camera: raw.camera,
     species: raw.species,
+    pets: raw.pets || null,
     raw_species: raw.raw_species,
     species_group: raw.species_group || null,
     kind: raw.kind || null,
@@ -522,7 +523,7 @@ function buildCard(clip) {
   media.appendChild(flag);
 
   var title = h('h3.clip__title', h('span.sp-dot'),
-    h('span', { text: clip.species || 'Unclassified' }));
+    h('span', { text: clipName(clip) }));
   if (isUnclassified(clip.species)) art.classList.add('clip--unclassified');
 
   var sub = h('div.clip__sub',
@@ -611,8 +612,8 @@ function updateCard(li, clip) {
   /* Post-processing renames a clip in place; the card follows without being
      rebuilt, so its decoded image and its focus survive. */
   var label = clipLabel(clip);
-  if (p.title.textContent !== (clip.species || 'Unclassified')) {
-    p.title.textContent = clip.species || 'Unclassified';
+  if (p.title.textContent !== clipName(clip)) {
+    p.title.textContent = clipName(clip);
     li.className = 'cliptile ' + speciesClass(clip.species);
     p.art.classList.toggle('clip--unclassified', isUnclassified(clip.species));
   }
@@ -1536,7 +1537,24 @@ function quickPlay(path) {
     notice.textContent = 'This clip would not play. The file may still be being written.';
   });
 
-  var title = joinMeta(clip.species || 'Unclassified', clockTime(clip.time),
+  /* On to the animal, once the server says when it comes: every clip opens
+     with ten seconds from before it. Not if it is in view by then, or the
+     viewer has moved the clip about already. */
+  var moved = false;
+  var start = 0;
+  function skipLead() {
+    if (moved || !isFinite(video.duration) || video.currentTime >= start) return;
+    moved = true;
+    video.currentTime = start;
+  }
+  on(video, 'loadedmetadata', skipLead);
+  on(video, 'seeking', function () { moved = true; });
+  api.clip(clip.path).then(function (detail) {
+    start = firstSighting(detail.thumbnails);
+    skipLead();
+  }).catch(function () { /* it plays from the beginning */ });
+
+  var title = joinMeta(clipName(clip), clockTime(clip.time),
     dayLabel(clip.date).full);
 
   var handle = dialog({

@@ -11,7 +11,7 @@ import logging
 import math
 from collections import defaultdict
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -22,7 +22,9 @@ try:
 except ImportError:
     SUPERVISION_AVAILABLE = False
 
+from . import key_frames
 from .detector import Detection
+from .key_frames import Picture
 from .species_names import (
     FAMILY_RANK, family_label, labels_under, pick_species_by_lineage, species_lineage, species_rank,
 )
@@ -42,6 +44,17 @@ class TrackClassification:
     taxonomy: Optional[str] = None
     bbox: Optional[List[float]] = None
     frame_idx: int = 0
+    # How the box looked (``key_frames.measure``); None when its frame was
+    # not seen, as on the live tracker.
+    picture: Optional[Picture] = None
+
+
+class HeldFrame(NamedTuple):
+    """A frame kept as a track's key frame, and the sighting it shows."""
+    frame: Optional[np.ndarray]
+    confidence: float
+    bbox: Optional[List[float]]
+    picture: Optional[Picture] = None
 
 
 @dataclass
@@ -51,11 +64,14 @@ class TrackInfo:
     classifications: List[TrackClassification] = field(default_factory=list)
     first_seen_frame: int = 0
     last_seen_frame: int = 0
+    # The best picture of it (``key_frames``), whatever it was named there...
     best_frame: Optional[np.ndarray] = None
     best_confidence: float = 0.0
     best_bbox: Optional[List[float]] = None
-    # Store best frame per species for better key frame selection after merging
-    species_best_frames: Dict[str, Tuple[np.ndarray, float, List[float]]] = field(default_factory=dict)
+    best_picture: Optional[Picture] = None
+    # ...and the best of each name, from which the key frame is taken once
+    # the track has its name (``get_best_frame_for_species``).
+    species_best_frames: Dict[str, HeldFrame] = field(default_factory=dict)
     # Whether it was recognised as one of the household's pets (pets.py);
     # None when there was nothing to compare.
     is_pet: Optional[bool] = None
@@ -70,35 +86,91 @@ class TrackInfo:
         taxonomy: Optional[str],
         bbox: Optional[List[float]],
         frame_idx: int,
-        frame: Optional[np.ndarray] = None
+        frame: Optional[np.ndarray] = None,
+        picture: Optional[Picture] = None,
     ) -> None:
-        """Add a classification to this track."""
+        """Add a classification to this track.
+
+        ``picture`` is how its box looks, measured from ``frame`` if not given.
+        """
+        if picture is None and frame is not None:
+            picture = key_frames.measure(frame, bbox)
         self.classifications.append(TrackClassification(
             species=species,
             confidence=confidence,
             taxonomy=taxonomy,
             bbox=bbox,
             frame_idx=frame_idx,
+            picture=picture,
         ))
         self.last_seen_frame = frame_idx
-        
-        best_overall = confidence > self.best_confidence
-        best_of_species = (species not in self.species_best_frames
-                           or confidence > self.species_best_frames[species][1])
+
+        held = self.species_best_frames.get(species)
+        # Without a measured picture anywhere (the live tracker keeps no
+        # frames) this is confidence alone, and the median is not needed.
+        typical = (self._typical_detail()
+                   if picture is not None or self.best_picture is not None
+                   or (held is not None and held.picture is not None) else 0.0)
+        worth = self._worth(confidence, picture, typical)
+        best_overall = self.best_bbox is None or worth > self._worth(
+            self.best_confidence, self.best_picture, typical)
+        best_of_species = held is None or worth > self._worth(held.confidence, held.picture, typical)
         # One copy for both records below: at 2688x1512 a frame is 12 MB, and
         # nearly every new best is both. Readers must copy before they draw.
         kept = frame.copy() if frame is not None and (best_overall or best_of_species) else None
 
-        # Keep the best frame overall (highest confidence)
         if best_overall:
             self.best_confidence = confidence
             self.best_bbox = bbox
+            self.best_picture = picture
             if kept is not None:
                 self.best_frame = kept
-        
-        # Also track best frame per species (for key frame extraction)
+
         if kept is not None and best_of_species:
-            self.species_best_frames[species] = (kept, confidence, bbox)
+            self.species_best_frames[species] = HeldFrame(kept, confidence, bbox, picture)
+
+    def _typical_detail(self) -> float:
+        """The median detail of this animal's pictures (``key_frames``)."""
+        return key_frames.typical_detail([c.picture for c in self.classifications])
+
+    @staticmethod
+    def _worth(confidence: float, picture: Optional[Picture], typical: float) -> Tuple[float, float]:
+        """How good a picture of this animal a sighting makes, as a sort key.
+
+        Sightings whose pictures were not measured, or are worth the same, go
+        by confidence, which is all the key frame used to go by.
+        """
+        return key_frames.score(confidence, picture, typical), confidence
+
+    def picture_ranking(self) -> Callable[[TrackClassification], Tuple[float, float]]:
+        """A sort key for this track's sightings, best picture last."""
+        typical = self._typical_detail()
+        return lambda c: self._worth(c.confidence, c.picture, typical)
+
+    def _best_held(self, species: Sequence[str]) -> Optional[HeldFrame]:
+        """The best picture held of any of these names."""
+        typical = self._typical_detail()
+        return max((self.species_best_frames[s] for s in species),
+                   key=lambda held: self._worth(held.confidence, held.picture, typical), default=None)
+
+    def adopt_pictures(self, other: "TrackInfo") -> None:
+        """Keep the better of this track's pictures and ``other``'s, whose
+        sightings it has just taken over: per name, and overall."""
+        typical = self._typical_detail()
+
+        def worth(held: HeldFrame) -> Tuple[float, float]:
+            return self._worth(held.confidence, held.picture, typical)
+
+        if other.best_frame is not None and (
+                self.best_frame is None
+                or self._worth(other.best_confidence, other.best_picture, typical)
+                > self._worth(self.best_confidence, self.best_picture, typical)):
+            self.best_frame, self.best_confidence = other.best_frame, other.best_confidence
+            self.best_bbox, self.best_picture = other.best_bbox, other.best_picture
+        for sp, held in other.species_best_frames.items():
+            mine = self.species_best_frames.get(sp)
+            if mine is None or (held.frame is not None and (mine.frame is None or worth(held) > worth(mine))):
+                self.species_best_frames[sp] = held
     
     def get_best_species(self) -> Tuple[str, float, Optional[str]]:
         """Determine the best species based on accumulated classifications.
@@ -163,7 +235,7 @@ class TrackInfo:
         )
     
     def get_best_frame(self) -> Optional[Tuple[np.ndarray, float, List[float]]]:
-        """Get the best frame for this track (highest confidence detection).
+        """Get the best frame for this track (the best picture, ``key_frames``).
         
         Returns:
             (frame, confidence, bbox) tuple or None if no frame stored
@@ -176,8 +248,8 @@ class TrackInfo:
         """Get the best frame for a specific species in this track.
         
         After track merging, we may want the best frame specifically for the
-        selected species (e.g., bovidae), not the overall highest confidence
-        frame (which might be a generic "animal" detection).
+        selected species (e.g., bovidae), not the overall best picture (which
+        might be a generic "animal" detection).
         
         Args:
             target_species: The species name to find the best frame for
@@ -187,9 +259,9 @@ class TrackInfo:
         """
         # Check species_best_frames first (preferred). A family's frames
         # include those that named one of its species.
-        matching = labels_under(target_species, self.species_best_frames)
-        if matching:
-            return max((self.species_best_frames[s] for s in matching), key=lambda best: best[1])
+        best = self._best_held(labels_under(target_species, self.species_best_frames))
+        if best is not None:
+            return best.frame, best.confidence, best.bbox
         
         # Fall back to overall best frame if species not found
         if self.best_frame is not None:
@@ -207,19 +279,28 @@ class TrackInfo:
         if not species:
             return None
         named = set(labels_under(species, {c.species for c in self.classifications}))
+        typical = self._typical_detail()
         best = max((c for c in self.classifications if c.bbox and c.species in named),
-                   key=lambda c: c.confidence, default=None)
-        held = max((self.species_best_frames[s][1]
-                    for s in labels_under(species, self.species_best_frames)), default=-1.0)
-        return best if best is not None and best.confidence > held else None
+                   key=lambda c: self._worth(c.confidence, c.picture, typical), default=None)
+        if best is None:
+            return None
+        held = self._best_held(labels_under(species, self.species_best_frames))
+        if held is not None and self._worth(best.confidence, best.picture, typical) <= self._worth(
+                held.confidence, held.picture, typical):
+            return None
+        return best
 
     def hold_frame(self, sighting: TrackClassification, frame: np.ndarray) -> None:
         """Keep ``frame`` as the key frame of one of this track's sightings."""
-        self.species_best_frames[sighting.species] = (frame, sighting.confidence, sighting.bbox)
-        if self.best_frame is None or sighting.confidence > self.best_confidence:
+        self.species_best_frames[sighting.species] = HeldFrame(
+            frame, sighting.confidence, sighting.bbox, sighting.picture)
+        typical = self._typical_detail()
+        if self.best_frame is None or self._worth(sighting.confidence, sighting.picture, typical) > self._worth(
+                self.best_confidence, self.best_picture, typical):
             self.best_frame = frame
             self.best_confidence = sighting.confidence
             self.best_bbox = sighting.bbox
+            self.best_picture = sighting.picture
 
     def take_out(self, gone: Callable[[TrackClassification], bool]) -> None:
         """Forget the sightings ``gone`` says are not this animal's, and their
@@ -232,17 +313,17 @@ class TrackInfo:
         self.last_seen_frame = max(c.frame_idx for c in self.classifications)
         boxes = {tuple(c.bbox) for c in self.classifications if c.bbox}
         self.species_best_frames = {species: held for species, held in self.species_best_frames.items()
-                                    if held[2] and tuple(held[2]) in boxes}
+                                    if held.bbox and tuple(held.bbox) in boxes}
         if not self.best_bbox or tuple(self.best_bbox) not in boxes:
-            self.best_frame, self.best_confidence, self.best_bbox = max(
-                self.species_best_frames.values(), key=lambda held: held[1], default=(None, 0.0, None))
+            best = self._best_held(list(self.species_best_frames)) or HeldFrame(None, 0.0, None)
+            self.best_frame, self.best_confidence, self.best_bbox, self.best_picture = best
 
     def rename(self, species: str) -> None:
         """Every sighting becomes one of ``species``, its best frames included."""
         for c in self.classifications:
             c.species, c.taxonomy = species, None
-        if self.species_best_frames:
-            best = max(self.species_best_frames.values(), key=lambda held: held[1])
+        best = self._best_held(list(self.species_best_frames))
+        if best is not None:
             self.species_best_frames = {species: best}
 
     def _calculate_specificity(self, species: str) -> int:
@@ -479,6 +560,7 @@ class ObjectTracker:
                 TrackClassification(
                     species=det.species, confidence=det.confidence, taxonomy=det.taxonomy,
                     bbox=det.bbox, frame_idx=actual_frame_idx,
+                    picture=key_frames.measure(frame, det.bbox),
                 )
                 for j, det in enumerate(detections) if j not in used_indices
             )
@@ -722,22 +804,7 @@ class ObjectTracker:
                     primary.first_seen_frame = min(primary.first_seen_frame, other.first_seen_frame)
                     primary.last_seen_frame = max(primary.last_seen_frame, other.last_seen_frame)
                     
-                    # Update best frame if other's is better OR if primary has no frame
-                    if other.best_frame is not None:
-                        if primary.best_frame is None or other.best_confidence > primary.best_confidence:
-                            primary.best_confidence = other.best_confidence
-                            primary.best_bbox = other.best_bbox
-                            primary.best_frame = other.best_frame
-                    
-                    # Merge species_best_frames (keep best confidence per species, or copy if missing)
-                    for sp, frame_data in other.species_best_frames.items():
-                        if sp not in primary.species_best_frames:
-                            primary.species_best_frames[sp] = frame_data
-                        elif frame_data[0] is not None:  # frame_data = (frame, confidence, bbox)
-                            existing = primary.species_best_frames[sp]
-                            # Copy if primary has no frame for this species, or if other has better confidence
-                            if existing[0] is None or frame_data[1] > existing[1]:
-                                primary.species_best_frames[sp] = frame_data
+                    primary.adopt_pictures(other)
                     
                     tracks_to_remove.add(other_id)
                     merged_count += 1
@@ -883,22 +950,7 @@ class ObjectTracker:
                 specific_info.last_seen_frame = max(specific_info.last_seen_frame, 
                                                     generic_info.last_seen_frame)
                 
-                # Update best frame if generic's is better OR if specific has no frame
-                if generic_info.best_frame is not None:
-                    if specific_info.best_frame is None or generic_info.best_confidence > specific_info.best_confidence:
-                        specific_info.best_confidence = generic_info.best_confidence
-                        specific_info.best_bbox = generic_info.best_bbox
-                        specific_info.best_frame = generic_info.best_frame
-                
-                # Merge species_best_frames (keep best confidence per species, or copy if missing)
-                for sp, frame_data in generic_info.species_best_frames.items():
-                    if sp not in specific_info.species_best_frames:
-                        specific_info.species_best_frames[sp] = frame_data
-                    elif frame_data[0] is not None:  # frame_data = (frame, confidence, bbox)
-                        existing = specific_info.species_best_frames[sp]
-                        # Copy if specific has no frame for this species, or if generic has better confidence
-                        if existing[0] is None or frame_data[1] > existing[1]:
-                            specific_info.species_best_frames[sp] = frame_data
+                specific_info.adopt_pictures(generic_info)
                 
                 tracks_to_remove.add(generic['track_id'])
                 merged_count += 1
@@ -985,21 +1037,7 @@ class ObjectTracker:
             primary_info.last_seen_frame = max(primary_info.last_seen_frame, 
                                                other_info.last_seen_frame)
             
-            # Update best frame if other's is better OR if primary has no frame
-            if other_info.best_frame is not None:
-                if primary_info.best_frame is None or other_info.best_confidence > primary_info.best_confidence:
-                    primary_info.best_confidence = other_info.best_confidence
-                    primary_info.best_bbox = other_info.best_bbox
-                    primary_info.best_frame = other_info.best_frame
-            
-            # Merge species_best_frames (keep best confidence per species, or copy if missing)
-            for sp, frame_data in other_info.species_best_frames.items():
-                if sp not in primary_info.species_best_frames:
-                    primary_info.species_best_frames[sp] = frame_data
-                elif frame_data[0] is not None:  # frame_data = (frame, confidence, bbox)
-                    existing = primary_info.species_best_frames[sp]
-                    if existing[0] is None or frame_data[1] > existing[1]:
-                        primary_info.species_best_frames[sp] = frame_data
+            primary_info.adopt_pictures(other_info)
             
             tracks_to_remove.add(other['track_id'])
             merged_count += 1
@@ -1126,21 +1164,7 @@ class ObjectTracker:
                     larger_info.last_seen_frame = max(larger_info.last_seen_frame,
                                                       smaller_info.last_seen_frame)
                     
-                    # Update best frame if smaller's is better OR if larger has no frame
-                    if smaller_info.best_frame is not None:
-                        if larger_info.best_frame is None or smaller_info.best_confidence > larger_info.best_confidence:
-                            larger_info.best_confidence = smaller_info.best_confidence
-                            larger_info.best_bbox = smaller_info.best_bbox
-                            larger_info.best_frame = smaller_info.best_frame
-                    
-                    # Merge species_best_frames (keep best confidence per species, or copy if missing)
-                    for sp, frame_data in smaller_info.species_best_frames.items():
-                        if sp not in larger_info.species_best_frames:
-                            larger_info.species_best_frames[sp] = frame_data
-                        elif frame_data[0] is not None:  # frame_data = (frame, confidence, bbox)
-                            existing = larger_info.species_best_frames[sp]
-                            if existing[0] is None or frame_data[1] > existing[1]:
-                                larger_info.species_best_frames[sp] = frame_data
+                    larger_info.adopt_pictures(smaller_info)
                     
                     # Update larger's frame_bboxes for subsequent comparisons
                     larger['frame_bboxes'].update(smaller['frame_bboxes'])
@@ -1306,21 +1330,7 @@ class ObjectTracker:
                         larger_info.last_seen_frame = max(larger_info.last_seen_frame,
                                                           smaller_info.last_seen_frame)
                         
-                        # Update best frame if smaller's is better OR if larger has no frame
-                        if smaller_info.best_frame is not None:
-                            if larger_info.best_frame is None or smaller_info.best_confidence > larger_info.best_confidence:
-                                larger_info.best_confidence = smaller_info.best_confidence
-                                larger_info.best_bbox = smaller_info.best_bbox
-                                larger_info.best_frame = smaller_info.best_frame
-                        
-                        # Merge species_best_frames (keep best confidence per species, or copy if missing)
-                        for sp, frame_data in smaller_info.species_best_frames.items():
-                            if sp not in larger_info.species_best_frames:
-                                larger_info.species_best_frames[sp] = frame_data
-                            elif frame_data[0] is not None:  # frame_data = (frame, confidence, bbox)
-                                existing = larger_info.species_best_frames[sp]
-                                if existing[0] is None or frame_data[1] > existing[1]:
-                                    larger_info.species_best_frames[sp] = frame_data
+                        larger_info.adopt_pictures(smaller_info)
                         
                         # The gap just got smaller (or split in two): work
                         # the rest out against what is actually still open.
@@ -1499,7 +1509,7 @@ class ObjectTracker:
         for track_id, lone in enumerate(sorted(self.unlinked, key=lambda c: c.frame_idx), next_id):
             info = TrackInfo(track_id=track_id, first_seen_frame=lone.frame_idx)
             info.add_classification(lone.species, lone.confidence, lone.taxonomy,
-                                    lone.bbox, lone.frame_idx)
+                                    lone.bbox, lone.frame_idx, picture=lone.picture)
             self.tracks[track_id] = info
         self.unlinked = []
         if reach <= 0 or fps <= 0:
@@ -1760,22 +1770,7 @@ class ObjectTracker:
                     earlier_info.last_seen_frame = max(earlier_info.last_seen_frame, 
                                                        later_info.last_seen_frame)
                     
-                    # Update best frame if later's is better OR if earlier has no frame
-                    if later_info.best_frame is not None:
-                        if earlier_info.best_frame is None or later_info.best_confidence > earlier_info.best_confidence:
-                            earlier_info.best_confidence = later_info.best_confidence
-                            earlier_info.best_bbox = later_info.best_bbox
-                            earlier_info.best_frame = later_info.best_frame
-                    
-                    # Merge species_best_frames (keep best confidence per species, or copy if missing)
-                    for sp, frame_data in later_info.species_best_frames.items():
-                        if sp not in earlier_info.species_best_frames:
-                            earlier_info.species_best_frames[sp] = frame_data
-                        elif frame_data[0] is not None:  # frame_data = (frame, confidence, bbox)
-                            existing = earlier_info.species_best_frames[sp]
-                            # Copy if earlier has no frame for this species, or if later has better confidence
-                            if existing[0] is None or frame_data[1] > existing[1]:
-                                earlier_info.species_best_frames[sp] = frame_data
+                    earlier_info.adopt_pictures(later_info)
                     
                     # Update the earlier track's last_bbox for chaining
                     earlier['last_bbox'] = later['last_bbox']
@@ -1897,21 +1892,7 @@ class ObjectTracker:
         host.classifications.extend(other.classifications)
         host.first_seen_frame = min(host.first_seen_frame, other.first_seen_frame)
         host.last_seen_frame = max(host.last_seen_frame, other.last_seen_frame)
-
-        if other.best_frame is not None:
-            if host.best_frame is None or other.best_confidence > host.best_confidence:
-                host.best_confidence = other.best_confidence
-                host.best_bbox = other.best_bbox
-                host.best_frame = other.best_frame
-
-        # Keep the best frame per species, or copy it if the host has none
-        for sp, frame_data in other.species_best_frames.items():
-            if sp not in host.species_best_frames:
-                host.species_best_frames[sp] = frame_data
-            elif frame_data[0] is not None:  # frame_data = (frame, confidence, bbox)
-                existing = host.species_best_frames[sp]
-                if existing[0] is None or frame_data[1] > existing[1]:
-                    host.species_best_frames[sp] = frame_data
+        host.adopt_pictures(other)
 
     @property
     def active_track_count(self) -> int:

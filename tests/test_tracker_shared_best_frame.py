@@ -45,7 +45,7 @@ def test_each_record_still_keeps_its_own_best():
     info = seen((DOG, 0.6), (CAT, 0.5), (DOG, 0.4), (CAT, 0.8), (DOG, 0.7))
 
     assert (info.best_confidence, info.best_frame.max()) == (0.8, 3)
-    assert [(sp, conf, f.max()) for sp, (f, conf, _) in info.species_best_frames.items()] == \
+    assert [(sp, held.confidence, held.frame.max()) for sp, held in info.species_best_frames.items()] == \
         [(DOG, 0.7, 4), (CAT, 0.8, 3)]
 
 
@@ -67,9 +67,10 @@ def test_a_vote_that_is_no_best_copies_nothing():
 def test_a_vote_without_a_frame_changes_no_frame():
     info = seen((DOG, 0.6))
     kept = info.best_frame
-    info.add_classification(DOG, 0.9, None, BOX, 1)
+    info.add_classification(DOG, 0.9, None, [1.0, 1.0, 2.0, 2.0], 1)
 
-    assert info.best_confidence == 0.9
+    # Nor what is said of the frame: its confidence and box are its own.
+    assert (info.best_confidence, info.best_bbox) == (0.6, BOX)
     assert info.best_frame is kept and info.species_best_frames[DOG][0] is kept
 
 

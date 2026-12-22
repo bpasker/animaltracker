@@ -174,3 +174,22 @@ def test_a_failed_post_is_logged_and_the_rest_still_go_out(env, monkeypatch, cap
         n = PushoverNotifier(NotificationSettings(**MULTI)).send(ctx())
     assert calls == ["kb", "kj"] and n == 1
     assert "Failed to send Pushover alert to 'Brandon'" in caplog.text
+
+
+@pytest.mark.parametrize("clip_path, page", [
+    ("/srv/clips/cam1/2026/09/12/1_deer.mp4", "cam1/2026/09/12/1_deer.mp4"),
+    ("/elsewhere/clips/cam1/1_deer.mp4", "cam1/1_deer.mp4"),
+    ("/srv/clips/cam 1/1_a+b#c.mp4", "cam%201/1_a%2Bb%23c.mp4"),
+])
+def test_the_alert_opens_the_clip_s_page_not_the_file(env, monkeypatch, clip_path, page):
+    """It opened the bare .mp4 in the phone's browser (2026-12-21)."""
+    sent = []
+    monkeypatch.setattr(notification.requests, "post",
+                        lambda url, data=None, **kw: sent.append(data) or FakeResponse())
+    context = ctx()
+    context.clip_path, context.storage_root = clip_path, "/srv"
+    context.web_base_url = "http://192.168.1.195:8080/"
+
+    PushoverNotifier(NotificationSettings(**LEGACY)).send(context)
+
+    assert sent[0]["url"] == "http://192.168.1.195:8080/app/clips/" + page

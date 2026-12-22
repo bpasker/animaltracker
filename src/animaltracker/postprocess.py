@@ -2148,11 +2148,14 @@ class ClipPostProcessor:
         """Get each track's key frame where its best sighting came without one.
 
         The detections ``_link_tracks`` places are kept without their frames:
-        at 12 MB each, a long clip of them would be gigabytes. ``per_frame``
-        holds the best frames of each label, which is usually where the
-        missing one is; otherwise it is read from the clip again, at most one
-        a track. A clip that cannot be read again leaves the best frame there
-        is of the track, so no animal goes without a picture for that.
+        at 12 MB each, a long clip of them would be gigabytes. And which of a
+        track's sightings makes its best picture (``key_frames``) is only
+        settled once the track is whole, because a blur is judged against the
+        animal's other sightings. ``per_frame`` holds the most confident
+        frames of each label, which is sometimes where the missing one is;
+        otherwise it is read from the clip again, at most one a track. A clip
+        that cannot be read again leaves the best frame there is of the
+        track, so no animal goes without a picture for that.
         """
         held = {(species, tuple(bbox)): (frame, conf)
                 for species, result in per_frame.items()
@@ -2169,7 +2172,7 @@ class ClipPostProcessor:
                 others = [c for c in info.classifications
                           if c.bbox and (c.species, tuple(c.bbox)) in held]
                 if others:
-                    sighting = max(others, key=lambda c: c.confidence)
+                    sighting = max(others, key=info.picture_ranking())
                     frame = held[(sighting.species, tuple(sighting.bbox))][0]
             if frame is not None:
                 info.hold_frame(sighting, frame)

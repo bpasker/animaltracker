@@ -194,6 +194,22 @@ export function durationClock(seconds) {
   return m + ':' + pad2(r);
 }
 
+/* Seconds shown before the animal: it is in the picture a little before the
+   analysis, which looks twice a second, first sees it. */
+var LEAD_S = 1.5;
+
+/** Where in a clip to start playing: just before its first animal, or at the
+    beginning when nothing is known or it is there from the start. */
+export function firstSighting(tracks) {
+  var first = null;
+  for (var i = 0; i < (tracks || []).length; i++) {
+    var tr = tracks[i] || {};
+    var start = tr.start === undefined ? tr.start_time : tr.start;
+    if (typeof start === 'number' && isFinite(start) && (first === null || start < first)) first = start;
+  }
+  return first === null ? 0 : Math.max(0, first - LEAD_S);
+}
+
 export function plural(n, one, many) {
   var word = n === 1 ? one : (many || one + 's');
   return n + ' ' + word;
@@ -249,6 +265,14 @@ var SPECIES_RULES = [
 ];
 
 var UNCLASSIFIED = /^(unknown|unclassified|animal|blank|empty|no cv result|manual clip)$/;
+
+/** What a clip is called: the household's own dog by its name, any other
+    animal by its species. Colour, filters and grouping go by the species. */
+export function clipName(clip) {
+  var pets = (clip && clip.pets) || [];
+  if (pets.length) return pets.join(' and ');
+  return (clip && clip.species) || 'Unclassified';
+}
 
 export function isUnclassified(name) {
   return UNCLASSIFIED.test(String(name || '').trim().toLowerCase());

@@ -20,6 +20,7 @@ from .species_names import (
 )
 from .analysis_recovery import has_analysis_sidecar, is_unclassified_clip
 from .people import animals_in_log
+from .pets import PET_SPECIES, pets_in_log
 from . import configstore
 
 # Server's timezone (configurable or auto-detected)
@@ -276,6 +277,9 @@ RECORDINGS_CACHE_TTL = 3.0
 # as the page stays open. It keeps its five clips this long instead, and takes a fresher
 # list whenever some other request has just paid for a scan.
 RECENT_CLIPS_TTL = 30.0
+
+# Clips whose dogs' names are remembered (WebServer._pets_named).
+PET_NAMES_KEPT = 5000
 
 # Static assets live next to this module and are served straight from the git
 # checkout (production runs an editable install), so a deploy is just `git pull`.
@@ -672,6 +676,7 @@ class WebServer:
         self._scan_lock = threading.Lock()      # held for the length of a scan
         self._shared_scan = None       # (generation, future) the request handlers await
         self._recent_clips = None      # the monitor's five newest, in the same form
+        self._pet_names: Dict[str, tuple] = {}     # clip path -> (sidecar's version, dogs named in it)
         self.asset_version = _compute_asset_version(STATIC_DIR)
         LOGGER.info("Static asset version: %s", self.asset_version)
         self.app = web.Application(middlewares=[self._same_origin_middleware, _static_cache_middleware])
@@ -2029,13 +2034,48 @@ class WebServer:
                 return 'queued'
         return 'unfinished'
 
-    def _clip_to_json(self, clip: dict, identity: dict = None) -> dict:
+    def _pets_named(self, clips) -> Dict[str, list]:
+        """Which of the household's dogs each clip is of: ``{path: names}``.
+
+        Only for clips named a domestic dog, and only where the analysis
+        recognised one (``pets.py``). The name is in the sidecar, which the
+        archive scan leaves alone because it would have to open one for every
+        clip; so a handler asks for the clips it is about to send, and each
+        sidecar is read once for as long as it stays the same. Reads the
+        archive disk: call it in an executor thread.
+        """
+        named: Dict[str, list] = {}
+        for clip in clips:
+            if clip.get('raw_species') != PET_SPECIES:
+                continue
+            clip_path = self.storage_root / 'clips' / clip['path']
+            try:
+                stat = clip_path.with_suffix('.log.json').stat()
+            except OSError:
+                continue
+            version = (stat.st_mtime_ns, stat.st_size)
+            known = self._pet_names.get(clip['path'])
+            if known is None or known[0] != version:
+                if len(self._pet_names) >= PET_NAMES_KEPT:
+                    self._pet_names.clear()     # clips come and go; start over
+                known = (version, sorted(set(pets_in_log(self._read_sidecar(clip_path)).values())))
+                self._pet_names[clip['path']] = known
+            if known[1]:
+                named[clip['path']] = known[1]
+        return named
+
+    async def _pets_on(self, clips) -> Dict[str, list]:
+        """``_pets_named`` for a request handler."""
+        return await asyncio.get_running_loop().run_in_executor(None, self._pets_named, list(clips))
+
+    def _clip_to_json(self, clip: dict, identity: dict = None, pets: dict = None) -> dict:
         """Serialise a _scan_recordings entry for the API.
 
         `time` is emitted as ISO-8601 with offset so the client never has to guess
         a timezone, alongside the epoch for cheap sorting and relative formatting.
         `camera_name` and `location` come from `identity` (`_camera_identity`);
         a retired camera keeps its id as its name and has no location.
+        `pets` comes from `_pets_on`: the dogs' own names, where they are known.
         `analysis` is present only while there is something to say about a
         clip's missing key frames (`_analysis_state`).
         """
@@ -2062,6 +2102,8 @@ class WebServer:
             payload['unusual'] = True
         if clip.get('species_group'):
             payload['species_group'] = clip['species_group']
+        if (pets or {}).get(clip['path']):
+            payload['pets'] = pets[clip['path']]
         analysis = self._analysis_state(clip['path'], clip.get('unfinished'))
         if analysis:
             payload['analysis'] = analysis
@@ -2238,8 +2280,9 @@ class WebServer:
                 locations[location] = locations.get(location, 0) + 1
 
         page = matched[offset:offset + limit]
+        pets = await self._pets_on(page)
         return web.json_response({
-            'clips': [self._clip_to_json(c, identity) for c in page],
+            'clips': [self._clip_to_json(c, identity, pets) for c in page],
             'total': len(matched),
             'archive_total': len(clips),
             **self._animals_seen(clips, q),
@@ -2323,10 +2366,11 @@ class WebServer:
         before = after = None
         if index is not None:
             identity = self._camera_identity()
+            pets = await self._pets_on(matched[max(0, index - 1):index + 2])
             if index > 0:
-                before = self._clip_to_json(matched[index - 1], identity)
+                before = self._clip_to_json(matched[index - 1], identity, pets)
             if index + 1 < len(matched):
-                after = self._clip_to_json(matched[index + 1], identity)
+                after = self._clip_to_json(matched[index + 1], identity, pets)
         answer = {'prev': before, 'next': after, 'index': index, 'total': len(matched)}
         clip = next((c for c in clips if c['path'] == path), None)
         if clip is not None:
@@ -2437,7 +2481,11 @@ class WebServer:
         clips = self._filter_clips(clips, {
             k: v for k, v in request.query.items() if k in ('kind', 'unusual', 'hide', 'dogs')})
         day_data = self._get_clips_for_date(clips, date_str, camera, species)
-        
+        pets = await self._pets_on(day_data['clips'])
+        for clip in day_data['clips']:
+            if clip['path'] in pets:
+                clip['pets'] = pets[clip['path']]
+
         return web.json_response(day_data)
 
     async def handle_snapshot(self, request):
@@ -3128,6 +3176,7 @@ class WebServer:
         # it is read once and shared with the thumbnail lookup.
         log_data = self._read_sidecar(clip_path)
         thumbnails = self._get_thumbnails_for_clip(clip_path, log_data=log_data)
+        pets = pets_in_log(log_data)
 
         track_info = {}
         video_fps = 15.0  # Default
@@ -3202,6 +3251,9 @@ class WebServer:
                     thumb['track_id'] = ti['track_id']
                     thumb['confidence'] = ti['confidence']
 
+            if thumb.get('track_id') in pets:
+                thumb['pet'] = pets[thumb['track_id']]
+
             # A reanalysis writes its key frames under the old names. The
             # version makes the URL change with the picture, or the open page
             # keeps the one it has.
@@ -3241,6 +3293,7 @@ class WebServer:
             'camera': camera,
             'species': species_display,
             'raw_species': raw_species,
+            **({'pets': sorted(set(pets.values()))} if pets and raw_species == PET_SPECIES else {}),
             'time': clip_start_time(clip_path, stat),
             'size': stat.st_size,
             'size_mb': stat.st_size / (1024 * 1024),
@@ -3439,7 +3492,9 @@ class WebServer:
                 # pipeline writes to, so the panel was permanently empty; and it
                 # put the (display, raw) tuple in 'species', which the page would
                 # have rendered as "Deer,deer".
-                for clip in self._recent_clips_for_monitor():
+                recent = self._recent_clips_for_monitor()
+                pets = self._pets_named(recent)
+                for clip in recent:
                     recent_clips.append({
                         'path': clip['path'],
                         'species': clip['species'],
@@ -3447,6 +3502,7 @@ class WebServer:
                         'camera': clip['camera'],
                         'thumbnail': primary_thumbnail(clip),
                         'unusual': bool(clip.get('unusual')),
+                        **({'pets': pets[clip['path']]} if clip['path'] in pets else {}),
                     })
         except Exception as err:  # noqa: BLE001 - telemetry is best effort
             LOGGER.debug("Recent clips unavailable: %s", err)

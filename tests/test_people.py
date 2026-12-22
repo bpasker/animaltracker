@@ -247,10 +247,11 @@ def test_the_picture_is_of_the_dog_then(tmp_path):
 def test_a_track_forgets_the_pictures_of_what_is_taken_out():
     from animaltracker.tracker import TrackInfo
 
-    track, person, dog = TrackInfo(1), [5.0, 5.0, 9.0, 9.0], [1.0, 1.0, 4.0, 4.0]
+    # Boxes of one size inside their frames, so the surer is the better picture.
+    track, person, dog = TrackInfo(1), [11.0, 11.0, 15.0, 15.0], [3.0, 3.0, 7.0, 7.0]
     for i, (species, confidence, box) in enumerate(
             [(DOG, 0.6, dog), (BIRD, 0.95, person), (DOG, 0.8, person), (RACCOON, 0.5, dog)]):
-        track.add_classification(species, confidence, None, box, i, np.full((4, 4, 3), i, np.uint8))
+        track.add_classification(species, confidence, None, box, i, np.full((20, 20, 3), i, np.uint8))
     track.take_out(lambda c: c.bbox is person)
 
     assert [c.frame_idx for c in track.classifications] == [0, 3] and track.last_seen_frame == 3

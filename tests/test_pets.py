@@ -435,7 +435,7 @@ def test_a_renamed_track_keeps_its_best_picture():
     track.rename(DOG)
 
     assert {c.species for c in track.classifications} == {DOG} and track.get_best_species()[0] == DOG
-    ((frame, confidence, bbox),) = track.species_best_frames.values()
+    ((frame, confidence, bbox, _picture),) = track.species_best_frames.values()
     assert list(track.species_best_frames) == [DOG]
     assert (int(frame[0, 0, 0]), confidence, bbox) == (1, 0.9, [1, 0, 9, 9])
 

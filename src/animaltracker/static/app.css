@@ -4772,7 +4772,11 @@ body.is-locked{
   position:absolute;inset:0;z-index:6;
   display:grid;place-items:center;
   border:0;background:transparent;cursor:pointer;
+  /* On a phone the picture is so low that a centred glyph reached into the
+     scrubber: this lifts it clear. */
+  padding-bottom:var(--s-8);
 }
+@media (min-width:640px){ .player__play{ padding-bottom:0; } }
 .player__play-glyph{
   display:grid;place-items:center;
   width:72px;height:72px;border-radius:var(--r-pill);
@@ -4787,7 +4791,8 @@ body.is-locked{
     transform:scale(1.06);background:var(--c-media-scrim-strong);
   }
 }
-.player--playing .player__play{ opacity:0;pointer-events:none; }
+/* Unseen while it plays, but still there: a tap on the picture pauses. */
+.player--playing .player__play{ opacity:0; }
 .player__play:focus-visible .player__play-glyph{
   outline:2px solid var(--c-focus);outline-offset:3px;
 }
@@ -4799,7 +4804,12 @@ body.is-locked{
   padding-left:calc(var(--s-4) + var(--inset-left));
   padding-right:calc(var(--s-4) + var(--inset-right));
   background:var(--c-media-gradient);
+  /* The bar's own box is mostly shade over the picture. On a phone it lay over
+     the lower half of the play button and took its taps, the triangle's too. */
+  pointer-events:none;
 }
+.player__bar .scrub,
+.player__bar .icon-btn{ pointer-events:auto; }
 .player__row{
   display:flex;align-items:center;gap:var(--s-2);
   font-family:var(--font-mono);font-variant-numeric:tabular-nums;

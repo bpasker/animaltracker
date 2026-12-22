@@ -10,7 +10,8 @@ accident, because its encoder dropped about half the frames.
 
 Now the rate is measured from the pre-roll buffer's capture times, and a
 camera whose encoder falls behind records every 2nd frame from its next event
-on, stamped at half the rate, so a truthful stamp never plays a clip fast.
+on, stamped at half the rate, so a truthful stamp never plays a clip fast. It
+remembers that across restarts.
 """
 from __future__ import annotations
 
@@ -25,6 +26,7 @@ import pytest
 
 from animaltracker import storage as storage_mod
 from animaltracker.clip_buffer import ClipBuffer
+from animaltracker.config import CameraConfig, GeneralSettings
 from animaltracker.pipeline import StreamWorker
 from animaltracker.storage import StorageManager, StreamingClipWriter, measured_frame_rate
 
@@ -256,6 +258,117 @@ def test_a_late_report_from_an_older_stride_is_ignored(tmp_path):
     w = worker(tmp_path, stride=2)
     w._learn_record_stride(closed(live=300, dropped=150, stride=1))
     assert w._record_stride == 2
+
+
+# --- remembering it across restarts ---------------------------------------------------------
+
+BIG = 2688 * 1520 * 30.0
+
+
+def lost(load=BIG, stride=1, capture=30.0):
+    writer = closed(live=300, dropped=100, stride=stride, capture=capture)
+    writer.load = load
+    return writer
+
+
+def restarted(tmp_path) -> StreamWorker:
+    """The camera's worker as a new process builds it."""
+    camera = CameraConfig(id="cam1", name="Cam 1", rtsp={"uri": "rtsp://camera.invalid/stream"})
+    general = GeneralSettings(storage_root=str(tmp_path / "storage"), logs_root=str(tmp_path / "logs"),
+                              notification={"pushover_app_token_env": "NONE", "pushover_user_key_env": "NONE"})
+    return StreamWorker(camera=camera, runtime=SimpleNamespace(general=general), detector=SimpleNamespace(),
+                        notifier=SimpleNamespace(), tracking_enabled=False,
+                        storage=StorageManager(storage_root=tmp_path / "storage", logs_root=tmp_path / "logs"))
+
+
+def stride_of_the_next_clip(w, rate=30, size=8) -> int:
+    start = time.time()
+    w.clip_buffer = ClipBuffer(max_seconds=30, fps=15)
+    for ts in times(rate, 12, start=start - 12):
+        w.clip_buffer.push(ts, frame(size, size))
+    writer = w._open_event_writer(start)
+    writer.close()
+    return writer.stride
+
+
+def test_the_first_clip_after_a_restart_is_recorded_like_the_last_one_before(tmp_path, recording_writer, caplog):
+    before = restarted(tmp_path)
+    assert stride_of_the_next_clip(before) == 1
+    before._learn_record_stride(lost(load=8 * 8 * 30.0))
+
+    with caplog.at_level(logging.INFO):
+        after = restarted(tmp_path)
+
+    assert "cam1: recording every 2nd frame, as learned before the restart" in caplog.text
+    assert stride_of_the_next_clip(after) == 2
+
+
+def test_each_camera_has_its_own_and_one_never_lossy_has_none(tmp_path):
+    w = worker(tmp_path)
+    w._learn_record_stride(lost())
+    strides = StorageManager(storage_root=tmp_path / "storage", logs_root=tmp_path / "logs").record_strides
+    assert strides.get("cam1") == (2, BIG) and strides.get("cam2") == (1, None)
+
+
+def test_a_real_writer_knows_what_the_camera_sends(tmp_path, recording_writer):
+    writer = StreamingClipWriter(tmp_path / "x.avi", fps=30, stride=2)
+    writer.write(frame(8, 6))
+    writer.close()
+    assert writer.load == frame(8, 6).shape[0] * frame(8, 6).shape[1] * 30.0
+
+
+def test_a_camera_set_to_send_less_gets_every_frame_and_the_lesson_stays(tmp_path, recording_writer):
+    w = restarted(tmp_path)
+    w._learn_record_stride(lost(load=8 * 8 * 30.0))
+    assert [stride_of_the_next_clip(w, rate) for rate in (30, 15, 27, 30)] == [2, 1, 2, 2]
+
+
+def test_a_stream_too_young_to_measure_keeps_the_stride(tmp_path, recording_writer):
+    w = restarted(tmp_path)
+    w._learn_record_stride(lost(load=8 * 8 * 30.0))
+    w.clip_buffer = ClipBuffer(max_seconds=30, fps=15)
+    fill(w, 30, 0.3, end=time.time())
+    writer = w._open_event_writer(time.time())
+    writer.close()
+    assert writer.stride == 2
+
+
+def test_a_lighter_stream_the_encoder_loses_too_teaches_its_own_load(tmp_path):
+    w = worker(tmp_path)
+    w._learn_record_stride(lost())
+    w._learn_record_stride(lost())                          # opened before the first one closed
+    assert w._record_stride == 2
+    w._learn_record_stride(lost(load=BIG / 2, capture=15.0))
+    assert w._stride_for(BIG / 2) == w._stride_for(BIG) == 2
+    assert w.storage.record_strides.get("cam1") == (2, BIG / 2)
+
+
+def test_an_old_note_is_measured_again(tmp_path, monkeypatch):
+    w = worker(tmp_path)
+    w._learn_record_stride(lost())
+    now = time.time()
+    for days, stride in ((29, 2), (31, 1)):
+        monkeypatch.setattr(storage_mod.time, "time", lambda: now + days * 86400)
+        assert storage_mod.RecordStrides(w.storage.record_strides.path).get("cam1")[0] == stride
+
+
+@pytest.mark.parametrize("text", ["", "{", "[]", '{"cameras": {"cam1": 2}}', '{"cameras": {"cam1": {"stride": "x"}}}',
+                                  '{"cameras": {"cam1": {"stride": 90, "learned": 9e9}}}'])
+def test_a_spoilt_file_never_keeps_a_camera_from_starting(tmp_path, text):
+    (tmp_path / "logs").mkdir()
+    (tmp_path / "logs" / "record_strides.json").write_text(text)
+    w = restarted(tmp_path)
+    assert w._record_stride == 1
+    w._learn_record_stride(lost())
+    assert restarted(tmp_path)._record_stride == 2
+
+
+def test_a_disk_that_takes_no_note_changes_nothing_else(tmp_path, monkeypatch, caplog):
+    w = worker(tmp_path)
+    monkeypatch.setattr(storage_mod, "write_json_atomically",
+                        lambda *a: (_ for _ in ()).throw(OSError(28, "No space left on device")))
+    w._learn_record_stride(lost())
+    assert w._record_stride == 2 and "Could not save the recording rates" in caplog.text
 
 
 def test_a_writer_without_counters_is_left_alone(tmp_path):

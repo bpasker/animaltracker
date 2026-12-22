@@ -169,6 +169,11 @@ class StreamingClipWriter:
         )
         self._thread.start()
 
+    @property
+    def load(self) -> Optional[float]:
+        """Pixels a second the camera offers; None before the first frame is encoded."""
+        return self._size[0] * self._size[1] * self.capture_fps if self._size else None
+
     # -- producer side (event loop thread) ---------------------------------
 
     def _takes_next(self) -> bool:
@@ -383,6 +388,72 @@ def write_json_atomically(path: Path, data: dict) -> None:
         raise
 
 
+class RecordStrides:
+    """Which cameras record only every Nth frame, kept on disk.
+
+    A camera whose encoder cannot keep up records every 2nd (up to 4th) frame
+    (``StreamWorker._learn_record_stride``). That used to be forgotten when the
+    process ended, so the first clip after every restart lost a tenth to four
+    tenths of its frames again before it was relearned (jessDahuaBack, after
+    15 of the 22 restarts from 11 to 21 December 2026).
+
+    Beside the stride stands the ``load`` it was learned at, the pixels a
+    second the camera sent, so that a camera since set to a smaller picture or
+    a lower rate is not held to it. A note is also dropped at a start more than
+    ``KEPT_DAYS`` after it was made: the stride is never lowered while the
+    process runs, and one hour of a busy machine must not halve a camera's
+    clips for good.
+
+    Read at the first question, not when it is built: the ``cleanup`` command
+    builds a ``StorageManager`` beside the running service.
+    """
+
+    FILE = "record_strides.json"
+    KEPT_DAYS = 30
+    MOST = 4
+
+    def __init__(self, path: Path) -> None:
+        self.path = Path(path)
+        self._lock = threading.Lock()
+        self._notes: Optional[dict] = None
+
+    def _read(self) -> dict:
+        """``{camera: {stride, load, learned}}``; call under the lock."""
+        if self._notes is None:
+            self._notes = {}
+            try:
+                raw = json.loads(self.path.read_text(encoding="utf-8"))
+                oldest = time.time() - self.KEPT_DAYS * 86400
+                for camera_id, note in raw["cameras"].items():
+                    stride, load = int(note["stride"]), note.get("load")
+                    learned = float(note["learned"])
+                    if 1 < stride <= self.MOST and learned >= oldest:
+                        self._notes[str(camera_id)] = {
+                            "stride": stride, "load": float(load) if load else None, "learned": learned}
+            except FileNotFoundError:
+                pass
+            except Exception as err:  # noqa: BLE001 - costs one uneven clip a camera, never a recording
+                self._notes = {}
+                LOGGER.warning("Could not read %s (%s); the recording rates are learned again", self.path, err)
+        return self._notes
+
+    def get(self, camera_id: str) -> tuple[int, Optional[float]]:
+        """The camera's stride and the load it was learned at; ``(1, None)`` without a note."""
+        with self._lock:
+            note = self._read().get(camera_id)
+            return (note["stride"], note["load"]) if note else (1, None)
+
+    def keep(self, camera_id: str, stride: int, load: Optional[float]) -> None:
+        with self._lock:
+            notes = self._read()
+            notes[camera_id] = {"stride": int(stride), "load": load, "learned": time.time()}
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                write_json_atomically(self.path, {"cameras": notes})
+            except OSError as err:
+                LOGGER.warning("Could not save the recording rates to %s: %s", self.path, err)
+
+
 CLIP_SUFFIXES = (".mp4", ".avi", ".mkv")
 
 # Half-finished work, not clips: the AVI an event streams to before its
@@ -462,6 +533,7 @@ class StorageManager:
     def __post_init__(self) -> None:
         self.storage_root.mkdir(parents=True, exist_ok=True)
         self.logs_root.mkdir(parents=True, exist_ok=True)
+        self.record_strides = RecordStrides(self.logs_root / RecordStrides.FILE)
         # Nothing under ``event_temp`` is touched here. Those files are the
         # only copy of an event until it is transcoded, and any process may
         # build a StorageManager on this config: the ``cleanup`` command did,

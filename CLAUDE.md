@@ -371,7 +371,11 @@ The system uses a two-stage detection approach:
   clips play slow motion. A camera whose encoder sheds more than 5% of an
   event's live frames records every 2nd (up to 4th) frame from its next
   event on, stamped to match (`_learn_record_stride`), so a truthful stamp
-  never plays a clip fast.
+  never plays a clip fast. `RecordStrides` keeps that in
+  `logs_root/record_strides.json`: forgotten at a restart, it cost the first
+  clip after nearly every one a tenth to four tenths of its frames. The note
+  carries the stream's pixels a second and holds only while the camera sends
+  about as much (`_stride_for`), and at a start it is no older than 30 days.
   Once the clip is saved, the analysis and the alert are queued on
   `StreamWorker._analysis_workers` (`AnalysisWorkers`: daemon threads, one
   per post-processing slot). Never leave a job waiting for a slot on the

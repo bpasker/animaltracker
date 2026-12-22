@@ -24,7 +24,7 @@ from .clip_buffer import ClipBuffer
 from .config import CameraConfig, RuntimeConfig
 from .detector import Detection, BaseDetector, create_detector, create_realtime_detector, create_postprocess_detector, cleanup_gpu_memory
 from .notification import ALERT_TIMES_FILE, NotificationContext, PushoverNotifier
-from .storage import StorageManager, StreamingClipWriter, measured_frame_rate, write_json_atomically
+from .storage import RecordStrides, StorageManager, StreamingClipWriter, measured_frame_rate, write_json_atomically
 from .motion import MotionGate
 from .onvif_client import OnvifClient
 from .tracker import ObjectTracker, create_tracker  # noqa: F401
@@ -639,6 +639,8 @@ class StreamWorker:
     _transcodes: TranscodeTurns = TranscodeTurns()
     # Capture times of the detections that have not opened an event yet.
     pending_sightings: Tuple[float, ...] = ()
+    # Pixels a second the camera sent when ``_record_stride`` was learned.
+    _stride_load: Optional[float] = None
     # Skip counters for the perf window, also set in __init__; class defaults
     # so a worker built without it (tests use object.__new__) can count.
     perf_frames_skipped_blur: int = 0
@@ -729,8 +731,11 @@ class StreamWorker:
         # the frames' own timestamps when it is written (_open_event_writer).
         self.clip_buffer = ClipBuffer(max_seconds=clip_seconds, fps=15)
         # 1 = every frame into the clip. Raised when an event's encoder falls
-        # behind (_learn_record_stride) and kept until the process restarts.
-        self._record_stride = 1
+        # behind (_learn_record_stride) and remembered across restarts.
+        self._record_stride, self._stride_load = storage.record_strides.get(camera.id)
+        if self._record_stride > 1:
+            LOGGER.info("%s: recording %s, as learned before the restart",
+                        camera.id, _every_nth_frame(self._record_stride))
         self.event_state: Optional[EventState] = None
         self.pending_detection_start_ts: Optional[float] = None
         self.pending_detection_count: int = 0  # Consecutive frames with detections
@@ -1277,13 +1282,16 @@ class StreamWorker:
         """
         pre_seconds = self.runtime.general.clip.pre_seconds
         buffered = self.clip_buffer.dump()
-        fps = (measured_frame_rate([ts for ts, _frame in buffered])
-               or (self.perf_last_snapshot or {}).get('capture_fps')
-               or 15.0)
+        measured = measured_frame_rate([ts for ts, _frame in buffered])
+        fps = measured or (self.perf_last_snapshot or {}).get('capture_fps') or 15.0
+        load = None                 # a guessed rate says nothing about the stream
+        if measured:
+            height, width = buffered[-1][1].shape[:2]
+            load = width * height * measured
         writer = StreamingClipWriter(
             temp_path=self.storage.build_event_temp_avi(self.camera.id, start_ts),
             fps=fps,
-            stride=self._record_stride,
+            stride=self._stride_for(load),
             # Room for the whole pre-roll plus live frames while it drains;
             # only binds when the encoder is slower than capture.
             max_pending=max(300, int(pre_seconds * 30)),
@@ -1297,6 +1305,17 @@ class StreamWorker:
         )
         return writer
 
+    def _stride_for(self, load: Optional[float]) -> int:
+        """The stride for an event of ``load`` pixels a second (None: not known).
+
+        The one learned, unless the camera now sends clearly less than it did
+        then. It is remembered across restarts, so a camera set from 30 to 15
+        fps would otherwise go on at half its rate; and one that only slows
+        down at night has every frame then without losing the lesson of the day.
+        """
+        lighter = load is not None and self._stride_load is not None and load < 0.75 * self._stride_load
+        return 1 if lighter else self._record_stride
+
     def _learn_record_stride(self, writer: StreamingClipWriter) -> None:
         """Record every 2nd (3rd, 4th) frame after an event the encoder lost.
 
@@ -1306,21 +1325,24 @@ class StreamWorker:
         daylight and dropped half of every event. More than 5% shed, over an
         event long enough to judge, raises this camera's stride for the next
         event, to at most 4. It is not lowered again: a night event the
-        encoder keeps up with does not prove the next daylight one will.
+        encoder keeps up with does not prove the next daylight one will. The
+        next process starts with it (``RecordStrides``).
         """
         live = getattr(writer, 'live_frames', 0)
-        if live < 30 or getattr(writer, 'stride', 1) != self._record_stride:
+        stride, load = getattr(writer, 'stride', 1), getattr(writer, 'load', None)
+        if live < 30 or stride != self._stride_for(load):
             return
         shed = getattr(writer, 'dropped_frames', 0) / live
-        if shed <= 0.05 or self._record_stride >= 4:
+        if shed <= 0.05 or stride >= RecordStrides.MOST:
             return
-        self._record_stride += 1
+        self._record_stride, self._stride_load = stride + 1, load
         LOGGER.warning(
             "%s: the clip encoder kept only %.0f%% of live frames at %.1f fps; recording %s "
             "(%.1f fps) from the next event",
             self.camera.id, 100 * (1 - shed), writer.fps,
             _every_nth_frame(self._record_stride), writer.capture_fps / self._record_stride,
         )
+        self.storage.record_strides.keep(self.camera.id, self._record_stride, self._stride_load)
 
     def _maybe_log_perf_stats(self) -> None:
         """Periodically log realtime processing latency / backpressure stats.

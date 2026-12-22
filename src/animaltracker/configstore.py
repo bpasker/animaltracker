@@ -123,6 +123,8 @@ GENERAL_FIELDS: Dict[str, bool] = {
     "clip.review_model": True,
     "clip.review_url": True,
     "clip.review_timeout_seconds": True,
+    "yard.enabled": True,                    # YardKeeper reads both before every check
+    "yard.days": True,
     "retention.min_days": True,
     "retention.max_days": True,
     "retention.max_utilization_pct": False,

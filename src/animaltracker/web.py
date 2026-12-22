@@ -21,6 +21,7 @@ from .species_names import (
 from .analysis_recovery import has_analysis_sidecar, is_unclassified_clip
 from .people import animals_in_log
 from .pets import PET_SPECIES, pets_in_log
+from .yard import YardReader
 from . import configstore
 
 # Server's timezone (configurable or auto-detected)
@@ -635,7 +636,7 @@ def clip_poster_jpeg(clip_path: Path) -> Optional[bytes]:
 
 class WebServer:
     def __init__(self, workers: Dict[str, 'StreamWorker'], storage_root: Path, logs_root: Path, port: int = 8080, config_path: Path = None, runtime = None,
-                 analysis_registry=None, recovery=None, storage=None):
+                 analysis_registry=None, recovery=None, storage=None, yard=None):
         self.workers = workers
         self.storage_root = storage_root
         self.logs_root = logs_root
@@ -650,6 +651,10 @@ class WebServer:
         # without a pipeline, and every clip is then simply "unfinished".
         self.analysis_registry = analysis_registry
         self.recovery = recovery
+        # The pipeline's YardKeeper, for whether it is at work; what it made is
+        # read from the archive disk.
+        self.yard = yard
+        self.yard_reader = YardReader(storage_root)
 
         # Configure timezone from config (or auto-detect if not specified)
         configured_tz = None
@@ -732,6 +737,11 @@ class WebServer:
         self.app.router.add_get('/api/clip/{path:.*}', self.handle_clip_api)
         self.app.router.add_get('/api/poster/{path:.*}', self.handle_clip_poster)
         self.app.router.add_get('/api/cameras', self.handle_cameras_api)
+
+        # The yard page: what yard.py prepared, under the archive's names
+        self.app.router.add_get('/api/yard', self.handle_yard_api)
+        self.app.router.add_get('/api/yard/{camera}/{view}', self.handle_yard_view_api)
+        self.app.router.add_get('/yard/{camera}/{folder}/{name}', self.handle_yard_file)
 
         # Calendar API endpoints
         self.app.router.add_get('/api/recordings/calendar', self.handle_calendar_api)
@@ -2199,6 +2209,7 @@ class WebServer:
 <link rel="manifest" href="/static/manifest.json?v={v}">
 <link rel="stylesheet" href="/static/tokens.css?v={v}">
 <link rel="stylesheet" href="/static/app.css?v={v}">
+<link rel="stylesheet" href="/static/yard.css?v={v}">
 <script>
   /* Resolve the theme before first paint so a manual choice never flashes the
      other palette. Storage can throw in a private window; the OS preference is
@@ -2462,6 +2473,77 @@ class WebServer:
         clips = await self._archive_clips()
         calendar_data = self._build_calendar_data(clips)
         return web.json_response(calendar_data)
+
+    def _yard_clips(self, camera: str, clips: list) -> Tuple[Dict[str, dict], Dict[str, list]]:
+        """A camera's clips of the yard's days by event epoch, and the dogs
+        named in them. Reads the archive disk."""
+        dates = set(self.yard_reader.dates(camera))
+        by_epoch = {}
+        for clip in clips:
+            match = _CLIP_EPOCH_RE.match(clip['filename'])
+            if match and clip['camera'] == camera and clip['date'] in dates:
+                by_epoch[match.group(1)] = clip
+        return by_epoch, self._pets_named(by_epoch.values())
+
+    async def handle_yard_api(self, request):
+        """GET /api/yard?camera= — the days and animals the yard page can show.
+
+        ``camera`` answers for one camera; without it, or with one that has no
+        yard, the first that has. ``preparing`` says that more is being made.
+        """
+        settings = getattr(getattr(self.runtime, 'general', None), 'yard', None)
+        payload = {
+            'enabled': bool(getattr(settings, 'enabled', True)),
+            'preparing': bool(getattr(self.yard, 'working', False)),
+            'days': int(getattr(settings, 'days', 7)),
+            'cameras': [], 'camera': None, 'views': [],
+        }
+        if not payload['enabled']:
+            return web.json_response(payload)
+        clips = await self._archive_clips()
+        identity = self._camera_identity()
+
+        def read():
+            ready = [cam_id for cam_id in identity if self.yard_reader.views(cam_id)]
+            if not ready:
+                return
+            wanted = request.query.get('camera')
+            camera = wanted if wanted in ready else ready[0]
+            payload['cameras'] = [{'id': cam_id, **identity[cam_id]} for cam_id in ready]
+            payload['camera'] = camera
+            payload['views'] = self.yard_reader.summary(camera, *self._yard_clips(camera, clips))
+
+        await asyncio.get_running_loop().run_in_executor(None, read)
+        return web.json_response(payload)
+
+    async def handle_yard_view_api(self, request):
+        """GET /api/yard/{camera}/{view} — one day or one animal: its film, the
+        picture it is painted on, and every visitor's way through it."""
+        camera, view_id = request.match_info['camera'], request.match_info['view']
+        clips = await self._archive_clips()
+        base = f"/yard/{quote(camera)}"
+
+        def read():
+            return self.yard_reader.view(camera, view_id, *self._yard_clips(camera, clips), base)
+
+        view = await asyncio.get_running_loop().run_in_executor(None, read)
+        if view is None or not view['visits']:
+            return web.json_response({'error': 'Nobody is there any more'}, status=404)
+        response = web.json_response(view)
+        response.enable_compression()       # a hundred KB of positions, a quarter of that packed
+        return response
+
+    async def handle_yard_file(self, request):
+        """GET /yard/{camera}/films|grounds|visits/{name} — a file yard.py made.
+
+        Every name says which version it is, so a browser may keep it for good.
+        """
+        path = await asyncio.get_running_loop().run_in_executor(
+            None, self.yard_reader.file, request.match_info['camera'], request.match_info['folder'],
+            request.match_info['name'])
+        if path is None:
+            return web.Response(status=404, text='Not found')
+        return web.FileResponse(path, headers={'Cache-Control': 'private, max-age=604800, immutable'})
 
     async def handle_day_api(self, request):
         """GET /api/recordings/day/{date} - Returns clips for specific date"""

@@ -378,6 +378,12 @@ class CameraConfig(BaseModel):
         return safe
 
 
+class YardSettings(BaseModel):
+    """The yard page: a day's visitors all at once in one picture (yard.py)."""
+    enabled: bool = Field(default=True, description="Prepare the yard page: each visit of the last days is cut out of its clip and put together with the others, in a process of its own at the lowest priority, about half a minute a visit. Off prepares nothing more and removes what was made")
+    days: int = Field(default=7, ge=1, le=14, description="How many days back the yard page goes")
+
+
 class GeneralSettings(BaseModel):
     storage_root: str
     logs_root: str
@@ -387,6 +393,7 @@ class GeneralSettings(BaseModel):
     exclusion_list: List[str] = Field(default_factory=list)
     notification: NotificationSettings
     retention: RetentionSettings = RetentionSettings()
+    yard: YardSettings = YardSettings()
     timezone: Optional[str] = None  # e.g., "America/Chicago", "US/Central", "UTC"
 
 

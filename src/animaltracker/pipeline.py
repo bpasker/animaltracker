@@ -34,6 +34,7 @@ from .analysis_recovery import RECOVERED_CLIP_LABEL, ClipAnalysisRegistry, Recov
 from .people import PERSON
 from .review import review_and_record, review_enabled
 from .species_names import species_could_include, species_rank
+from .yard import YardKeeper, cameras_that_stay_put
 
 LOGGER = logging.getLogger(__name__)
 
@@ -3574,6 +3575,14 @@ class PipelineOrchestrator:
         )
         self.recovery = recovery
 
+        # Prepare the yard page, in a process of its own (see yard.py).
+        yard = YardKeeper(
+            self.storage.storage_root,
+            lambda: cameras_that_stay_put(worker.camera for worker in workers),
+            lambda: self.runtime.general.yard,
+            busy=StreamWorker.analysis_registry.live_busy,
+        )
+
         # Start web server
         web_server = WebServer(
             worker_map, 
@@ -3585,9 +3594,11 @@ class PipelineOrchestrator:
             analysis_registry=StreamWorker.analysis_registry,
             recovery=recovery,
             storage=self.storage,
+            yard=yard,
         )
         
         recovery.start()
+        yard.start()
         threading.Thread(
             target=self._save_unsaved_recordings,
             args=(orphan_event_temps, recovery),
@@ -3601,6 +3612,7 @@ class PipelineOrchestrator:
         finally:
             self._orphan_stop.set()
             recovery.stop()
+            yard.stop()
 
     # Seconds before a worker that died is started again; doubles with each
     # failure in a row up to the maximum, and starts over once a worker has

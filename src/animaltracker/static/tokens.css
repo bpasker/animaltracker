@@ -117,6 +117,21 @@
   --c-on-media-stale:#FAE3B4;    /* 6.53:1 */
   --c-on-media-accent:#F7D5B4;   /* 5.60:1 */
   --c-on-media-line:rgba(252,250,246,.42);
+
+  /* -- THE YARD (yard.css) -- one picture at night, the same in both themes.
+     All colour in it comes from the camera, so its type is white and nothing
+     else. --c-yard-night is also what core/yardgl.js clears the canvas to. */
+  --c-yard-night:#0A0B0F;
+  --c-yard-text:#F3F4F6;                    /* 17.9:1 on night              */
+  --c-yard-text-2:#B9BEC8;                  /* 10.6:1                       */
+  --c-yard-line:#8E939E;                    /* underlines. Opaque: Safari loses a translucent
+                                               one under a text shadow       */
+  --c-yard-shade-top:linear-gradient(rgba(10,11,15,.72),rgba(10,11,15,0));
+  --c-yard-shade-foot:linear-gradient(rgba(10,11,15,0),rgba(10,11,15,.85) 62%);
+  --e-yard-glow:0 0 16px rgba(10,11,15,.8),0 0 5px rgba(10,11,15,.7),0 1px 2px rgba(10,11,15,.6);
+  --font-yard-big:"Avenir Next Condensed","Avenir Next","Roboto Condensed","Arial Narrow",
+                  system-ui,sans-serif;
+  --font-yard:"Avenir Next","Avenir",system-ui,sans-serif;
 }
 
 /* ---------------------------------------------------------------------------

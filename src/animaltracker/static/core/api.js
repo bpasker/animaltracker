@@ -275,6 +275,18 @@ export var api = {
     return request('GET', '/api/recordings/day/' + encodeURIComponent(date) + qs(query), opts);
   },
 
+  /** Whose yard there is and what it can show: { enabled, preparing, days,
+      cameras, camera, views: [{ id, kind:'day'|'animal', count, … }] }.
+      query: { camera } — absent = the first that has one. */
+  yard: function (query, opts) {
+    return request('GET', '/api/yard' + qs(query), opts);
+  },
+
+  /** One day or one animal of it: its film, and where everybody is when. */
+  yardView: function (camera, id, opts) {
+    return request('GET', '/api/yard/' + encodeURIComponent(camera) + '/' + encodeURIComponent(id), opts);
+  },
+
   monitor: function (opts) {
     return request('GET', '/api/monitor', opts);
   },

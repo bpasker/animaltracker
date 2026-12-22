@@ -35,6 +35,10 @@ python -m animaltracker.cli --config config/cameras.yml review --days 7 --summar
 # number their names start with); list and forget work alike
 python -m animaltracker.cli --config config/cameras.yml pets learn --camera cam1 --name "Golden dog" 1797181192 1797181294 ...
 
+# Prepare the Yard page by hand (the service does it by itself); it only
+# writes <storage>/yard, so try a change on a copy of the archive's paths
+python -m animaltracker.yard --storage /path/to/storage --camera cam1 --days 7
+
 # Cleanup old clips (preview first)
 python -m animaltracker.cli --config config/cameras.yml cleanup --dry-run
 
@@ -455,6 +459,34 @@ The system uses a two-stage detection approach:
   `TrackInfo`, `ObjectTracker` and the post-processor all rank through these;
   never add a keyword list of families or orders, an unlisted family then
   scores differently from a listed one at the same level.
+- `yard.py`, `yard_film.py` - the Yard page (`/app/yard`): everybody who came
+  on a day, moving at once in one night picture of the yard, and every visit
+  of one animal the same way. `yard_film.make_visit` turns a clip into a visit:
+  the best 17 s of its animal cut out of the picture (`strip.mp4`, colour above
+  mask), its place at every frame, the empty yard behind it. `CameraYard` picks
+  who is shown (`chosen`: each wild visitor, each of the household's dogs once
+  a day, 16 at most), lays them out in a loop so that nobody walks through
+  anybody (`plan_loop`) and packs one film per view (`pack_film`), because a
+  phone plays one video well and eight badly.
+  All of it lives in `<storage_root>/yard/<camera>` and can be deleted at any
+  time; clips and sidecars are only read. A visit takes about half a minute.
+  `YardKeeper` (a thread of the service) looks every two minutes whether a clip
+  of the window (`general.yard.days`) is new and then starts
+  `python -m animaltracker.yard` at the lowest priority, so a crash or a leak
+  in there never touches the cameras (1.4 GB at its peak; the live detector ran
+  as fast during a run as without one, 2026-12-21).
+  A camera a PTZ tracker turns has no yard (`cameras_that_stay_put`), nor has
+  one that saw nothing but the dog all week.
+  Bump `VISIT_VERSION` when a visit would come out different (all are made
+  again, half an hour for a full week) and `PACK_VERSION` when only a view
+  would. Judge a change to the cutting on sheets of real visits, night and day.
+  `YardReader` is what the web server uses. Names, and whether a clip still
+  exists, come from the archive on every request, never from what was written
+  when the yard was made: a deleted clip is off the page at once, a reanalysed
+  one goes by its new name. `clip_names` raises when the share does not
+  answer; taking that for an empty day would delete the visits.
+  Films and pictures carry their version in the name or the query and are
+  served as immutable, so one that changes must get another name.
 - `ptz_calibration.py` - Auto-calibration via ORB feature matching between wide/zoom frames
 - `onvif_client.py` - ONVIF camera control and discovery
 - `web.py` - aiohttp JSON API, MJPEG/snapshot streams, PTZ control and the shell of the client-side app (which lives in `static/`, served at `/app`)
@@ -500,6 +532,14 @@ The system uses a two-stage detection approach:
   a seek takes the poster down; until then `S.atStart` stands in for the time.
   `.player__bar` takes no taps itself, only its controls do: on a phone it lies
   over the play button.
+  The Yard page (`views/yard.js`, drawn by `core/yardgl.js` with WebGL 2) goes
+  by its URL: a tap changes the URL and `follow` makes the page match it, so
+  Back, a reload and a link into a visit all take one path. Never set the mode
+  from a tap. The film's `<video>` is in the document at a size of its own, or
+  iOS does not decode it, and everything on the graphics card must be freed in
+  `drop` / `unload`. Its type is white and nothing else (`--c-yard-*`); an
+  underline there must be opaque, Safari drops a translucent one under a text
+  shadow.
   A clip deleted from its own page is marked in `store.deletingClips`
   (`markClipDeleting`) while its Undo is up; any list of clips leaves those
   out. The shell moves focus to a view's `h1` only when the view mounts or

@@ -216,6 +216,15 @@ var GENERAL_SECTIONS = [
         { key: 'clip.review_timeout_seconds', kind: 'number', min: 10, max: 600, step: 10, int: true, advanced: true,
           label: 'Timeout (seconds)', hint: 'Give up on one clip after this long; the clip is kept either way.' }
       ] },
+      { id: 'yard', legend: 'The yard',
+        hint: 'The Yard page shows everybody who came on a day in one picture of the yard, all at once. Each visit is cut out of its clip for that in the background.',
+        fields: [
+        { key: 'yard.enabled', kind: 'switch',
+          label: 'Prepare the yard',
+          hint: 'About half a minute of work for each visit, at the lowest priority, so the cameras come first. Off prepares nothing more and removes what was made; the clips stay.' },
+        { key: 'yard.days', kind: 'number', min: 1, max: 14, step: 1, int: true,
+          label: 'Days to show', hint: 'How far back the page goes. More days take more disk, some 60 MB each, and are made within a few hours.' }
+      ] },
       { id: 'merging', legend: 'Track merging', hint: 'How the post-processor joins detections into one animal.', fields: [
         { key: 'clip.tracking_enabled', kind: 'switch',
           label: 'Object tracking',

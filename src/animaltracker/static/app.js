@@ -2,7 +2,7 @@
    app.js — boot, theme, the application shell, and the route table.
 
    WHAT THIS FILE OWNS (so a view never has to)
-     · the four-surface navigation: desktop .appbar, mobile .topbar + .tabbar
+     · the five-surface navigation: desktop .appbar, mobile .topbar + .tabbar
      · the desktop .rail's fixed furniture — per-camera health rows, saved
        views, and the disk/retention footer. A view contributes only its own
        rail sections (the filter panel) through the chrome slice.
@@ -11,7 +11,7 @@
        with a bare getItem() before first paint.
      · polling that pauses when the document is hidden.
      · the global keyboard layer: "/" search, Cmd/Ctrl+K palette, "g" then
-       l/r/m/s, "?" shortcuts, Escape closes the topmost overlay.
+       l/y/r/m/s, "?" shortcuts, Escape closes the topmost overlay.
      · --page-pad, the content gutter (see below).
 
    THE CHROME CONTRACT — how a view talks to the shell
@@ -59,6 +59,7 @@ import { sheet, dialog, palette, closeTop, isOverlayOpen, requiredField } from '
 import { shortAgo, joinMeta } from './core/format.js';
 import { view as recordingsView } from './views/recordings.js';
 import { view as liveView } from './views/live.js';
+import { view as yardView } from './views/yard.js';
 import { view as monitorView } from './views/monitor.js';
 import { view as settingsView } from './views/settings.js';
 import { view as detailView } from './views/detail.js';
@@ -69,6 +70,7 @@ var MONITOR_POLL_MS = 30000;
 
 var SURFACES = [
   { path: '/live', label: 'Live', icon: 'live' },
+  { path: '/yard', label: 'Yard', icon: 'paw' },
   { path: '/recordings', label: 'Recordings', icon: 'film' },
   { path: '/monitor', label: 'Monitor', icon: 'monitor' },
   { path: '/settings', label: 'Settings', icon: 'settings' }
@@ -919,6 +921,7 @@ function boot() {
   router.register('/', recordingsView);
   router.register('/recordings', recordingsView);
   router.register('/live', liveView);
+  router.register('/yard', yardView);
   router.register('/monitor', monitorView);
   router.register('/settings', settingsView);
   router.register('/clips/:path*', detailView);
@@ -1046,7 +1049,7 @@ function installKeyboard(shell) {
     if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
 
     if (chord === 'g') {
-      var map = { l: '/live', r: '/recordings', m: '/monitor', s: '/settings' };
+      var map = { l: '/live', y: '/yard', r: '/recordings', m: '/monitor', s: '/settings' };
       var dest = map[ev.key.toLowerCase()];
       chord = null;
       if (dest) { ev.preventDefault(); router.go(dest, {}); }
@@ -1080,7 +1083,8 @@ function openShortcuts() {
   var rows = [
     ['/', 'Focus search'],
     [isMac() ? '⌘K' : 'Ctrl K', 'Command palette (desktop)'],
-    ['g then l / r / m / s', 'Jump to Live, Recordings, Monitor, Settings'],
+    ['g then l / y / r / m / s', 'Jump to Live, Yard, Recordings, Monitor, Settings'],
+    ['← / →', 'In the yard: the visitor before or after'],
     ['Arrows', 'Move through the clip grid or the calendar'],
     ['Enter', 'Open the focused clip or day'],
     ['Space', 'Toggle selection in selection mode'],
@@ -1110,7 +1114,7 @@ function notFoundView() {
       root.appendChild(h('div.empty.empty--error',
         h('div.empty__art', icon('alert', { size: 'lg' })),
         h('h2.empty__title', 'No screen answers to that address'),
-        h('p.empty__body', 'The app has four surfaces: Live, Recordings, Monitor and Settings.'),
+        h('p.empty__body', 'The app has five surfaces: Live, Yard, Recordings, Monitor and Settings.'),
         h('p.empty__endpoint', { text: ctx.url }),
         h('div.empty__actions',
           h('a.btn.btn--primary', { href: router.href('/recordings') },

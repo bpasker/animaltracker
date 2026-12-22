@@ -744,19 +744,24 @@ code,.code{
 /* Theme switch is a .seg of three; on a narrow bar it drops to glyphs, and
    the aria-label (which names the resolved theme) carries the meaning. */
 .themeswitch{ flex:none }
-/* The 640px arm is for the mobile top bar. The 1024-1279 arm matters because
+/* The 640px arm is for the mobile top bar. The 1024-1399 arm matters because
    the desktop appbar only EXISTS at >=1024px, so a max-width:640px rule could
-   never collapse it -- and brand + four tabs + search + Actions + three
+   never collapse it -- and brand + five tabs + search + Actions + three
    labelled theme buttons overflow the bar in that range. */
-@media (min-width: 1024px) and (max-width: 1279px){
+@media (min-width: 1024px) and (max-width: 1399px){
   /* The bar still does not fit once the theme labels are gone: the wordmark is
      decoration and the search field had been squeezed to ~26px, which is
      useless. Drop the wordmark, keep the mark, and search stays usable. */
   .brand__name{ display:none }
 }
-@media (max-width: 640px), (min-width: 1024px) and (max-width: 1279px){
+@media (max-width: 640px), (min-width: 1024px) and (max-width: 1399px){
   .themeswitch .seg__btn{ padding-inline:var(--s-3) }
   .themeswitch .seg__btn .btn__label{ display:none }
+}
+@media (min-width: 1024px) and (max-width: 1179px){
+  .shell > .appbar{ gap:var(--s-3) }
+  .appbar__tabs .tab{ padding-inline:var(--s-3) }
+  .appbar__end > .btn .btn__label{ display:none }
 }
 
 
@@ -1759,7 +1764,7 @@ code,.code{
    phone; min-width media queries scale up. Breakpoints: 640 / 1024 / 1440.
 
    NAVIGATION MODEL
-     < 1024px   sticky .topbar  +  fixed .tabbar (4 tabs). No rail; the rail's
+     < 1024px   sticky .topbar  +  fixed .tabbar (5 tabs). No rail; the rail's
                 content is rendered inside the filter .sheet instead.
      >=1024px   sticky .appbar (64px) + optional 260px .rail. No tab bar.
 
@@ -2192,7 +2197,7 @@ code,.code{
   bottom:0;
   z-index:var(--z-nav);
   display:grid;
-  grid-template-columns:repeat(4,1fr);
+  grid-template-columns:repeat(5,1fr);
   border-top:1px solid var(--c-line-soft);
   background:var(--c-overlay-solid);
   background:var(--c-overlay);

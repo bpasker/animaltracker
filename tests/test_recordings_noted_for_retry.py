@@ -43,9 +43,9 @@ def test_a_writer_that_drains_too_slowly_is_noted_once_it_is_done(tmp_path, monk
     writer = StreamingClipWriter(storage.build_event_temp_avi("cam1", EVENT_TS), fps=10)
     let_go, encode = threading.Event(), writer._encode
 
-    def slow_disk(frame):
+    def slow_disk(frame, ts=None):
         let_go.wait(10)
-        encode(frame)
+        encode(frame, ts)
 
     monkeypatch.setattr(writer, "_encode", slow_disk)
     for i in range(5):

@@ -201,6 +201,35 @@ The system uses a two-stage detection approach:
   a person's shadow nor part of a track dropped as one (`_evidence_frames`).
   The live path's false-positive gate must use it, never a recount of the
   processing log, which still holds the shadow frames.
+  Before a clip is given up for want of an animal, `_look_closer` analyses it
+  again just where the live detector saw something (half a second around each
+  sighting, at most half of `max_frames`), because an even sample of 110 frames
+  steps over a two-second visit: the household's dog and a squirrel were
+  deleted that way in one day, each named on one frame (2026-12-19). It is
+  held to the same bar, and its answer counts only where it keeps the clip;
+  otherwise the even one stands. So it can turn a delete into a keep and never
+  the reverse, and a clip the even look keeps is not touched. A closer look
+  that could not be made is a failed job, never grounds to delete.
+  It is told what the even look knew, or it brings back what that one rightly
+  dropped: the people of the clip (`PeopleOfClip`; the closer look sees only
+  the moments they were taken for an animal, and kept someone crouching as a
+  crow), and the excluded animals (`_could_be_excluded`). Where its frames
+  would lie no closer than the even ones it is not made.
+  The sightings are `EventState.sightings` (those that opened the event
+  included, the weak ones that only sustain it not);
+  `StreamingClipWriter.frames_at` turns them into frames of the clip by
+  capture time, never by the frame rate, which is wrong once the encoder has
+  shed frames. `_park_sightings` writes them to the sidecar as `seen_live`
+  before the analysis waits its turn, and the analysis keeps them there, so
+  the recovery sweep and a reanalysis look in the same places.
+  Measured 2026-12-21 (`tmp/closer-look-2026-12-21/`) over 24 clips of real
+  animals with 2 to 5 sightings, from every start of the even grid: 11 of
+  them could be deleted before, 4 still can (cam1 5 of 11, now none;
+  jessDahuaBack 6 of 13, now 4). What it does not save is an animal the model
+  never names: "animal" under `post_analysis_generic_confidence` leaves no
+  trace, and three of those four are plain night rabbits read so on dozens of
+  frames. The fixed object at the wood's edge on jessDahuaBack gets through a
+  little more often (event-sized pieces of its clip: 74%, was 69%).
   An excluded species has no vote in the clip's name (`_weigh_exclusions`),
   nor do generic labels on its branch ("animal", "rodent" beside a squirrel):
   the clip is named for an excluded animal only when the rest of it falls
@@ -297,8 +326,9 @@ The system uses a two-stage detection approach:
   no analysis sidecar and runs them, newest first, one at a time, only while
   no live event needs the post-processor; no alert, no false-positive delete.
   "No analysis sidecar" is `has_analysis_sidecar`: no `.log.json`, an empty
-  one, or one holding only the PTZ decisions the pipeline parks there, which
-  is what a failed analysis leaves on a PTZ camera. A job whose detector raised
+  one, or one holding only what the pipeline parks there: the live sightings
+  (`seen_live`), and on a PTZ camera the PTZ decisions a failed analysis
+  leaves. A job whose detector raised
   on half or more of the sampled frames, whose clip could not be read through,
   or whose log could not be written returns `success=False` and leaves no new
   log, so it lands here; a result with any `inference_errors` or

@@ -227,6 +227,20 @@ class NonAnimalBoxes:
         return False
 
 
+class PeopleOfClip:
+    """The people (and vehicles) one or more looks at a clip have found in it.
+
+    The closer look (``ClipPostProcessor._look_closer``) sees half a second
+    around the moments a person was taken for an animal, so it must be told of
+    them: on its own it had nobody to compare with, and kept a clip of someone
+    crouching as a crow.
+    """
+
+    def __init__(self) -> None:
+        self.seen = PeopleSeen()
+        self.boxes = NonAnimalBoxes()
+
+
 class ClipReader:
     """Reads the frames of a clip in order, and knows why it stopped.
 
@@ -268,15 +282,21 @@ class ClipReader:
     def release(self) -> None:
         self.cap.release()
 
-    def sampled(self, every: int) -> Iterator[Tuple[int, np.ndarray]]:
+    def sampled(self, every: int, within: Optional[List[Tuple[int, int]]] = None,
+                ) -> Iterator[Tuple[int, np.ndarray]]:
         """``(frame index, frame)`` for every ``every``-th frame of the clip.
+
+        ``within`` leaves out those outside these stretches (first, last), and
+        reading stops after the last of them.
 
         The frames between are only grabbed: converting them to BGR for
         nobody was a third to a half of the time spent reading a clip.
         """
         while True:
             index = self.frames_read
-            if index % every:
+            if within is not None and all(index > last for _, last in within):
+                return
+            if index % every or not (within is None or any(a <= index <= b for a, b in within)):
                 ok, frame = self.cap.grab(), None
             else:
                 ok, frame = self.cap.read()
@@ -472,6 +492,23 @@ WILD_SAME_PLACE = 0.5
 # GPU never gets more than SpeciesNetDetector.CLASSIFIER_BATCH crops at a
 # time however many frames this is, so live checks do not wait on it.
 INFER_CHUNK_FRAMES = 8
+
+# The closer look (``ClipPostProcessor._look_closer``) at the moments the live
+# detector saw something: how far around each one, and how many frames in all
+# when the settings put no ceiling on the first look (else half of that).
+CLOSER_LOOK_AROUND_S = 0.5
+CLOSER_LOOK_FRAMES = 60
+
+
+def stretches_of(frames: Iterable[int], gap: float) -> List[Tuple[int, int]]:
+    """Frame numbers as stretches (first, last), where those no more than ``gap`` apart are one."""
+    found: List[Tuple[int, int]] = []
+    for frame in sorted(frames):
+        if found and frame - found[-1][1] <= gap:
+            found[-1] = (found[-1][0], frame)
+        else:
+            found.append((frame, frame))
+    return found
 
 
 @dataclass
@@ -817,6 +854,7 @@ class ClipPostProcessor:
         clip_path: Path,
         update_filename: bool = True,
         regenerate_thumbnails: bool = True,
+        seen_live: Optional[List[Tuple[int, int]]] = None,
     ) -> PostProcessResult:
         """Process a single video clip to improve its classification.
         
@@ -824,6 +862,9 @@ class ClipPostProcessor:
             clip_path: Path to the video file
             update_filename: Whether to rename the file if species changes
             regenerate_thumbnails: Whether to create new detection thumbnails
+            seen_live: The stretches (first, last frame) in which the live
+                detector saw an animal; None takes what the clip's log from
+                an earlier analysis says (see ``_look_closer``)
             
         Returns:
             PostProcessResult with details of the processing
@@ -873,10 +914,11 @@ class ClipPostProcessor:
         tracker = None
         reader = ClipReader(clip_path, cap)
         total_frames = reader.total_frames
+        people_of_clip = PeopleOfClip()
         
         try:
             species_results, raw_detection_count, filtered_count, processing_log, tracking_summary, video_metadata, tracker = \
-                self._analyze_video(reader)
+                self._analyze_video(reader, people_of_clip=people_of_clip)
             # The frames the detector was really shown. This used to be worked
             # out from the configured sample rate, which the analysis itself
             # treats as "choose for me" when it is 0 (and, without tracking,
@@ -937,6 +979,20 @@ class ClipPostProcessor:
                 video_metadata.get("first_inference_error", "unknown error"),
             )
         
+        if seen_live is None:
+            seen_live = self._read_seen_live(clip_path)
+        # A clip nobody could see all of is kept whatever was found in it.
+        if seen_live and not (inference_errors or reader.unread_frames):
+            found = (species_results, raw_detection_count, filtered_count, processing_log,
+                     tracking_summary, video_metadata, tracker)
+            found, errors, error = self._look_closer(clip_path, seen_live, found, people_of_clip)
+            inference_errors += errors
+            if error:
+                return failed(error)
+            (species_results, raw_detection_count, filtered_count, processing_log,
+             tracking_summary, video_metadata, tracker) = found
+            frames_analyzed = int(video_metadata.get("frames_inferred") or 0)
+
         # Count how many frames had no animal detected (blank frames)
         blank_frame_count = sum(1 for entry in processing_log 
                                 if entry.event == "detector_filtered" and entry.reason == "no_animal_detected")
@@ -1007,6 +1063,7 @@ class ClipPostProcessor:
             working_path, processing_log, tracking_summary, video_metadata,
             thumbnails=thumbnails_saved if regenerate_thumbnails else None,
             ptz_decisions=carried_ptz_decisions,
+            seen_live=seen_live,
         )
         if not log_saved:
             # Most likely the archive is full. Renamed without its log, the
@@ -1080,19 +1137,130 @@ class ClipPostProcessor:
             success=True,
         )
     
+    def _look_closer(
+        self, clip_path: Path, seen_live: List[Tuple[int, int]], found: tuple, people_of_clip: PeopleOfClip,
+    ) -> Tuple[tuple, int, Optional[str]]:
+        """Look again where the live detector saw something, before a clip is given up.
+
+        The analysis samples a clip evenly, so an animal that crosses the
+        picture in two seconds is on a handful of the frames it sees. Named on
+        only one of them it falls short of ``min_detection_frames``, and the
+        live path deletes the clip: the household's own dog and a squirrel
+        went that way in one day (2026-12-19). The live detector had seen both
+        several times, so its sightings say where to look closely. The bar
+        stays what it is; only the frames it is measured on change.
+
+        ``found`` is what ``_analyze_video`` returned. It comes back as it is
+        unless the live path would delete the clip for want of an animal, and
+        unless the closer look finds one it would keep the clip for: this can
+        save a clip and never cost one, and no other clip is touched. People
+        are not a find, or everyone who walks past would be kept; nor is a
+        generic label ("rodent") where the even look saw an excluded animal
+        that fits it. Where the live detector saw something for so long that
+        there are no more frames to spend on it than the even look had, there
+        is nothing closer to see.
+
+        Returns the result to go by, on how many frames the detector raised,
+        and an error where the clip could not be looked at: that says nothing
+        about what is in it.
+        """
+        metadata = found[5]
+        if not self._verdict(found)[0]:
+            return found, 0, None
+        around = int(round(metadata["fps"] * CLOSER_LOOK_AROUND_S))
+        end = metadata["total_frames"] - 1
+        within = stretches_of(
+            (frame for first, last in seen_live if first <= end
+             for frame in range(max(0, first - around), min(end, last + around) + 1)), gap=1)
+        if not within or self._closer_look_stride(within) >= metadata["actual_sample_rate"]:
+            return found, 0, None
+        reader = ClipReader(clip_path, cv2.VideoCapture(str(clip_path)))
+        try:
+            if not reader.cap.isOpened():
+                return found, 0, "the clip could not be opened for a closer look"
+            closer = self._analyze_video(reader, within, people_of_clip)
+        finally:
+            reader.release()
+        looked = closer[5]
+        frames, errors = looked["frames_inferred"], looked["inference_errors"]
+        if reader.error or errors * 2 >= max(1, frames):
+            return found, errors, reader.error or (
+                f"the detector failed on {errors} of {frames} frames of the closer look")
+        # Held to the minimums even where it had fewer frames than they ask.
+        nothing, excluded, name = self._verdict(closer, max(frames, metadata.get("frames_inferred") or 0))
+        kept = not (nothing or excluded or name == PERSON or self._could_be_excluded(name, found[0]))
+        LOGGER.info(
+            "[CLOSER_LOOK] %s: %d of %d evenly spaced frames showed an animal; of %d where the live detector "
+            "saw one, %d do (%s): %s", clip_path.name, metadata.get("detection_frames") or 0,
+            metadata.get("frames_inferred") or 0, frames, looked.get("detection_frames") or 0, name,
+            "going by those" if kept else "no reason to keep the clip")
+        if not kept:
+            return found, errors, None
+        looked["first_look"] = {key: metadata.get(key) for key in (
+            "actual_sample_rate", "frames_inferred", "detection_frames")}
+        closer[3].append(ProcessingLogEntry(
+            frame_idx=-1, event="closer_look", species=name, confidence=0.0,
+            reason=f"{metadata.get('detection_frames') or 0} of {metadata.get('frames_inferred') or 0} evenly "
+                   f"spaced frames showed an animal, too few to go by. Looked at {frames} where the live "
+                   f"detector saw one: {looked.get('detection_frames') or 0} do",
+        ))
+        return closer, errors, None
+
+    def _verdict(self, found: tuple, frames: Optional[int] = None) -> Tuple[bool, bool, str]:
+        """Of what ``_analyze_video`` returned: whether the live path would
+        delete the clip for want of an animal, whether for an excluded one,
+        and the clip's name."""
+        species_results, _, _, _, tracking_summary, metadata, tracker = found
+        end = _Conclusion(
+            species_results, tracking_summary, tracker, metadata.get("detection_frames") or 0,
+            list(metadata.get("species_set_aside") or ()), bool(metadata.get("cautious_names")))
+        if frames is None:
+            frames = int(metadata.get("frames_inferred") or 0)
+        return (*self._goes(end, frames), self._name_of(end))
+
+    def _could_be_excluded(self, name: str, species: Iterable[str]) -> bool:
+        """Whether ``name`` is a label above the family for an excluded animal among ``species``."""
+        excludes = {normalize_species_label(s) for s in self.settings.exclude_species}
+        lineage = species_lineage(name)
+        return species_rank(name) < FAMILY_RANK and any(
+            species_lineage(s)[:len(lineage)] == lineage
+            for s in species if excludes and species_matches_exclude(s, excludes))
+
+    def _closer_look_stride(self, within: List[Tuple[int, int]]) -> int:
+        """Every how many frames the closer look samples these stretches."""
+        ceiling = int(getattr(self.settings, 'max_frames', 0) or 0)
+        spend = max(1, ceiling // 2) if ceiling > 0 else CLOSER_LOOK_FRAMES
+        return max(1, -(-sum(last - first + 1 for first, last in within) // spend))
+
     @staticmethod
-    def _read_ptz_decisions(clip_path: Path) -> Optional[list]:
-        """The PTZ decisions recorded in the clip's current sidecar, if any."""
+    def _read_sidecar(clip_path: Path) -> dict:
+        """The clip's current log; empty when there is none to read."""
         import json
 
-        log_path = clip_path.with_suffix('.log.json')
         try:
-            with open(log_path, 'r') as f:
+            with open(clip_path.with_suffix('.log.json'), 'r') as f:
                 data = json.load(f)
         except (OSError, ValueError):
-            return None
-        decisions = data.get('ptz_decisions') if isinstance(data, dict) else None
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    @classmethod
+    def _read_ptz_decisions(cls, clip_path: Path) -> Optional[list]:
+        """The PTZ decisions recorded in the clip's current sidecar, if any."""
+        decisions = cls._read_sidecar(clip_path).get('ptz_decisions')
         return decisions if isinstance(decisions, list) and decisions else None
+
+    @classmethod
+    def _read_seen_live(cls, clip_path: Path) -> List[Tuple[int, int]]:
+        """Where the live detector saw an animal, from the clip's current sidecar.
+
+        A reanalysis needs it too: without it, a clip only the closer look
+        found the animal in would lose its name.
+        """
+        try:
+            return [(int(first), int(last)) for first, last in cls._read_sidecar(clip_path).get('seen_live') or ()]
+        except (TypeError, ValueError):
+            return []
 
     def _save_processing_log(
         self,
@@ -1102,6 +1270,7 @@ class ClipPostProcessor:
         video_metadata: Optional[Dict] = None,
         thumbnails: Optional[List[Path]] = None,
         ptz_decisions: Optional[list] = None,
+        seen_live: Optional[List[Tuple[int, int]]] = None,
     ) -> bool:
         """Save processing log as JSON file alongside clip. False if it could not be.
 
@@ -1113,7 +1282,8 @@ class ClipPostProcessor:
         regenerated) leaves the key out so a stale list is never recorded.
         ``ptz_decisions`` are the event's PTZ decisions from an earlier
         sidecar; they go last, where the pipeline appends them, so writing
-        the log again does not lose them.
+        the log again does not lose them. ``seen_live`` are the stretches in
+        which the live detector saw an animal, for the next analysis.
         """
         from dataclasses import asdict
         
@@ -1162,6 +1332,8 @@ class ClipPostProcessor:
             }
             if thumbnails is not None:
                 log_data["thumbnails"] = [{"file": Path(p).name} for p in thumbnails]
+            if seen_live:
+                log_data["seen_live"] = [list(stretch) for stretch in seen_live]
             log_data["log_entries"] = [asdict(entry) for entry in processing_log]
             if ptz_decisions:
                 log_data["ptz_decisions"] = ptz_decisions
@@ -1183,7 +1355,7 @@ class ClipPostProcessor:
             return False
 
     def _inferred_frames(
-        self, reader: ClipReader, every: int,
+        self, reader: ClipReader, every: int, within: Optional[List[Tuple[int, int]]] = None,
     ) -> Iterator[Tuple[int, np.ndarray, object]]:
         """``(frame index, frame, answer)`` for each sampled frame, in order.
 
@@ -1193,7 +1365,7 @@ class ClipPostProcessor:
         # A detector that is not a BaseDetector may offer ``infer`` alone.
         infer_batch = getattr(self.detector, "infer_batch", None) or functools.partial(
             BaseDetector.infer_batch, self.detector)
-        sampled = reader.sampled(every)
+        sampled = reader.sampled(every, within)
         while True:
             chunk = list(itertools.islice(sampled, INFER_CHUNK_FRAMES))
             if not chunk:
@@ -1220,9 +1392,16 @@ class ClipPostProcessor:
     def _analyze_video(
         self, 
         reader: ClipReader,
+        within: Optional[List[Tuple[int, int]]] = None,
+        people_of_clip: Optional[PeopleOfClip] = None,
     ) -> Tuple[Dict[str, SpeciesResult], int, int, List[ProcessingLogEntry], Optional[Dict], Dict, Optional['ObjectTracker']]:
         """Analyze video frames and collect species detections.
         
+        Samples the whole clip evenly, or with ``within`` only these
+        stretches (first, last frame) of it, as closely as
+        ``_closer_look_stride`` allows. ``people_of_clip`` holds the people
+        an earlier look found, and takes in those this one finds.
+
         Uses object tracking (if enabled) to consolidate classifications for 
         the same animal across frames, producing one species per tracked object.
         
@@ -1261,6 +1440,9 @@ class ClipPostProcessor:
                 )
                 actual_sample_rate = needed
 
+        if within is not None:
+            actual_sample_rate = self._closer_look_stride(within)
+
         effective_fps = fps / actual_sample_rate
         
         # Build video metadata for logging
@@ -1272,7 +1454,8 @@ class ClipPostProcessor:
             "actual_sample_rate": actual_sample_rate,
             "effective_fps": effective_fps,
             "duration_seconds": total_frames / fps if fps > 0 else 0,
-            "frames_to_analyze": (total_frames + actual_sample_rate - 1) // actual_sample_rate,
+            "frames_to_analyze": (total_frames + actual_sample_rate - 1) // actual_sample_rate
+            if within is None else sum(b // actual_sample_rate - (a - 1) // actual_sample_rate for a, b in within),
         }
         
         LOGGER.info("Video fps=%.1f, sample_rate=%d (effective %.1f fps, tracking=%s)", 
@@ -1294,19 +1477,21 @@ class ClipPostProcessor:
         resembles: Dict[Tuple, Tuple[str, float]] = {}
         # What the detector was sure is a person, and every animal's look, to
         # tell the people it took for one.
-        people = PeopleSeen()
+        people_of_clip = people_of_clip or PeopleOfClip()
+        people = people_of_clip.seen
         looks: Dict[Tuple, np.ndarray] = {}
 
         species_results: Dict[str, SpeciesResult] = {}
         raw_detection_count = 0
         filtered_count = 0
         processing_log: List[ProcessingLogEntry] = []
-        non_animal_boxes = NonAnimalBoxes()  # person/vehicle boxes, for the shadow test
+        non_animal_boxes = people_of_clip.boxes  # person/vehicle boxes, for the shadow test
+        non_animal_boxes.look_alikes = set()     # an earlier look's are not this one's
         frames_inferred = 0   # sampled frames handed to the detector
         inference_errors = 0  # ...on which it raised
         first_error: Optional[str] = None
         
-        for frame_idx, frame, infer_result in self._inferred_frames(reader, actual_sample_rate):
+        for frame_idx, frame, infer_result in self._inferred_frames(reader, actual_sample_rate, within):
             frames_inferred += 1
             try:
                 if isinstance(infer_result, Exception):
@@ -2434,12 +2619,16 @@ class ClipPostProcessor:
                 emptied += 1
         return emptied
 
+    def _name_of(self, end: _Conclusion) -> str:
+        """The name a clip gets on this."""
+        return self._select_best_species(
+            {name: r for name, r in end.species_results.items() if name not in end.set_aside},
+            cautious=end.cautious)[0] or "animal"
+
     def _goes(self, end: _Conclusion, frames_inferred: int) -> Tuple[bool, bool]:
         """Whether the live path would delete the clip on this: for want of an
         animal, and for an excluded one."""
-        species = self._select_best_species(
-            {name: r for name, r in end.species_results.items() if name not in end.set_aside},
-            cautious=end.cautious)[0] or "animal"
+        species = self._name_of(end)
         summary = end.tracking_summary
         tracks = (summary.get("animal_tracks", summary.get("total_tracks", 0)) if summary
                   else len(end.species_results))

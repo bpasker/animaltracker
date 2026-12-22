@@ -214,8 +214,8 @@ def test_one_chunk_of_frames_is_in_memory_at_a_time(tmp_path, monkeypatch):
     read, held = [], []
     real = postprocess.ClipReader.sampled
 
-    def watched(self, every):
-        for index, frame in real(self, every):
+    def watched(self, every, within=None):
+        for index, frame in real(self, every, within):
             read.append(weakref.ref(frame))
             held.append(sum(ref() is not None for ref in read))
             yield index, frame

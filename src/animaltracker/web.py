@@ -3104,6 +3104,9 @@ class WebServer:
         try:
             with open(log_path, 'r') as f:
                 log_data = json.load(f)
+            if isinstance(log_data, dict) and not log_data.keys() - {'clip', 'seen_live'}:
+                # Parked for an analysis that has not finished: no log yet.
+                return 200, {'exists': False, 'message': 'This recording has not been analyzed yet.'}
             return 200, {'exists': True, 'data': log_data}
         except Exception as e:
             LOGGER.warning("Failed to read processing log: %s", e)

@@ -270,7 +270,7 @@ class _Reader:
     def read(self):
         return True, np.zeros((4, 4, 3), np.uint8)
 
-    def sampled(self, every):
+    def sampled(self, every, within=None):
         for i in range(0, self.total_frames, every):
             yield i, np.zeros((4, 4, 3), np.uint8)
 

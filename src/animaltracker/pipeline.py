@@ -13,7 +13,7 @@ import functools
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Iterator, List, NamedTuple, Optional, Dict
+from typing import Callable, Iterator, List, NamedTuple, Optional, Dict, Tuple
 from urllib.parse import urlsplit
 
 import cv2
@@ -410,10 +410,15 @@ class EventState:
     subject_boxes: List[tuple] = field(default_factory=list)
     # Detection frames on which only a weaker box kept the event open.
     sustained_frames: int = 0
+    # Capture times of the frames with an accepted detection, the ones that
+    # opened the event included. The analysis samples the clip evenly and can
+    # step over a short visit: these tell it where to look again.
+    sightings: List[float] = field(default_factory=list)
 
     def update(self, detections: List[Detection], frame_ts: float, frame: np.ndarray, frame_idx: Optional[int] = None) -> None:
         self.last_detection_ts = frame_ts
         if detections:
+            self.sightings.append(frame_ts)
             self.last_accepted_bboxes = [list(det.bbox) for det in detections]
             self.subject_boxes.extend((frame_ts, list(det.bbox)) for det in detections)
         self.subject_boxes = [
@@ -631,6 +636,8 @@ class StreamWorker:
     # One transcode at a time across all cameras (see TranscodeTurns). The job
     # is seconds to a couple of minutes, so the queue stays short.
     _transcodes: TranscodeTurns = TranscodeTurns()
+    # Capture times of the detections that have not opened an event yet.
+    pending_sightings: Tuple[float, ...] = ()
     # Skip counters for the perf window, also set in __init__; class defaults
     # so a worker built without it (tests use object.__new__) can count.
     perf_frames_skipped_blur: int = 0
@@ -1086,7 +1093,7 @@ class StreamWorker:
                         else:
                             # cap.read() returns a fresh ndarray each call, so
                             # writing by reference is safe -- no copy needed.
-                            self.event_state.clip_writer.write(frame)
+                            self.event_state.clip_writer.write(frame, frame_ts)
 
                         # Force-close events that exceed max duration (prevents memory leak)
                         max_duration = self.runtime.general.clip.max_event_seconds
@@ -1203,11 +1210,37 @@ class StreamWorker:
                              name=f"keep-{self.camera.id}").start()
         return recording
 
+    @staticmethod
+    def _stretches_seen_live(writer: Optional[StreamingClipWriter],
+                             sightings: List[float]) -> List[Tuple[int, int]]:
+        """The event's live sightings as stretches (first, last frame) of its clip."""
+        from .postprocess import stretches_of
+
+        if writer is None or not sightings:
+            return []
+        return stretches_of(writer.frames_at(sightings), gap=writer.fps)
+
+    def _park_sightings(self, clip_path: Path, seen_live: List[Tuple[int, int]]) -> None:
+        """Write the sightings beside the clip before its analysis waits its turn.
+
+        They exist nowhere else. The analysis that finishes puts them in its
+        log, but a restart or a failure leaves the clip to the recovery sweep,
+        which must know where to look too.
+        """
+        if not seen_live or not self._analyses_saved_clip():
+            return
+        try:
+            write_json_atomically(clip_path.with_suffix('.log.json'),
+                                  {'clip': clip_path.name, 'seen_live': seen_live})
+        except Exception as e:  # noqa: BLE001 - the clip and its analysis matter more
+            LOGGER.warning("Could not note where %s was seen in %s: %s", self.camera.id, clip_path.name, e)
+
     def _reset_pending_detection(self) -> None:
         """Forget a run of detections that has not opened an event yet."""
         self.pending_detection_start_ts = None
         self.pending_detection_count = 0
         self.pending_detection_gap = 0
+        self.pending_sightings = ()
 
     async def _close_event_left_open_offline(self) -> None:
         """Close an event the stream dropped out from under, once it has gone idle.
@@ -1255,7 +1288,8 @@ class StreamWorker:
             max_pending=max(300, int(pre_seconds * 30)),
         )
         cutoff = start_ts - pre_seconds
-        seeded = writer.seed(frame for ts, frame in buffered if ts >= cutoff)
+        pre_roll = [(ts, frame) for ts, frame in buffered if ts >= cutoff]
+        seeded = writer.seed([frame for _ts, frame in pre_roll], [ts for ts, _frame in pre_roll])
         LOGGER.debug(
             "Seeded clip writer for %s with %d pre-roll frames at %.1f fps (%s)",
             self.camera.id, seeded, writer.fps, _every_nth_frame(writer.stride),
@@ -2060,9 +2094,7 @@ class StreamWorker:
                 self.pending_detection_gap += 1
                 # Only reset if gap exceeds tolerance (3 consecutive empty frames)
                 if self.pending_detection_gap > 3:
-                    self.pending_detection_start_ts = None
-                    self.pending_detection_count = 0
-                    self.pending_detection_gap = 0
+                    self._reset_pending_detection()
             await self._maybe_close_event(ts)
             return
         
@@ -2076,6 +2108,7 @@ class StreamWorker:
             if self.pending_detection_start_ts is None:
                 self.pending_detection_start_ts = ts
                 self.pending_detection_count = 1
+                self.pending_sightings = (ts,)
                 return # Wait for more frames
             
             self.pending_detection_count += 1
@@ -2084,12 +2117,12 @@ class StreamWorker:
             frames_met = self.pending_detection_count >= self.camera.thresholds.min_frames
             
             if not (duration_met and frames_met):
+                self.pending_sightings += (ts,)
                 return # Still waiting for both conditions
             
             # Duration AND frame count met, start event
-            self.pending_detection_start_ts = None
-            self.pending_detection_count = 0
-            self.pending_detection_gap = 0
+            opened_by = list(self.pending_sightings)
+            self._reset_pending_detection()
             LOGGER.info("Started tracking %s on %s (%.2f)", primary.species, self.camera.id, primary.confidence)
             
             # Create tracker for this event if enabled.
@@ -2107,6 +2140,7 @@ class StreamWorker:
                 last_detection_ts=ts,
                 tracker=event_tracker,
                 collect_key_frames=not self._analyses_saved_clip(),
+                sightings=opened_by,
             )
             # Pre-event frames are flushed into the streaming clip writer
             # the next time the stream loop sees a frame for this event
@@ -2480,7 +2514,7 @@ class StreamWorker:
         # Capture reference to exclusion check method
         species_matches_exclude = self._species_matches_exclude
         
-        def _finalize_event_body(frame_count, camera_id, start_ts, clip_format, ctx_base, priority, sound, destinations, species_key_frames, ptz_decisions, detector_config, clip_path):
+        def _finalize_event_body(frame_count, camera_id, start_ts, clip_format, ctx_base, priority, sound, destinations, species_key_frames, ptz_decisions, detector_config, clip_path, seen_live):
             """Analyse the saved clip, then alert. Runs on an analysis worker.
 
             Split-model architecture:
@@ -2493,7 +2527,8 @@ class StreamWorker:
             ``clip_path`` is already on disk: ``finalize_event`` transcoded the
             streamed recording before it queued this job, so nothing here
             depends on the temp AVI and no full-resolution frame buffer is
-            ever held in RAM.
+            ever held in RAM. ``seen_live`` are the stretches of the clip in
+            which the live detector saw the animal.
             """
             # Acquire semaphore to limit concurrent post-processing (prevents RAM explosion)
             # This will block if too many clips are already being processed
@@ -2553,6 +2588,7 @@ class StreamWorker:
                             clip_path,
                             update_filename=True,
                             regenerate_thumbnails=True,
+                            seen_live=seen_live,
                         )
                         if result.success:
                             analysed = True
@@ -2775,7 +2811,7 @@ class StreamWorker:
                 # ``analyse`` asks for once this slot is free.
                 return clip_path, final_species
 
-        def finalize_event(writer, camera_id, start_ts, clip_format, ctx_base, priority, sound, destinations, species_key_frames, ptz_decisions, detector_config):
+        def finalize_event(writer, camera_id, start_ts, clip_format, ctx_base, priority, sound, destinations, species_key_frames, ptz_decisions, detector_config, sightings):
             """Save the event's clip now, then queue its analysis and alert.
 
             This half runs on the default executor and is short: claim the
@@ -2835,6 +2871,8 @@ class StreamWorker:
                 # decides how the next one records.
                 if writer is not None:
                     self._learn_record_stride(writer)
+                seen_live = self._stretches_seen_live(writer, sightings)
+                self._park_sightings(clip_path, seen_live)
 
                 def analyse() -> None:
                     passed_on = False
@@ -2842,7 +2880,7 @@ class StreamWorker:
                         alerted = _finalize_event_body(
                             frame_count, camera_id, start_ts, clip_format, ctx_base,
                             priority, sound, destinations, species_key_frames, ptz_decisions,
-                            detector_config, clip_path,
+                            detector_config, clip_path, seen_live,
                         )
                         # A second opinion on the alerted clip (review.py),
                         # on a worker of its own so that the next clip's
@@ -2906,6 +2944,7 @@ class StreamWorker:
         writer = event.clip_writer
         event.clip_writer = None
         start_ts = event.start_ts
+        sightings = list(event.sightings)
         self.event_state = None
 
         # Event boundary cleanup: reset the persistent ObjectTracker so the
@@ -2955,6 +2994,7 @@ class StreamWorker:
             species_key_frames,
             ptz_log,
             detector_cfg,  # Pass detector config for split-model post-processing
+            sightings,
         )
 
     def _analyze_clip_frames(self, frames: List[tuple], num_samples: int = None) -> tuple[str, float]:

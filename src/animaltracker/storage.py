@@ -1,7 +1,9 @@
 """Storage management for clips and logs."""
 from __future__ import annotations
 
+import bisect
 import fcntl
+import itertools
 import logging
 import os
 import re
@@ -125,6 +127,10 @@ class StreamingClipWriter:
     the animal in view and the event open for minutes more, while the log
     said nothing. So every ``GROWTH_CHECK_FRAMES`` the writer checks that
     the file grew, and logs an error once (``stalled_at``) when it did not.
+
+    Frames may come with their capture time. ``frames_at`` then says which
+    frame of the clip shows a given moment, which cannot be worked out from
+    the frame rate once frames have been shed.
     """
 
     GROWTH_CHECK_FRAMES = 30
@@ -153,7 +159,9 @@ class StreamingClipWriter:
         self._checked_frames: int = 0
         self._checked_size: int = 0
         self._failed: bool = False
-        self._pending: deque[np.ndarray] = deque()
+        self._pending: deque[tuple[np.ndarray, Optional[float]]] = deque()
+        # Capture time of each frame in the file, in order (NaN: not known).
+        self._frame_times: list[float] = []
         self._cv = threading.Condition()
         self._closing = False
         self._thread = threading.Thread(
@@ -169,22 +177,25 @@ class StreamingClipWriter:
         self._offered += 1
         return keep
 
-    def seed(self, frames: Iterable[np.ndarray]) -> int:
-        """Queue pre-roll frames ahead of any live frame; returns how many."""
+    def seed(self, frames: Iterable[np.ndarray], times: Optional[Iterable[float]] = None) -> int:
+        """Queue pre-roll frames ahead of any live frame; returns how many.
+
+        ``times`` are their capture times, one a frame.
+        """
         queued = 0
         with self._cv:
             if self._closing:
                 return 0
-            for frame in frames:
+            for frame, ts in zip(frames, times if times is not None else itertools.repeat(None)):
                 if frame is not None and self._takes_next():
-                    self._pending.append(frame)
+                    self._pending.append((frame, ts))
                     queued += 1
             if queued:
                 self._cv.notify()
         return queued
 
-    def write(self, frame: np.ndarray) -> None:
-        """Queue one live frame.
+    def write(self, frame: np.ndarray, ts: Optional[float] = None) -> None:
+        """Queue one live frame, captured at ``ts``.
 
         Sheds the frame (and counts it) rather than block the caller when
         the backlog exceeds ``max_pending``.
@@ -198,8 +209,24 @@ class StreamingClipWriter:
             if len(self._pending) >= self.max_pending:
                 self.dropped_frames += 1
                 return
-            self._pending.append(frame)
+            self._pending.append((frame, ts))
             self._cv.notify()
+
+    def frames_at(self, times: Iterable[float], within: float = 1.0) -> List[int]:
+        """The clip's frames that show these moments, in order, each once.
+
+        The nearest one where that very frame was shed; a moment more than
+        ``within`` seconds from any frame of the clip is left out. For a
+        writer that has finished (``close``).
+        """
+        known = [(ts, index) for index, ts in enumerate(self._frame_times) if ts == ts]
+        found = set()
+        for ts in times if known else ():
+            at = bisect.bisect_left(known, (ts, 0))
+            nearest = min(known[max(0, at - 1):at + 1], key=lambda frame: abs(frame[0] - ts))
+            if abs(nearest[0] - ts) <= within:
+                found.add(nearest[1])
+        return sorted(found)
 
     @property
     def draining(self) -> bool:
@@ -262,12 +289,12 @@ class StreamingClipWriter:
                         self._cv.wait()
                     if not self._pending:
                         break  # closing and fully drained
-                    frame = self._pending.popleft()
-                self._encode(frame)
+                    frame, ts = self._pending.popleft()
+                self._encode(frame, ts)
         finally:
             self._release()
 
-    def _encode(self, frame: np.ndarray) -> None:
+    def _encode(self, frame: np.ndarray, ts: Optional[float] = None) -> None:
         try:
             if not self._ensure_open(frame):
                 return
@@ -277,6 +304,7 @@ class StreamingClipWriter:
                 return
             self._writer.write(frame)
             self.frame_count += 1
+            self._frame_times.append(float("nan") if ts is None else ts)
             if self.frame_count - self._checked_frames >= self.GROWTH_CHECK_FRAMES:
                 self._check_growth()
         except Exception as e:

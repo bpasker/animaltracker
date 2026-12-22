@@ -59,16 +59,19 @@ class RecordingWriter:
         self.fps, self.stride, self.capture_fps = fps, stride, fps
         self.seeded: list = []
         self.written: list = []
+        self.times: list = []           # the capture time that came with each frame
         self.frame_count = 0
         RecordingWriter.instances.append(self)
 
-    def seed(self, frames):
+    def seed(self, frames, times=None):
         self.seeded = [int(f[0, 0, 0]) for f in frames]
+        self.times += list(times)
         self.frame_count += len(self.seeded)
         return len(self.seeded)
 
-    def write(self, frame):
+    def write(self, frame, ts=None):
         self.written.append(int(frame[0, 0, 0]))
+        self.times.append(ts)
         self.frame_count += 1
 
     def close(self):
@@ -153,6 +156,13 @@ def test_frames_before_the_event_are_the_seed_and_none_repeats(tmp_path, monkeyp
     now = time.time()
     for i in range(-3, 0):                                   # frames -3..-1 captured before the event
         w.clip_buffer.push(now - 1 + i * 0.05, np.full((8, 8, 3), 200 + i, dtype=np.uint8))
+    captured, push = {}, w.clip_buffer.push
+
+    def watched(ts, frame):
+        captured[int(frame[0, 0, 0])] = ts
+        push(ts, frame)
+
+    w.clip_buffer.push = watched
 
     async def main() -> None:
         stop = asyncio.Event()
@@ -170,3 +180,6 @@ def test_frames_before_the_event_are_the_seed_and_none_repeats(tmp_path, monkeyp
     assert rec.seeded == [197, 198, 199, 1]
     assert rec.written == list(range(2, Camera.frames + 1))
     assert len(set(rec.seeded + rec.written)) == len(rec.seeded + rec.written)
+    # Each with its own capture time, by which a live sighting is found again.
+    assert rec.times[:3] == [now - 1 + i * 0.05 for i in range(-3, 0)]
+    assert rec.times[3:] == [captured[n] for n in [1] + rec.written]

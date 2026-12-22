@@ -196,7 +196,7 @@ var GENERAL_SECTIONS = [
         { key: 'clip.delete_if_no_animal', kind: 'switch',
           label: 'Delete clips with no animal', hint: 'When post-analysis finds nothing, delete the clip and skip the alert.' },
         { key: 'clip.min_detection_frames', kind: 'number', min: 1, max: 100, step: 1, int: true,
-          label: 'Minimum detection frames', hint: 'Sampled frames that must contain an animal before a clip counts as real.' },
+          label: 'Minimum detection frames', hint: 'Sampled frames that must contain an animal before a clip counts as real. A clip that falls short is looked at again, closely, where the live detector saw something.' },
         { key: 'clip.min_reptile_detection_frames', kind: 'number', min: 1, max: 100, step: 1, int: true, advanced: true,
           label: 'Minimum frames for reptiles', hint: 'Stricter floor for class-only reptile and amphibian labels, which pipes and hoses trigger.' }
       ] },

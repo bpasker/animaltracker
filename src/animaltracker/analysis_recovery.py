@@ -65,10 +65,11 @@ def sidecar_path(clip_path: Path) -> Path:
 
 
 # The pipeline also parks an event's PTZ decisions in the clip's sidecar
-# (pipeline.py, step 5.5). When the analysis failed, those are all the file
-# holds: ``{"clip": ..., "ptz_decisions": [...]}``. An analysis sidecar opens
-# with its timestamp and settings block, and decisions merged into one are
-# appended at the very end, so the first few hundred bytes tell the two apart
+# (pipeline.py, step 5.5), and before the analysis where the live detector saw
+# the animal (``StreamWorker._park_sightings``). Until an analysis has
+# finished, those are all the file holds: ``{"clip": ..., "seen_live": [...],
+# "ptz_decisions": [...]}``. An analysis sidecar opens
+# with its timestamp and settings block, and has these further down, so the first few hundred bytes tell the two apart
 # without parsing a file that can run to megabytes.
 _SIDECAR_HEAD_BYTES = 512
 
@@ -94,10 +95,10 @@ def has_analysis_sidecar(clip_path: Path) -> bool:
         return True
     if not head:
         return False
-    decisions_at = head.find(b'"ptz_decisions"')
-    if decisions_at < 0:
+    parked = [at for at in map(head.find, (b'"ptz_decisions"', b'"seen_live"')) if at >= 0]
+    if not parked:
         return True
-    return any(head.find(key, 0, decisions_at) >= 0 for key in (b'"timestamp"', b'"settings"'))
+    return any(head.find(key, 0, min(parked)) >= 0 for key in (b'"timestamp"', b'"settings"'))
 
 
 def is_unclassified_clip(clip_path: Path) -> bool:

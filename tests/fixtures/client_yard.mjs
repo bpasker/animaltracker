@@ -1,6 +1,6 @@
 // What the yard page needs on top of client_dom.mjs: a canvas that takes
-// drawing orders, films that play on the test's clock, pictures that load,
-// and a history that goes back. Import it before the page's modules.
+// drawing orders, films that play on the test's clock and pictures that load.
+// Import it before the page's modules.
 import { $, $$, boot, fire, serve, settle, status, tick } from './client_dom.mjs';
 
 const win = globalThis;
@@ -77,26 +77,7 @@ Object.getPrototypeOf(document.body).getBoundingClientRect = function () {
   return { left: 0, top: 0, width: w, height: h, right: w, bottom: h };
 };
 
-/* --- a history that goes back ---------------------------------------------- */
-const put = win.history.replaceState;             // the stub's: moves its location
-const entries = [{ url: '/app/recordings', state: null }];
-let here = 0;
-define('history', {
-  get state() { return entries[here].state; },
-  get length() { return entries.length; },
-  pushState(state, t, url) { entries.splice(++here, entries.length, { url, state }); put(null, '', url); },
-  replaceState(state, t, url) { entries[here] = { url: url || entries[here].url, state }; put(null, '', entries[here].url); },
-  go(n) {
-    const to = here + n;
-    if (to < 0 || to >= entries.length) return;
-    setTimeout(() => { here = to; put(null, '', entries[here].url); fire(win, 'popstate', { state: entries[here].state }); }, 5);
-  },
-  back() { this.go(-1); },
-  forward() { this.go(1); }
-});
 export const back = async () => { win.history.back(); await tick(900); };
-export const depth = () => here;
-export const at = () => win.location.pathname + win.location.search;
 
 /* --- a yard ----------------------------------------------------------------- */
 const line = (n, a, b) => Array.from({ length: n }, (_, i) => a + (b - a) * i / (n - 1));
@@ -132,6 +113,12 @@ export const server = {
       { id: 'raccoon', kind: 'animal', name: 'Raccoon', count: 1, came: 1, film: 'raccoon-1.mp4' }]
   },
   visits: { '2026-12-10': DAY, '2026-12-09': EVE, deer: DEER, raccoon: EVE, 'spotted-dog': DAY.slice(2) },
+  /* The archive behind the line about last night. */
+  archive: {
+    tag: '1', timezone: 'UTC', cameras: [{ id: 'back', name: 'Back Yard', location: 'Jess' }], names: [], pets: {},
+    visits: [{ who: 'Raccoon', camera: 'back', best: 0, species: [],
+      clips: [{ path: 'back/2026/12/10/1796936640_r.mp4', time: '2026-12-10T21:04:00Z', size: 1 }] }]
+  },
   answer: null                                    // a test's own, tried first
 };
 
@@ -139,6 +126,7 @@ serve(req => {
   const own = server.answer && server.answer(req);
   if (own !== undefined && own !== null) return own;
   if (req.path === '/api/yard') return server.index;
+  if (req.path === '/api/visits') return server.archive;
   const m = /^\/api\/yard\/([^/]+)\/(.+)$/.exec(req.path);
   if (!m || !server.visits[m[2]]) return m ? status(404, { error: 'Nobody is there any more' }) : undefined;
   const entry = server.index.views.find(v => v.id === m[2]);
@@ -149,10 +137,7 @@ serve(req => {
 
 /** The page at a URL, with its yard up and gone into. */
 export async function yard(base, url, wait) {
-  const { router } = await import(base + 'core/router.js');
-  router.register('/yard', (await import(base + 'views/yard.js')).view);
-  win.history.replaceState(null, '', url);
-  const app = await boot(base, url, ['recordings']);
+  const app = await boot(base, url, ['find', 'yard']);
   await tick(wait === undefined ? 4500 : wait);
   return app;
 }

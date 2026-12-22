@@ -72,23 +72,22 @@ def test_a_figure_the_server_could_not_read_is_unavailable_not_zero(run):
     assert out["toasts"] == []
 
 
-def test_a_missing_reading_neither_raises_nor_clears_an_alarm(run):
+def test_what_is_wrong_is_said_first_and_a_missing_reading_is_no_good_one(run):
     out = run(r"""
       let disk = 95;
       server.get['/api/monitor'] = () => reading({ disk_percent: disk });
       await startApp('/app/monitor');
-      const alarm = () => toasts().filter(t => t.title.includes('is critical')).map(t => t.title);
-      const raised = alarm();
+      const said = () => document.querySelector('.well__say').textContent;
+      const full = said();
       disk = null; await tick(6000);
-      const unread = alarm();
+      const unread = said();
       disk = 40; await tick(6000);
-      const recovered = alarm();
-      disk = null; await tick(6000);
-      report({ raised, unread, recovered, quiet: alarm() });
+      report({ full, unread, well: said(), toasts: toasts() });
     """)
-    assert len(out["raised"]) == 1 and "Disk" in out["raised"][0]
-    assert out["unread"] == out["raised"]
-    assert out["recovered"] == out["quiet"] == []
+    assert out["full"].startswith("The archive is 95% full.")
+    assert out["unread"] == "How full the archive is could not be read."
+    assert out["well"] == "All cameras and disks are well."
+    assert out["toasts"] == []
 
 
 def test_the_analysis_count_leaves_out_reviews_and_the_waiting(run):
@@ -105,8 +104,8 @@ def test_the_analysis_count_leaves_out_reviews_and_the_waiting(run):
       await tick(3000);
       report({ one, none: shown() });
     """)
-    assert out["one"] == "Species analysis: 1 clip in progress · 1 waiting"
-    assert out["none"] == "Species analysis: idle · none waiting"
+    assert out["one"] == "Species analysis: 1 clip in progress, 1 waiting"
+    assert out["none"] == "Species analysis: idle, none waiting"
 
 
 def test_a_log_range_that_is_over_is_read_once(run):
@@ -140,8 +139,8 @@ def test_the_log_filter_tells_cameras_of_one_name_apart(run):
       const select = document.querySelectorAll('select').find(s => s.options.some(o => o.value === 'cam1'));
       report(select.options.map(o => [o.value, o.textContent]));
     """)
-    assert out == [["", "All cameras"], ["cam1", "Front · cam1"], ["cam2", "Front · cam2"],
-                   ["cam3", "Back"], ["cam4", "cam4"]]
+    assert out == [["", "All cameras"], ["cam1", "Front, cam1"], ["cam2", "Front, cam2"],
+                   ["cam3", "Back"], ["cam4", "Cam4"]]
 
 
 def test_the_pause_button_says_it_pauses_the_figures_too(run):

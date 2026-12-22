@@ -34,6 +34,7 @@ from .analysis_recovery import RECOVERED_CLIP_LABEL, ClipAnalysisRegistry, Recov
 from .people import PERSON
 from .review import review_and_record, review_enabled
 from .species_names import species_could_include, species_rank
+from .pictures import PictureKeeper
 from .yard import YardKeeper, cameras_that_stay_put
 
 LOGGER = logging.getLogger(__name__)
@@ -2802,7 +2803,7 @@ class StreamWorker:
                 # Step 7: Find thumbnail for notification. The files the
                 # post-processor just wrote are checked by name first; a
                 # directory listing taken right after the rename can be stale
-                # on NFS and hide them (see postprocess._drop_directory_cache).
+                # on NFS and hide them (see storage.drop_directory_cache).
                 thumbnail_path = None
                 try:
                     chosen = pick_notification_thumbnail(saved_thumbnails, clip_path, final_species or "")
@@ -3604,6 +3605,8 @@ class PipelineOrchestrator:
             lambda: self.runtime.general.yard,
             busy=StreamWorker.analysis_registry.live_busy,
         )
+        # And the large pictures of the animals, likewise (see pictures.py).
+        pictures = PictureKeeper(self.storage.storage_root, busy=StreamWorker.analysis_registry.live_busy)
 
         # Start web server
         web_server = WebServer(
@@ -3621,6 +3624,7 @@ class PipelineOrchestrator:
         
         recovery.start()
         yard.start()
+        pictures.start()
         threading.Thread(
             target=self._save_unsaved_recordings,
             args=(orphan_event_temps, recovery),
@@ -3635,6 +3639,7 @@ class PipelineOrchestrator:
             self._orphan_stop.set()
             recovery.stop()
             yard.stop()
+            pictures.stop()
 
     # Seconds before a worker that died is started again; doubles with each
     # failure in a row up to the maximum, and starts over once a worker has

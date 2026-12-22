@@ -39,6 +39,10 @@ python -m animaltracker.cli --config config/cameras.yml pets learn --camera cam1
 # writes <storage>/yard, so try a change on a copy of the archive's paths
 python -m animaltracker.yard --storage /path/to/storage --camera cam1 --days 7
 
+# Make the large pictures by hand (the service does this by itself too); only
+# writes <storage>/pictures
+python -m animaltracker.pictures --storage /path/to/storage --camera cam1
+
 # Cleanup old clips (preview first)
 python -m animaltracker.cli --config config/cameras.yml cleanup --dry-run
 
@@ -354,8 +358,8 @@ The system uses a two-stage detection approach:
   log, so it lands here; a result with any `inference_errors` or
   `unread_frames` is never grounds for the false-positive delete.
   The API reports `analysis: running|queued|unfinished` for such clips and
-  the archive shows "Analyzing…" / "Awaiting analysis" / "Not analyzed"
-  instead of "No frame". `clip.recover_unfinished_clips` switches it off.
+  a visit's page says so and looks again until it is done.
+  `clip.recover_unfinished_clips` switches it off.
 - `storage.py` - `StorageManager` and `StreamingClipWriter`. An event records
   to `logs_root/event_temp/<camera>_<epoch>_<tag>.temp.avi`, the only copy
   until it is transcoded. `StreamWorker._save_event_clip` does that as soon as
@@ -412,7 +416,7 @@ The system uses a two-stage detection approach:
   prod box, `qwen3.5:4b`): four of the clip's accepted detections, boxed,
   and one question, "is there really a live animal in the box?". It only
   observes: the verdict goes into the sidecar as `review` and a `[REVIEW]`
-  log line, and the clip page shows it; nothing deletes, renames or holds
+  log line, and a visit's page shows it under "More"; nothing deletes, renames or holds
   back an alert on it. `clip.review_enabled` (off by default) runs it on
   every clip whose alert reached someone, on a worker thread of its own
   (`StreamWorker._review_workers`) so the next clip's analysis never waits
@@ -450,16 +454,16 @@ The system uses a two-stage detection approach:
   `FAMILY_RANK`), because SpeciesNet wavers between a dog and a coyote from
   frame to frame: track merging, the repeat-alert timer (`same_animal` in
   `notification.py`: a family and a species in it share a wait, two species do
-  not) and the archive's filters (a clip's `species_group`, "Deer" for a
-  White-tailed Deer).
+  not), the archive's filters (a clip's `species_group`) and the name the pages
+  use (`animal_kind`: "Deer" for a White-tailed Deer, "Bird" for a Robin).
   `could_be_domestic` says whether a label may be somebody's animal, or stops
   short of telling ("canidae"); it goes by the model's own "Domestic ..." names.
   Names come from `SPECIES_MAP` first, then `data/species_names.tsv`, which
   `scripts/build_species_names.py` writes from the model's own label list.
   What people type is matched on an animal's own names (`species_matches`):
   add everyday words to `_ALSO_CALLED` only if they fit every animal under the
-  taxon, since an ignore list that names one deletes the clip. Its colour in
-  the app goes by the display name (`SPECIES_RULES` in `core/format.js`).
+  taxon, since an ignore list that names one deletes the clip. The search has
+  everyday words of its own (`core/ask.js`), where a wide one does no harm.
   `TrackInfo`, `ObjectTracker` and the post-processor all rank through these;
   never add a keyword list of families or orders, an unlisted family then
   scores differently from a listed one at the same level.
@@ -474,7 +478,7 @@ The system uses a two-stage detection approach:
   phone plays one video well and eight badly.
   All of it lives in `<storage_root>/yard/<camera>` and can be deleted at any
   time; clips and sidecars are only read. A visit takes about half a minute.
-  `YardKeeper` (a thread of the service) looks every two minutes whether a clip
+  `YardKeeper` (a thread of the service, `background.Keeper`) looks every two minutes whether a clip
   of the window (`general.yard.days`) is new and then starts
   `python -m animaltracker.yard` at the lowest priority, so a crash or a leak
   in there never touches the cameras (1.4 GB at its peak; the live detector ran
@@ -491,14 +495,33 @@ The system uses a two-stage detection approach:
   answer; taking that for an empty day would delete the visits.
   Films and pictures carry their version in the name or the query and are
   served as immutable, so one that changes must get another name.
+- `background.py` - `Keeper`, the thread behind the yard and the pictures: every
+  two minutes it asks `wanted()`, and another answer than last time starts a run
+  in a process of its own, at the lowest priority, so that decoding video never
+  gets in the way of the cameras.
+- `pictures.py` - the large picture of every analysed clip, cut from the footage
+  (a key frame is 200 px wide): the four best sightings are read and the
+  sharpest is kept, in two sizes, `<storage_root>/pictures/<camera>/<epoch>.jpg`
+  and `-s.jpg`. By the epoch, since the clip's name changes. Made again when the
+  sidecar changes or `VERSION` is bumped (the whole archive takes about two
+  hours); a clip without one shows its key frame. `clips_of` raises when the
+  share does not answer: pictures are deleted on the strength of that list.
+- `sightings.py` - where a clip's animal is, from the clip's own log:
+  `best_sightings` for the picture, `path_of` for the video that follows it
+  (`follow` in `/api/clip`). Both go by the animal the clip is named for.
+- `hand_names.py` - a name given by a person (`POST /recordings/name`). The clip
+  is renamed as by an analysis, video last, and the sidecar says under `named`
+  who said so and what the analysis had called it (`was`). A later analysis
+  keeps the name and brings `was` up to date (`process_clip`). A household dog's
+  name is a clip of a domestic dog plus `named.pet`, which `pets_in_log` puts
+  before what the analysis recognised. Whatever writes a sidecar anew must carry
+  `named` along. It never teaches the camera anything; `pets learn` does.
+- `visits.py` - the archive as visits: clips of one animal on one camera, each
+  no more than ten minutes after the one before. `GET /api/visits` sends all of
+  them at once, packed and with an ETag; the page asks every minute.
 - `ptz_calibration.py` - Auto-calibration via ORB feature matching between wide/zoom frames
 - `onvif_client.py` - ONVIF camera control and discovery
 - `web.py` - aiohttp JSON API, MJPEG/snapshot streams, PTZ control and the shell of the client-side app (which lives in `static/`, served at `/app`)
-  A view's `unmount` sets its session to null, so anything that can run after
-  it (a request still decoding, a sheet's close animation, a bulk job that
-  takes minutes) must check the session first: `recordings.js` has `alive()`,
-  `settings.js` guards on `!S || S.destroyed`. Reading `S.anything` in a late
-  callback throws rather than returning quietly.
   Every handler that takes a clip path from a request resolves it through
   `_confined_clip_path`, which refuses anything that leaves `clips/` (an
   absolute path, a climbing `..`, a symlink out); never join a request path
@@ -521,43 +544,74 @@ The system uses a two-stage detection approach:
   executor thread; never build a detector in a handler, the model load
   stalls every camera. It claims the clip in the analysis registry only once
   nothing before the `try` can fail.
-  Live's full-screen button pins the stage over the window (`.is-full`,
-  `setFull` in `live.js`) and only then asks for the Fullscreen API: iPhone
-  Safari has none for an `<img>`, and a native video player would drop the
-  veil and hatch that mark a frozen frame. In full screen the picture is
-  letterboxed, so anything drawn over it must take the `--full-w/--full-h`
-  box (app.css "FULL SCREEN") or it lands on the bars.
-  A clip is called by `clipName` (`core/format.js`): the household's dog by its
-  own name (`pets`, from `_pets_named`, which reads the sidecars of the clips
-  being sent and remembers them; the archive scan reads none), anything else by
-  its species. Colour, filters and search still go by the species.
-  Play starts at `firstSighting`, 1.5 s before the first animal: a clip opens
-  with ten seconds of empty yard. The clip page does not seek before Play, as
-  a seek takes the poster down; until then `S.atStart` stands in for the time.
-  `.player__bar` takes no taps itself, only its controls do: on a phone it lies
-  over the play button.
-  The Yard page (`views/yard.js`, drawn by `core/yardgl.js` with WebGL 2) goes
-  by its URL: a tap changes the URL and `follow` makes the page match it, so
-  Back, a reload and a link into a visit all take one path. Never set the mode
-  from a tap. The film's `<video>` is in the document at a size of its own, or
-  iOS does not decode it, and everything on the graphics card must be freed in
-  `drop` / `unload`. Its type is white and nothing else (`--c-yard-*`); an
-  underline there must be opaque, Safari drops a translucent one under a text
-  shadow.
-  A clip deleted from its own page is marked in `store.deletingClips`
-  (`markClipDeleting`) while its Undo is up; any list of clips leaves those
-  out. The shell moves focus to a view's `h1` only when the view mounts or
-  focus was lost, never on a query change.
-  Client behaviour is tested by running the real modules under Node on a stub
-  browser: `tests/client_page.py` mounts one view, `tests/client_dom.py` can
-  start the whole app. Both skip when `node` is not on PATH.
-  Toasts follow the house style at the top of `core/toast.js` (kinds,
-  "Could not …" headlines with no full stop, who closes what and when);
-  `tests/test_client_toast_style.py` checks every call site against it.
 - `configstore.py` - the settings editor's transaction on `config/cameras.yml`:
   read + validate, deep-merge the managed keys, back up, atomic write, apply
   live-safe fields to the running process, diff file vs. runtime for the
   pending-restart banner, RTSP/ONVIF probes, systemd restart
+
+### The Web App
+
+`static/`, plain ES modules without a build step, for Safari 15 and up: no
+optional chaining, no `??`. The user is on an iPhone. Three places: **Now**
+(`views/now.js`), **Yard** (`views/yard.js`), **Find** (`views/find.js`); a
+visit is `views/visit.js` at `/app/clips/<path>`. One camera (`views/live.js`,
+`/app/live?camera=`), Monitor and Settings belong to Now and are links on it.
+
+- **The URL is the state.** A tap changes the URL and the page's `draw` (the
+  Yard's `follow`) makes the page match it, so Back, a reload and a shared link
+  take one path. Never set a mode from a tap. A visit's URL carries the search
+  it was found with: Earlier, Later and Back stay inside it.
+- **One copy of the archive.** `core/archive.js` holds the visits, everything
+  else reads them: the search (`core/ask.js`, no page and no server in it), the
+  counts, the neighbours, "here last". Whatever changes a clip calls
+  `archive.refresh()`.
+- **Words** (`core/words.js`): one name per animal and per place (`placeName`,
+  `inPlace`), times as the camera's wall clock whatever zone the phone is in.
+  Every question gets an answer: no match says so and gives the nearest there
+  is. A number in a chooser is what the choice then shows.
+- **The look** (`tokens.css`, `places.css`): one night, no light theme, white
+  type; all colour comes from the cameras, and `--c-danger` marks only what is
+  wrong or about to be deleted. Size is rarity (`arrange`). Health is silent
+  while all is well (`core/health.js`). No boxes, pills, labels in capitals,
+  middle dots or arrows. `app.css` styles Monitor, Settings and the dialogs.
+- A view's `unmount` sets its session `S` to null, so anything that can run
+  after it (a request still decoding, a sheet's close animation, a job that
+  takes minutes) must compare the session it started with. Reading `S.anything`
+  in a late callback throws.
+- What is done to clips is in `core/clips.js` (delete with Undo, reanalyse,
+  name) and outlives the page that asked. A clip being deleted is in
+  `store.deletingClips`, and `core/archive.js` leaves it out of every list.
+- A clip is renamed when its analysis ends or somebody names it. `/api/clip`
+  answers for the old name with `renamed_to`, and the visit's page goes along.
+- The visit's video plays just the stretch its animal is in, over and over,
+  until somebody moves the line out of it (`S.free`). `core/follow.js` lays the
+  whole video so that the animal fills the picture; the clip opens with ten
+  seconds of empty yard, so never start at zero.
+- Now shows snapshots fetched one after the other (`/snapshot/<id>?w=`), not
+  streams: Safari allows few connections. A picture no longer coming must not
+  look like one that is.
+- Safari never stops loading an MJPEG stream by itself, whatever becomes of its
+  `<img>`, and six of them stop the whole app. So whatever shows `/stream/<id>`
+  gives it a `viewer` id and posts `/stream/close` when done (`letGo` in
+  `live.js`), and the server ends it.
+- A camera's full screen pins the picture over the window (`.is-full`,
+  `setFull` in `live.js`) and only then asks for the Fullscreen API: iPhone
+  Safari has none for an `<img>`, and a native video player would drop the
+  veil and hatch that mark a frozen frame. The picture is letterboxed there, so
+  anything drawn over it must take the `--full-w/--full-h` box (app.css "FULL
+  SCREEN") or it lands on the bars.
+- The Yard is drawn by `core/yardgl.js` with WebGL 2. The film's `<video>` is in
+  the document at a size of its own, or iOS does not decode it, and everything
+  on the graphics card must be freed in `drop` / `unload`. An underline over a
+  picture must be opaque: Safari drops a translucent one under a text shadow.
+- The shell moves focus to a view's `h1` only when the view mounts or focus was
+  lost, never on a query change.
+- Client behaviour is tested by running the real modules under Node on a stub
+  browser: `tests/client_page.py` mounts one view, `tests/client_dom.py` can
+  start the whole app. Both skip when `node` is not on PATH.
+- Toasts follow the house style at the top of `core/toast.js` (kinds,
+  "Could not …" headlines with no full stop, who closes what and when);
+  `tests/test_client_toast_style.py` checks every call site against it.
 
 ### Multi-Camera PTZ Tracking
 
@@ -667,10 +721,11 @@ backed by `configstore.py`). Rules that keep it safe:
   never logged or returned; `describe()` lists the variables under
   `secrets.variables` with who uses them and whether the process reads them
   live (Pushover) or at startup (ONVIF).
-- The server-rendered pages are gone: `/`, `/live`, `/recordings`,
+- Old addresses still work: `/` opens Now, `/live`, `/recordings`,
   `/recording/<path>`, `/monitor` and `/settings` redirect into the app
-  (`/app/...`), query string intact, so old bookmarks and alert links
-  still land on the right screen. `/api/settings` went with them.
+  (`/app/...`), query string intact, and `/app/recordings?…` becomes the
+  same search in Find (`fromOldQuery` in `core/ask.js`), so bookmarks and
+  alert links land on the right screen.
 
 PTZ calibration parameters in cameras.yml:
 ```yaml

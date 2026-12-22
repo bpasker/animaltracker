@@ -1,23 +1,21 @@
 /* ============================================================================
    core/router.js — history routing for the /app shell.
 
-   The old UI's query string is the only thing users could bookmark, so the
-   URL is the state: /app/recordings?view=month&year=2026&month=9&cameras=cam1
-   round-trips exactly, Back and Forward walk months and filter sets, and
-   nothing in this app ever calls location.reload().
+   The URL is the state: /app/find?who=Raccoon&when=week can be bookmarked,
+   sent and gone back to, and nothing in this app ever calls location.reload().
 
    ROUTE TABLE
-     router.register('/recordings', view)          exact + child paths
+     router.register('/find', view)                exact + child paths
      router.register('/clips/:path*', view)        ':name' = one segment,
                                                    ':name*' = the rest, slashes
                                                    included and decoded
    A view is { mount(root, ctx), unmount(), update(ctx)? }.
 
    ctx = {
-     path:   '/recordings',           the matched app path (no /app prefix)
+     path:   '/find',                 the matched app path (no /app prefix)
      params: { path: 'cam1/…mp4' },   decoded route params
-     query:  { view:'month', … },     decoded query string, always an object
-     url:    '/app/recordings?…',     the full URL
+     query:  { who:'Raccoon', … },    decoded query string, always an object
+     url:    '/app/find?…',           the full URL
      first:  true                     first mount of this view instance
    }
 
@@ -25,20 +23,21 @@
      · different route      -> unmount() the old view, mount() the new one
      · same route, new query-> update(ctx) if the view exports it, else
                                unmount()+mount(). update() is what lets a
-                               filter change keep scroll position and focus.
+                               new question keep the place and the focus.
    Views must therefore treat update() as "re-read ctx and diff".
 
    PUBLIC API
      router.register(pattern, view)
      router.start(root)                 begins routing, mounts the first view
-     router.navigate(url, opts)         opts { replace, state }
+     router.navigate(url, opts)         opts { replace, state }: `state` is kept in
+                                        the page's history entry
      router.setQuery(patch, opts)       merge/remove params on the current URL
                                         (null or '' removes a key)
      router.go(path, query, opts)       navigate to an app path with a query
      router.href(path, query)           build a URL without navigating
      router.current                     the live ctx
      router.subscribe(fn)               fn(ctx) after every navigation
-     router.back()
+     router.back(home)                  the page before, or `home` if there is none
    ========================================================================= */
 
 var BASE = '/app';
@@ -246,7 +245,7 @@ function createRouter() {
         if (current && !guardAllows(window.location.pathname + window.location.search, current.url)) {
           /* popstate cannot be cancelled: the URL has already moved, so put
              it back. The guard is what asks the operator what to do next. */
-          window.history.pushState(null, '', current.url);
+          window.history.pushState({ inApp: true }, '', current.url);
           return;
         }
         resolve();
@@ -290,8 +289,10 @@ function createRouter() {
       var here = window.location.pathname + window.location.search;
       if (target === here && !o.force) return;
       if (!guardAllows(target, here)) return;
-      if (o.replace) window.history.replaceState(o.state || null, '', target);
-      else window.history.pushState(o.state || null, '', target);
+      /* `inApp`: the entry before this one is a page of this app. An entry that
+         is replaced keeps what is before it. */
+      if (o.replace) window.history.replaceState(Object.assign({}, window.history.state, o.state), '', target);
+      else window.history.pushState(Object.assign({ inApp: true }, o.state), '', target);
       resolve();
     },
 
@@ -315,7 +316,12 @@ function createRouter() {
       api.navigate((current ? BASE + current.path : window.location.pathname) + buildQuery(next), opts);
     },
 
-    back: function () { window.history.back(); },
+    /** Back to the page before, scrolled as it was; `home` is where an address
+        opened by itself (an alert's link) goes instead. */
+    back: function (home) {
+      if (window.history.state && window.history.state.inApp) window.history.back();
+      else api.navigate(home);
+    },
 
     /** Intercept in-app anchors so a normal <a href> does not reload. */
     interceptLinks: function (container) {

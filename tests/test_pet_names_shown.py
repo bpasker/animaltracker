@@ -84,10 +84,6 @@ def test_every_list_names_the_dog(server, tmp_path):
     assert [c.get("pets") for c in listed] == [None, None, ["Golden dog"]], "a deer clip is not the dog's"
     assert listed[2]["species"] == "Domestic Dog", "filters and colours still go by the species"
 
-    day = get(server.handle_day_api, {"date": listed[2]["date"]})["clips"]
-    assert {c["path"]: c.get("pets") for c in day} == {c["path"]: c.get("pets") for c in listed}
-    beside = get(server.handle_neighbors_api, path=listed[1]["path"])
-    assert (beside["prev"].get("pets"), beside["next"]["pets"]) == (None, ["Golden dog"])
     assert [c.get("pets") for c in server._monitor_host_stats()[3]] == [None, None, ["Golden dog"]]
 
 
@@ -97,7 +93,7 @@ def test_the_clip_page_names_each_track(server, tmp_path):
     detail = server._get_clip_detail(str(clip.relative_to(tmp_path / "clips")))
 
     assert detail["pets"] == ["Golden dog"]
-    assert [t.get("pet") for t in detail["thumbnails"]] == ["Golden dog", None]
+    assert [t["who"] for t in detail["thumbnails"]] == ["Golden dog", "Dog"]
 
 
 def test_a_sidecar_is_read_once_until_it_changes(server, tmp_path, monkeypatch):

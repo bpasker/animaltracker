@@ -366,6 +366,33 @@ DEFAULT_MIN_FREE_BYTES = 500 * 1024 * 1024  # 500 MB minimum free space
 DEFAULT_MAX_UTILIZATION_PCT = 80  # Don't use more than 80% of disk
 
 
+def drop_directory_cache(directory: Path) -> None:
+    """Discard the kernel's cached listing of ``directory``.
+
+    On the production NFS mount a listing fetched between the clip rename and
+    the sidecar writes can stay cached for good: everything lands in one
+    server clock tick, so the directory's change attribute never moves and
+    the client keeps a listing that predates the thumbnails. The files open
+    fine by name, but every glob (the web UI's key frames, the alert photo)
+    misses them. POSIX_FADV_DONTNEED on the directory drops those pages so
+    the next listing is fetched from the server. No-op where unsupported.
+    """
+    fadvise = getattr(os, "posix_fadvise", None)
+    if fadvise is None:
+        return
+    try:
+        fd = os.open(str(directory), os.O_RDONLY)
+    except OSError as e:
+        LOGGER.debug("Could not open %s to drop its listing cache: %s", directory, e)
+        return
+    try:
+        fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+    except OSError as e:
+        LOGGER.debug("Could not drop the listing cache of %s: %s", directory, e)
+    finally:
+        os.close(fd)
+
+
 def write_json_atomically(path: Path, data: dict) -> None:
     """Write ``data`` beside ``path``, then move it over: whole or not at all.
 

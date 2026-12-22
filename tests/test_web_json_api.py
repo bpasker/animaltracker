@@ -482,7 +482,7 @@ def redirect_of(handler, **kw):
 
 
 def test_root_lands_in_the_archive(server):
-    assert redirect_of(server.handle_root_redirect) == "/app/recordings"
+    assert redirect_of(server.handle_root_redirect) == "/app/now"
 
 
 @pytest.mark.parametrize("path,target", [

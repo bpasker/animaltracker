@@ -23,12 +23,14 @@ PRELUDE = """
 const base = %s;
 const dom = await import(%s);
 const { boot, serve, status, asked, requests, hold, settle, tick, fire, click, show,
-        $, $$, toasts, button, screen } = dom;
-const { Archive, clip, clips } = await import(%s);
+        $, $$, toasts, button, screen, snapshot, kept, depth } = dom;
+const url = dom.at;
+const { Archive, clip, clips, PLACES } = await import(%s);
 const report = value => console.log('REPORT ' + JSON.stringify(value));
 const at = iso => Date.parse(iso) / 1000;
-/* What the recordings page shows: the paths of its cards, in order. */
-const cards = root => (root || $('#at-rec-groups')).querySelectorAll('.clip__open').map(a => a.dataset.path);
+/* What Find shows, in order. */
+const tiles = () => $$('.tile').filter(t => !t.hidden);
+const wall = () => tiles().map(t => t.getAttribute('aria-label'));
 """
 
 

@@ -37,7 +37,7 @@ async function startApp(url) {
   openAt(url);
   server.get['/api/cameras'] = server.get['/api/cameras'] || (() => ({ json: { cameras: [], timezone: 'UTC', process: 'one' } }));
   server.get['/api/monitor'] = server.get['/api/monitor'] || (() => ({ json: { system: {}, cameras: [] } }));
-  server.get['/api/recordings'] = server.get['/api/recordings'] || (() => ({ json: { clips: [], total: 0 } }));
+  server.get['/api/visits'] = server.get['/api/visits'] || (() => ({ json: { visits: [], cameras: [], names: [], pets: {}, timezone: 'UTC' } }));
   server.get['/api/logs'] = server.get['/api/logs'] || (() => ({ json: { logs: [] } }));
   await load('app.js');
   await tick(400);

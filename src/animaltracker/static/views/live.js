@@ -1,5 +1,6 @@
 /* ============================================================================
-   views/live.js — the operator surface. Route /app/live.
+   views/live.js — one camera, live, with its controls. Route /app/live?camera=…
+   (Now, views/now.js, has a picture of every camera and leads here.)
 
    THE ONE THING THIS FILE EXISTS FOR: a dead stream must never read as live.
 
@@ -16,9 +17,9 @@
                                     treated as a drop and forces a reconnect
 
    Any of them going bad applies the degraded treatment (.cam--stale /
-   .cam--offline: desaturation, hazard hatch, freeze scanline veil, an
-   on-media LAST FRAME … AGO pill) and starts a backoff reconnect with a live
-   attempt counter. The picture is never left looking healthy.
+   .cam--offline: no colour, a hatch over the picture, "Last picture … ago" on
+   it) and starts a backoff reconnect with a live attempt counter. The picture
+   is never left looking healthy.
 
    The second thing this file exists for: a lost PTZ stop leaves a camera
    slewing until the server's 10s dead-man fires. Every path that can end
@@ -40,15 +41,17 @@ import { store } from '../core/store.js';
 import { router } from '../core/router.js';
 import { api } from '../core/api.js';
 import { toast } from '../core/toast.js';
-import { dialog, sheet, requiredField } from '../core/overlay.js';
-import { shortAgo, plural, joinMeta } from '../core/format.js';
+import { dialog, requiredField } from '../core/overlay.js';
+import { shortAgo } from '../core/format.js';
+import { archive } from '../core/archive.js';
+import { today } from '../core/ask.js';
+import { capital, clockOf, dayWord, oneOf, placeName } from '../core/words.js';
 
 /* --- tuning -------------------------------------------------------------- */
 
 var CAMERAS_MS = 3000;       /* /api/cameras poll */
 var MONITOR_MS = 5000;       /* /api/monitor poll */
 var POSITION_MS = 2500;      /* /ptz/{id}/position poll */
-var SNAPSHOT_MS = 6000;      /* filmstrip stills */
 var TICK_MS = 1000;          /* age pills + retry countdowns */
 var REPEAT_MS = 1800;        /* re-send a held move under the dead-man */
 var STALL_MS = 12000;        /* no MJPEG part and no error for this long */
@@ -69,9 +72,6 @@ function fixed(v, places) {
   var n = num(v);
   return n === null ? '—' : n.toFixed(places === undefined ? 2 : places);
 }
-function setAttr(el, name, value) {
-  if (el.getAttribute(name) !== value) el.setAttribute(name, value);
-}
 function setText(el, text) {
   var s = String(text === null || text === undefined ? '' : text);
   if (el.textContent !== s) el.textContent = s;
@@ -86,27 +86,6 @@ function toggleClass(el, cls, want) {
    that has delivered a second load on a single attachment. Until then the
    watchdog leans on the server's frame_age and on a periodic re-attach. */
 var CHATTY = false;
-
-/**
- * Put exactly `nodes`, in this order, as the children of `parent`, moving
- * only what is actually out of place. Layout changes therefore re-parent
- * live <img> elements instead of rebuilding them, so a running MJPEG socket,
- * the focus ring and a half-finished gesture all survive a mode switch.
- */
-function placeChildren(parent, nodes) {
-  var cursor = parent.firstChild;
-  for (var i = 0; i < nodes.length; i++) {
-    var n = nodes[i];
-    if (cursor === n) { cursor = cursor.nextSibling; continue; }
-    parent.insertBefore(n, cursor);
-  }
-  var child = cursor;
-  while (child) {
-    var next = child.nextSibling;
-    if (nodes.indexOf(child) < 0) parent.removeChild(child);
-    child = next;
-  }
-}
 
 /* Failure noise control: a poll that fails every 3s must not emit a toast
    every 3s. Inline error text is always updated; the toast is throttled. */
@@ -151,27 +130,6 @@ function setUnreachable(on) {
    Small components. Each returns { el, set } and patches in place, because
    a refresh must never blow away focus or a half-finished gesture.
    ===================================================================== */
-
-function makeStatusPill(onMedia) {
-  var dot = h('span.status__dot', { 'aria-hidden': 'true' });
-  var labelEl = h('span.status__label', { text: 'Connecting' });
-  var ageEl = h('span.status__age');
-  ageEl.hidden = true;
-  var el = h('span.status', { 'class': onMedia ? 'status--on-media' : null },
-    dot, labelEl, ageEl);
-  var mods = ['status--live', 'status--stale', 'status--offline',
-    'status--recording', 'status--reconnecting', 'status--unknown'];
-  return {
-    el: el,
-    set: function (kind, word, age) {
-      for (var i = 0; i < mods.length; i++) el.classList.remove(mods[i]);
-      el.classList.add('status--' + kind);
-      setText(labelEl, word);
-      if (age) { setText(ageEl, age); ageEl.hidden = false; }
-      else ageEl.hidden = true;
-    }
-  };
-}
 
 function makeSwitchRow(title, hint, onToggle) {
   var stateEl = h('span.switch-row__state', { text: 'Off' });
@@ -325,33 +283,25 @@ function newState() {
     disposers: [],
     timers: [],
     aborter: (typeof AbortController === 'function') ? new AbortController() : null,
+    id: '',                /* the camera this page is of */
     cams: [],              /* raw /api/cameras rows */
-    tz: '',
+    loaded: false,         /* whether the server has sent them yet */
     monitor: Object.create(null),
-    cards: new Map(),      /* id -> card */
-    primary: null,
-    picked: null,          /* the camera a phone shows large, once one is tapped (?camera=) */
-    recordingSig: '',      /* which cameras were recording when the wall was last sorted */
+    cards: new Map(),      /* its card, by id; empty until the list has it */
     full: null,            /* the card pinned full screen (setFull) */
     fullApi: false,        /* ...and the Fullscreen API holds it too */
-    mode: 'focus',         /* 'focus' | 'grid' */
-    desktop: false,
     /* Opened in a background tab it is hidden from the start, and no
        visibilitychange says so. */
     hidden: document.visibilityState === 'hidden',
     dead: false,
     jog: null,
     speed: 'normal',
-    wall: null, strip: null, operator: null, toolbar: null,
-    fallbackEl: null, fallbackKind: null, fallbackBody: null,
+    host: null,            /* where the card goes, or the words that say why there is none */
+    said: '',              /* those words */
     liveRegion: null,
-    layoutBtn: null, streamsBtn: null,
-    streams: null,         /* the open Streams panel: { handle, list, empty } */
-    mq: null, mqOff: null,
     camsError: null,
     unreachable: false,    /* the camera poll got no answer at all (timeout or network) */
-    lastSummary: null,
-    tickTimer: null, camTimer: null, monTimer: null, posTimer: null, snapTimer: null
+    tickTimer: null, camTimer: null, monTimer: null, posTimer: null
   };
 }
 
@@ -495,7 +445,7 @@ function announce(text) {
 function buildCard(cam) {
   var card = {
     id: cam.id,
-    name: cam.name || cam.id,
+    name: placeName(cam.id, S.cams),
     cam: cam,
     ptzId: ptzIdFor(cam),
     /* stream watchdog */
@@ -524,35 +474,27 @@ function buildCard(cam) {
   };
 
   /* --- on the picture --------------------------------------------------
-     The camera's name and the state of its stream are said once, on the
-     picture, and so are its two actions. The stage captures every pointer
-     that lands on it and reads a tap as "centre here"; a button on it has
-     to stay a button press. */
+     The stage captures every pointer that lands on it and reads a tap as
+     "centre here"; a button on it has to stay a button press. */
   function onPicture(btn) {
     btn.addEventListener('pointerdown', function (ev) { ev.stopPropagation(); });
     return btn;
   }
-  card.label = makeStatusPill(true);
-  card.label.el.classList.add('cam__label');
-  card.handoff = h('span.mpill.mpill--accent.cam__handoff');
-  card.handoff.hidden = true;
-  card.fsBtn = onPicture(h('button.icon-btn.icon-btn--on-media.cam__fs', {
-    type: 'button', 'aria-label': 'Full screen ' + card.name + ' (F)'
-  }, icon('expand')));
+  card.backBtn = onPicture(h('button', { type: 'button', onClick: function () { router.back(router.href('/now')); } }, 'Back'));
+  card.fsBtn = onPicture(h('button', { type: 'button', 'aria-label': 'Full screen (F)' }, 'Full screen'));
   card.fsBtn.addEventListener('click', function () { toggleFullscreen(card); });
-  card.exitBtn = h('button.icon-btn.icon-btn--on-media', {
-    type: 'button', 'aria-label': 'Exit full screen (Esc)'
-  }, icon('shrink'));
+  card.exitBtn = onPicture(h('button', { type: 'button', 'aria-label': 'Exit full screen (Esc)' }, 'Close'));
   card.exitBtn.hidden = true;
-  card.exitBtn.addEventListener('pointerdown', function (ev) { ev.stopPropagation(); });
   card.exitBtn.addEventListener('click', function () { toggleFullscreen(card); });
-  card.saveBtn = onPicture(h('button.btn.btn--sm.btn--media.cam__save', {
-    type: 'button', 'aria-label': 'Save recent video from ' + card.name + ' (S)'
-  },
-    icon('download', { size: 'sm', 'class': 'btn__icon' }),
-    h('span.btn__label', 'Save clip'),
-    h('span.btn__spinner', h('span.spinner'))));
+
+  /* --- under it -------------------------------------------------------- */
+  card.nameEl = h('h1.big', { tabIndex: -1, text: card.name });
+  card.stateEl = h('p.cam__state', { role: 'status' });
+  card.saveBtn = h('button.link', { type: 'button' }, h('span', 'Save the last seconds'));
   card.saveBtn.addEventListener('click', function () { saveClip(card); });
+  card.lastEl = h('p');
+  card.acts = h('div.cam__acts', card.saveBtn,
+    h('a.link', { href: router.href('/find', { where: cam.id }) }, h('span', 'Everybody who came here')));
 
   /* --- stage ----------------------------------------------------------- */
   card.imgEl = h('img.frame__img', {
@@ -594,81 +536,55 @@ function buildCard(cam) {
     onStreamDrop(card, 'The browser could not read the MJPEG stream.');
   });
 
-  card.recDetail = h('span.mpill__detail');
-  card.recEl = h('span.mpill.mpill--rec',
-    h('span.mpill__dot', { 'aria-hidden': 'true' }), h('span', 'Recording', card.recDetail));
-  card.recEl.hidden = true;
   card.ageEl = h('div.cam__age');
   card.ageEl.hidden = true;
 
+  card.handoff = h('p', { hidden: true });
   card.crossEl = h('div.ptzstage__cross');
   card.crossEl.hidden = true;
   card.marqueeEl = h('div.ptzstage__marquee');
   card.marqueeEl.hidden = true;
 
-  card.frameEl = h('div.frame',
-    h('div.frame__film.film--day'),
-    card.imgEl,
-    h('div.frame__scrim'),
-    h('div.frame__tl', card.label.el),
-    h('div.frame__tr', card.fsBtn, card.exitBtn),
-    h('div.frame__bl', card.recEl, card.handoff),
-    h('div.frame__br', card.saveBtn));
+  card.frameEl = h('div.frame', card.imgEl);
 
   card.stageEl = h('div.cam__stage.ptzstage', {
     role: 'group',
     tabIndex: 0,
-    'aria-label': card.name + ' video. Click to centre, drag to frame, arrow keys to pan.'
+    'aria-label': card.name + ', live' + (cam.has_ptz ? '. Click to centre, drag to frame, arrow keys to pan.' : '')
   },
     card.frameEl,
     h('div.cam__veil'),
     card.ageEl,
     h('div.ptzstage__layer', card.crossEl, card.marqueeEl),
-    h('div.ptzstage__keys',
-      h('kbd', '↑↓←→ pan'), h('kbd', '+ / − zoom'),
-      h('kbd', '1–9 preset'), h('kbd', '0 stop'), h('kbd', 'F full'), h('kbd', 'S save')));
+    h('div.stage__top', card.backBtn, h('span'), card.exitBtn),
+    /* Down here on the left no camera writes its clock or its maker's name. */
+    h('div.stage__top.stage__foot', card.fsBtn));
 
   wireStage(card);
 
   /* --- fault block ----------------------------------------------------- */
-  card.faultTitle = h('h3.cam__fault-title', { text: 'Stream lost' });
-  card.faultCauseEl = h('p.cam__fault-cause');
-  card.faultRetryEl = h('p.cam__fault-retry');
-  card.reconnectBtn = h('button.btn.btn--primary', { type: 'button' },
-    icon('refresh', { size: 'sm', 'class': 'btn__icon' }),
-    h('span.btn__label', 'Reconnect now'));
+  card.faultCauseEl = h('p');
+  card.faultRetryEl = h('p');
+  card.reconnectBtn = h('button.link', { type: 'button' }, h('span', 'Try now'));
   card.reconnectBtn.addEventListener('click', function () { reconnectNow(card); });
-  card.logBtn = h('button.btn.btn--secondary', { type: 'button' },
-    icon('list', { size: 'sm', 'class': 'btn__icon' }),
-    h('span.btn__label', 'View log'));
-  card.logBtn.addEventListener('click', function () {
-    router.go('/monitor', { camera: card.id, tab: 'logs' });
-  });
-  card.faultEl = h('div.cam__fault', { role: 'group' },
-    h('div.cam__fault-head',
-      h('span.cam__spinner', { 'aria-hidden': 'true' }),
-      h('div', card.faultTitle, card.faultCauseEl)),
-    card.faultRetryEl,
-    h('div.cam__fault-actions', card.reconnectBtn, card.logBtn));
+  card.faultEl = h('div.cam__fault', { role: 'group', 'aria-label': 'What is wrong' }, card.faultCauseEl, card.faultRetryEl,
+    h('div.cam__acts', card.reconnectBtn,
+      h('a.link', { href: router.href('/monitor', { camera: card.id, tab: 'logs' }) }, h('span', 'Its log'))));
   card.faultEl.hidden = true;
 
   /* --- ptz cluster ----------------------------------------------------- */
   buildPtz(card, cam);
 
   card.noControl = h('p.cam__nocontrol', {
-    text: 'Controls unavailable while the stream is down.'
+    text: 'It cannot be steered while there is no picture.'
   });
   card.noControl.hidden = true;
 
-  /* Under the picture only what needs room: a fault and the PTZ panel.
-     The frame age, buffer, tracks and scores are the Monitor's. */
-  card.bodyEl = h('div.cam__body', card.faultEl, card.ptzEl || null, card.noControl);
-  card.bodyEl.hidden = true;
+  /* The frame age, buffer, tracks and scores are the Monitor's. */
+  card.bodyEl = h('div.cam__words', card.nameEl, card.stateEl, card.handoff, card.faultEl, card.lastEl, card.acts,
+    card.ptzEl || null, card.noControl);
 
-  card.el = h('article.cam', {
-    'data-cam': cam.id,
-    'aria-label': card.name + ' camera'
-  }, card.stageEl, card.bodyEl);
+  card.el = h('article.cam', { 'data-cam': cam.id, 'aria-label': card.name }, card.stageEl, card.bodyEl);
 
   return card;
 }
@@ -929,8 +845,8 @@ function calibrationDetail(res) {
   if (res && typeof res === 'object') {
     if (res.message) return String(res.message);
     if (res.num_points !== undefined) {
-      return res.num_points + ' positions matched · pan ' + fixed(res.pan_to_pixel_x, 3) +
-        ' · tilt ' + fixed(res.tilt_to_pixel_y, 3) + ' · center ' + fixed(res.center_x) +
+      return res.num_points + ' positions matched, pan ' + fixed(res.pan_to_pixel_x, 3) +
+        ', tilt ' + fixed(res.tilt_to_pixel_y, 3) + ', center ' + fixed(res.center_x) +
         ', ' + fixed(res.center_y) + '. Measured only: nothing was saved.';
     }
   }
@@ -1050,23 +966,17 @@ function saveClip(card) {
     .then(function (res) {
       t.close();
       busy(card.saveBtn, false);
-      /* The server answers {filename, path, seconds} once the file exists; the
-         plain-text "Clip saved: <name>" it used to send is still read in
-         case an older server is behind this page. */
-      var filename = res && typeof res === 'object' ? (res.filename || null) : null;
-      if (!filename) {
-        var m = /Clip saved:\s*(.+)$/.exec(String(res || ''));
-        filename = m ? m[1].trim() : null;
-      }
+      /* { filename, path, seconds }, once the file exists. */
+      var path = (res && res.path) || '';
       var secs = num(res && res.seconds);
-      var held = secs === null ? '' : 'The last ' + Math.max(1, Math.round(secs)) + ' s';
+      var held = secs === null ? '' : 'The last ' + Math.max(1, Math.round(secs)) + ' seconds';
       toast.success('Clip saved from ' + card.name, {
-        detail: joinMeta(held, filename),
-        action: filename ? {
-          label: 'View', variant: 'secondary',
-          onClick: function () { router.go('/recordings', { q: filename }); }
+        detail: held + (held ? '.' : ''),
+        action: path ? {
+          label: 'Show it', onClick: function () { router.navigate(router.href('/clips/' + api.encodePath(path))); }
         } : null
       });
+      archive.refresh();
       announce('Clip saved from ' + card.name + (held ? '. ' + held : ''));
     })
     .catch(function (err) {
@@ -1194,12 +1104,7 @@ function frameBox(card, box) {
 function wireStage(card) {
   var el = card.stageEl;
 
-  el.addEventListener('click', function () {
-    if (isMini(card)) pickCamera(card.id);
-  });
-
   el.addEventListener('pointerdown', function (ev) {
-    if (isMini(card)) return;             /* a small picture aims nothing */
     if (!card.cam.has_ptz) return;
     /* controlDown is what hides the PTZ panel and shows "Controls
        unavailable while the stream is down"; the stage must obey the same
@@ -1268,10 +1173,6 @@ function wireStage(card) {
   el.addEventListener('keydown', function (ev) {
     if (ev.altKey || ev.metaKey || ev.ctrlKey) return;
     var k = ev.key;
-    if (isMini(card)) {
-      if (k === 'Enter' || k === ' ') { ev.preventDefault(); pickCamera(card.id); }
-      return;
-    }
     if (k === 'Escape') {
       stopJog();
       /* The browser's own Escape ends API full screen (fullscreenchange). */
@@ -1358,20 +1259,19 @@ function setFull(card) {
   var prev = S.full;
   if (prev === card) return;
   markFull(card);
-  applyLayout();                   /* the stages it covers let their sockets go */
   var target = card ? card.stageEl : (prev && prev.fsBtn);
   if (target && target.isConnected) target.focus({ preventScroll: true });
   announce(card ? card.name + ' full screen' : 'Full screen closed');
 }
 
-/** The pin itself, the only writer of S.full; applyLayout calls it too. */
+/** The pin itself, the only writer of S.full. */
 function markFull(card) {
   S.full = card;
   if (!card) S.fullApi = false;
   S.cards.forEach(function (c) {
     toggleClass(c.stageEl, 'is-full', c === card);
     c.exitBtn.hidden = c !== card;
-    c.fsBtn.hidden = c === card;
+    c.fsBtn.hidden = c.backBtn.hidden = c === card;
   });
   if (card) fitFull(card);
 }
@@ -1413,12 +1313,12 @@ function onFullscreenChange() {
 
 function attachStream(card) {
   if (S.hidden || S.dead) return;
-  if (!cardWantsStream(card)) return;
   card.attached = true;
   card.imgError = false;
   card.loads = 0;
   card.lastLoad = Date.now();
-  card.imgEl.src = '/stream/' + encodeURIComponent(card.id) + '?_=' + Date.now();
+  card.viewer = Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+  card.imgEl.src = api.streamUrl(card.id, card.viewer);
   armStall(card);
   paintCard(card);
 }
@@ -1427,21 +1327,18 @@ function detachStream(card) {
   card.attached = false;
   cancel(card.stallTimer); card.stallTimer = null;
   cancel(card.retryTimer); card.retryTimer = null;
-  /* removeAttribute alone leaves some engines holding the socket; assigning a
-     data URI guarantees the multipart request is torn down. */
-  card.imgEl.removeAttribute('src');
-  card.imgEl.src = BLANK;
+  letGo(card);
 }
 
-/** Only the cameras actually on screen as full stages hold an MJPEG socket. */
-function cardWantsStream(card) {
-  if (S.hidden) return false;
-  /* A full-screen stage covers every other one; a phone decoding four
-     feeds behind it would only starve the one in view. */
-  if (S.full) return S.full === card;
-  if (!S.desktop) return true;
-  if (S.mode === 'grid') return true;
-  return S.primary === card.id;
+/* Safari loads a stream for as long as it comes, whatever becomes of its
+   picture: src changed or element removed, all the same (iOS 27, 2026-12-22).
+   It allows six connections, and checkStall cost one more every 46 s: after
+   four minutes the page and the whole app stood still. The server ends it. */
+function letGo(card) {
+  card.imgEl.removeAttribute('src');
+  card.imgEl.src = BLANK;
+  if (card.viewer) api.closeStream(card.viewer).catch(function () { /* no server, no stream */ });
+  card.viewer = null;
 }
 
 function armStall(card) {
@@ -1489,8 +1386,7 @@ function checkStall(card) {
 function onStreamDrop(card, cause) {
   cancel(card.stallTimer); card.stallTimer = null;
   card.faultCause = cause;
-  card.imgEl.removeAttribute('src');
-  card.imgEl.src = BLANK;
+  letGo(card);
   card.attached = false;
   scheduleReconnect(card);
 }
@@ -1516,17 +1412,12 @@ function reconnectNow(card) {
   attachStream(card);
 }
 
-/* The pill and the word for every state, read by the cards and by the
-   Streams panel alike, so the two can never name one camera's state
-   differently. */
-var STATE_PILL = {
-  live: { kind: 'live', word: 'Live' },
-  stale: { kind: 'stale', word: 'Stale' },
-  reconnecting: { kind: 'reconnecting', word: 'Reconnecting' },
-  connecting: { kind: 'unknown', word: 'Connecting' },
-  offline: { kind: 'offline', word: 'Offline' },
-  unknown: { kind: 'unknown', word: 'Unknown' }
-};
+/* An open socket is not a picture yet. Not every browser fires `load` for one,
+   but each knows the size of what it shows; one re-opened to check a quiet
+   stream keeps the word it had. */
+function hasPicture(card) {
+  return card.loads > 0 || card.verifying || card.imgEl.naturalWidth > 1;
+}
 
 /** The single source of truth for how a card looks. Cheap; called every tick. */
 function paintCard(card) {
@@ -1540,7 +1431,7 @@ function paintCard(card) {
     state = card.attempt ? 'reconnecting' : 'offline';
   } else if (serverState === 'stale' || (age !== null && age >= STALE_AGE)) {
     state = 'stale';
-  } else if (!card.attached) {
+  } else if (!card.attached || !hasPicture(card)) {
     state = 'connecting';
   } else {
     state = 'live';
@@ -1549,31 +1440,26 @@ function paintCard(card) {
 
   var hard = state === 'offline' || state === 'reconnecting';
   toggleClass(card.el, 'cam--ptz', !!cam.has_ptz);
+  setText(card.stateEl, state === 'live' ? (card.recording ? 'Somebody is here. ' + capital(card.seen) + ' so far.' : 'Live')
+    : state === 'connecting' ? 'Getting the picture…'
+    : state === 'stale' ? 'The picture stands still.' : 'No picture.');
+  toggleClass(card.stateEl, 'is-bad', hard || state === 'stale');
   toggleClass(card.el, 'cam--stale', state === 'stale');
   toggleClass(card.el, 'cam--offline', hard);
   toggleClass(card.el, 'cam--no-route', serverState === 'offline' && !card.attempt);
 
-  var ageText = age === null ? null : shortAgo(age);
-  var pill = STATE_PILL[state];
-  /* The name, with the dot that says the stream is live; any other state
-     is said in words beside it, never by colour alone. */
-  card.label.set(pill.kind, card.title || card.name,
-    state === 'live' ? null : joinMeta(pill.word, ageText));
-  card.label.el.setAttribute('aria-label', (card.title || card.name) + ', ' +
-    pill.word.toLowerCase() + (state !== 'live' && ageText ? ', last frame ' + ageText + ' ago' : ''));
-
-  /* The on-media age pill — the thing that stops a frozen frame reading as
-     live even when the operator only glances at the picture. */
-  if (state === 'live' || age === null) {
+  /* On the picture itself: what stops a frozen one reading as live even when
+     somebody only glances at it. */
+  if (state === 'live' || age === null || (state === 'connecting' && age < STALE_AGE)) {
     card.ageEl.hidden = true;
   } else {
     card.ageEl.hidden = false;
-    setText(card.ageEl, 'Last frame ' + shortAgo(age) + ' ago');
+    setText(card.ageEl, 'Last picture ' + shortAgo(age) + ' ago');
   }
 
   if (cam.ptz_target) {
     card.handoff.hidden = false;
-    setText(card.handoff, 'Tracking · ' + cam.id + ' hand-off');
+    setText(card.handoff, 'It steers ' + placeName(cam.ptz_target, S.cams) + '.');
   } else {
     card.handoff.hidden = true;
   }
@@ -1582,28 +1468,21 @@ function paintCard(card) {
   var showFault = hard || (state === 'stale' && card.attempt > 0);
   card.faultEl.hidden = !showFault;
   if (showFault) {
-    if (S.unreachable) {
-      /* The API is not answering either, so this is between this device
-         and the server; the pipeline is not known to be at fault. */
-      setText(card.faultTitle, 'Can\'t reach the server');
-      setText(card.faultCauseEl, 'No answer from ' + window.location.host +
-        '. Check this device\'s network; the pipeline may be running fine.');
-    } else {
-      setText(card.faultTitle, card.attempt ? 'Stream lost — reconnecting' : 'Stream is down');
-      setText(card.faultCauseEl, card.faultCause ||
-        (serverState === 'offline' ? 'The pipeline reports this camera offline.'
-          : 'The stream stopped producing frames.'));
-    }
+    /* With no answer from the API either, it is between this device and the
+       server; the camera is not known to be at fault. */
+    setText(card.faultCauseEl, S.unreachable
+      ? 'No answer from ' + window.location.host + '. Check this device’s network; recording may be going on all the same.'
+      : card.faultCause || (serverState === 'offline' ? 'The camera sends nothing.' : 'The camera stopped sending.'));
     var line;
     if (card.retryTimer && card.nextTryAt) {
       var secs = Math.max(0, Math.ceil((card.nextTryAt - Date.now()) / 1000));
-      line = 'Reconnecting — attempt ' + card.attempt + ', next try in ' + secs + ' s';
+      line = 'Trying again in ' + secs + (secs === 1 ? ' second.' : ' seconds.');
     } else if (card.attempt) {
-      line = 'Reconnecting — attempt ' + card.attempt + ', trying now';
+      line = 'Trying again now.';
     } else if (S.unreachable) {
       line = 'Waiting for the server to answer.';
     } else {
-      line = 'Waiting for the pipeline to bring the camera back.';
+      line = 'It comes back here by itself.';
     }
     setText(card.faultRetryEl, line);
   }
@@ -1619,15 +1498,6 @@ function paintCard(card) {
     if (lock) { stopJog(); flushPulse(card); }
   }
   card.saveBtn.disabled = hard;
-  paintBody(card);
-}
-
-/** The space under the picture is there only when something is in it. */
-function paintBody(card) {
-  var body = card.bodyEl;
-  var shown = !card.faultEl.hidden || !card.noControl.hidden ||
-    !!(card.ptzEl && card.ptzEl.parentNode === body && !card.ptzEl.hidden);
-  if (body.hidden === shown) body.hidden = !shown;
 }
 
 /* ========================================================================
@@ -1641,19 +1511,17 @@ function pollCameras() {
       setUnreachable(false);
       hush('server');
       hush('cameras');
-      S.tz = (res && res.timezone) || '';
       var rows = (res && res.cameras) || [];
       S.cams = rows;
       store.set({ cameras: rows });
+      S.loaded = true;
       syncCards(rows);
-      renderSummary();
     })
     .catch(function (err) {
       if (api.isAbort(err)) return;
       S.camsError = err;
       setUnreachable(isUnreachable(err));
-      renderSummary();
-      if (!S.cards.size) renderFallback();
+      if (!S.cards.size) sayWhy();
       if (S.unreachable) {
         /* A network-level failure already raised the app-wide
            "Disconnected" toast (core/api.js flips store.connected); a
@@ -1680,16 +1548,14 @@ function pollMonitor() {
       S.monitor = byId;
       hush('monitor');
       S.cards.forEach(function (card) { paintTelemetry(card); });
-      sortIfRecordingChanged();
     })
     .catch(function (err) {
       if (api.isAbort(err)) return;
       S.cards.forEach(function (card) {
         /* Not knowing is not recording. */
         card.recording = false;
-        card.recEl.hidden = true;
+        paintCard(card);
       });
-      sortIfRecordingChanged();
       if (isUnreachable(err)) {
         /* The camera poll decides whether the server is gone. Give it one
            round before blaming telemetry, so an outage raises one toast,
@@ -1708,37 +1574,34 @@ function pollMonitor() {
     buffer, tracks and scores it also sends are the Monitor's to show. */
 function paintTelemetry(card) {
   var m = S.monitor[card.id];
-  if (!m) {
-    card.recording = false;
-    card.recEl.hidden = true;
-    return;
+  /* Who it is comes from the live detector, which mostly knows only "animal"
+     until the analysis names it; where it is is drawn into the video itself
+     (web.py _render_frame_jpeg). */
+  var species = (m && m.event_species && m.event_species.length) ? String(m.event_species[0]) : '';
+  card.recording = !!(m && m.event_active);
+  card.seen = species && species !== 'Unknown' ? oneOf(species) : 'an animal';
+  if (m && m.status && m.status !== 'connected') {
+    card.faultCause = card.faultCause || 'The server says the camera is ' + m.status + '.';
   }
-  /* The server sends the closest common name first. */
-  var species = (m.event_species && m.event_species.length) ? String(m.event_species[0]) : null;
-  card.recording = !!m.event_active;
-  if (card.recording) showRec(card, species);
-  else card.recEl.hidden = true;
-
-  if (m.status && m.status !== 'connected') {
-    card.faultCause = card.faultCause || ('Pipeline reports: ' + m.status);
-  }
+  paintCard(card);
 }
 
-function showRec(card, species) {
-  /* Telemetry says that an event is recording and what it has seen so far,
-     never where the animal is: the detection box is drawn into the video
-     itself (web.py _render_frame_jpeg). So the tag sits in a corner and
-     points at nothing. It used to be a labelled box over the centre third,
-     which read as a detection in the wrong place. Until the analysis names
-     it, the live detector knows only "animal". */
-  setText(card.recDetail, species && species !== 'Unknown' ? ' · ' + species : '');
-  card.recEl.hidden = false;
+/** Who was here last, from the archive. */
+function paintLast() {
+  var world = archive.world;
+  S.cards.forEach(function (card) {
+    var v = world && world.visits.filter(function (x) { return x.camera === card.id; })[0];
+    clear(card.lastEl);
+    if (!v) { if (world) setText(card.lastEl, 'It watches; nothing has been recorded here.'); return; }
+    card.lastEl.appendChild(document.createTextNode('Here last: '));
+    card.lastEl.appendChild(h('a', { href: router.href('/clips/' + api.encodePath(v.best.path)) },
+      oneOf(v.who, v.pet) + ', ' + dayWord(v.day, today(world)) + ' at ' + clockOf(v.at)));
+  });
 }
 
 function pollPositions() {
   S.cards.forEach(function (card) {
     if (!card.cam.has_ptz) return;
-    if (!cardWantsStream(card)) return;
     if (card.posInFlight) return;
     card.posInFlight = true;
     api.ptz.position(card.ptzId, { signal: signal(), timeout: 6000 })
@@ -1813,7 +1676,7 @@ function renderPresets(card) {
     update: function (el, p, key, i) {
       el.setAttribute('data-preset', p.token);
       el.setAttribute('data-name', p.name || p.token);
-      setText(el.firstChild, (i < 9 ? (i + 1) + ' · ' : '') + (p.name || p.token));
+      setText(el.firstChild, (i < 9 ? (i + 1) + '  ' : '') + (p.name || p.token));
       el.setAttribute('aria-label', 'Recall preset ' + (p.name || p.token) +
         (i < 9 ? ' (key ' + (i + 1) + ')' : ''));
     }
@@ -1871,481 +1734,55 @@ function loadDebug(card) {
    Card list, filmstrip and layout
    ===================================================================== */
 
+/** The card of this page's camera, made once the list has it. */
 function syncCards(rows) {
-  var seen = Object.create(null);
-  var built = false;
-  rows.forEach(function (cam) {
-    seen[cam.id] = true;
-    var card = S.cards.get(cam.id);
-    if (!card) {
-      card = buildCard(cam);
-      S.cards.set(cam.id, card);
-      built = true;
-      if (cam.has_ptz) {
-        loadPresets(card);
-        loadMode(card);
-        loadDebug(card);
-      }
-    } else {
-      card.cam = cam;
-      card.ptzId = ptzIdFor(cam);
+  var cam = rows.filter(function (c) { return c.id === S.id; })[0];
+  var card = S.cards.get(S.id);
+  if (!cam) {
+    if (card) {
+      stopAllMotion();
+      detachStream(card);
+      S.cards.delete(S.id);
     }
-    paintCard(card);
-    paintTelemetry(card);
-  });
-
-  S.cards.forEach(function (card, id) {
-    if (seen[id]) return;
-    detachStream(card);
-    if (card.el.parentNode) card.el.parentNode.removeChild(card.el);
-    S.cards.delete(id);
-  });
-
-  /* Two of the cameras are both "Front Door": a name another camera has
-     too carries its location, or the picture does not say which it is. */
-  var named = Object.create(null);
-  rows.forEach(function (cam) { var n = cam.name || cam.id; named[n] = (named[n] || 0) + 1; });
-  rows.forEach(function (cam) {
-    var card = S.cards.get(cam.id);
-    var n = cam.name || cam.id;
-    if (card) card.title = named[n] > 1 && cam.location ? n + ' · ' + cam.location : n;
-  });
-
-  if (!S.primary || !seen[S.primary]) S.primary = rows.length ? rows[0].id : null;
-  applyLayout();
-  /* A new card would otherwise read "-" for pan/tilt/zoom until the position
-     poll next comes round, which looks like "this head has no encoder". */
-  if (built) pollPositions();
-}
-
-function buildStripItem(cam) {
-  var img = h('img.frame__img', { alt: '', decoding: 'async' });
-  var dot = h('span.camrow__dot');
-  var label = h('span.camstrip__label', dot, h('span.truncate'));
-  var btn = h('button.camstrip__item', { type: 'button' },
-    h('div.frame.frame--sm', h('div.frame__film.film--day'), img), label);
-  btn._img = img;
-  btn._dot = dot;
-  btn._name = label.lastChild;
-  return btn;
-}
-
-function renderStrip(others) {
-  keyedList(S.strip, others, {
-    key: function (cam) { return cam.id; },
-    create: function (cam) { return buildStripItem(cam); },
-    update: function (el, cam) {
-      setText(el._name, cam.name || cam.id);
-      el.setAttribute('aria-pressed', 'false');
-      el.setAttribute('aria-label', 'Show ' + (cam.name || cam.id) + ' on the main stage');
-      el._dot.className = 'camrow__dot camrow__dot--' +
-        (cam.state === 'live' ? 'live' : cam.state === 'stale' ? 'stale' : 'offline');
-      if (!el._img.getAttribute('src')) refreshSnapshot(el._img, cam.id);
-    }
-  });
-}
-
-function refreshSnapshot(img, id) {
-  if (S.hidden) return;
-  img.src = '/snapshot/' + encodeURIComponent(id) + '?_=' + Date.now();
-}
-
-function refreshSnapshots() {
-  if (S.hidden || !S.desktop || S.mode !== 'focus') return;
-  var child = S.strip.firstElementChild;
-  while (child) {
-    if (child._img) refreshSnapshot(child._img, child.getAttribute('data-key'));
-    child = child.nextElementSibling;
-  }
-}
-
-/**
- * Mobile: every camera is a full card in one column.
- * Desktop focus: primary stage + 320px operator column + filmstrip.
- * Desktop grid: every camera as a full card, two up.
- *
- * The card DOM is built once per camera; layout only re-parents nodes, so
- * listeners, focus, decoded frames and in-flight gestures all survive.
- */
-/**
- * With no cards there is nothing for the layout to place, and the boot
- * skeleton would sit there for ever. A failed camera list has to say so in
- * the page, not only in a toast that has already timed out.
- */
-function unreachableText() {
-  return 'No answer from ' + window.location.host + ' within 8 s. Check this device\'s network; ' +
-    'the pipeline may be running fine.';
-}
-
-function renderFallback() {
-  var kind = S.camsError ? (S.unreachable ? 'unreachable' : 'error') : 'empty';
-  if (S.fallbackKind === kind && S.fallbackEl && S.fallbackEl.parentNode === S.wall) {
-    if (kind === 'error' && S.fallbackBody) {
-      setText(S.fallbackBody, api.describe(S.camsError));
-    }
+    sayWhy();
     return;
   }
-  var el;
-  if (kind === 'error' || kind === 'unreachable') {
-    var retryBtn = h('button.btn.btn--primary', { type: 'button' },
-      icon('refresh', { size: 'sm', 'class': 'btn__icon' }),
-      h('span.btn__label', 'Try again'));
-    retryBtn.addEventListener('click', function () { pollCameras(); });
-    S.fallbackBody = h('p.empty__body', {
-      text: kind === 'unreachable' ? unreachableText() : api.describe(S.camsError)
-    });
-    el = h('div.empty.empty--error', { role: 'alert' },
-      h('div.empty__art', icon('alert', { size: 'lg' })),
-      h('h2.empty__title', kind === 'unreachable' ? 'Can\'t reach the server' : 'The camera list did not load'),
-      S.fallbackBody,
-      h('p.empty__endpoint', 'GET /api/cameras'),
-      h('div.empty__actions', retryBtn));
-  } else {
-    S.fallbackBody = null;
-    el = h('div.empty',
-      h('div.empty__art', icon('camera', { size: 'lg' })),
-      h('h2.empty__title', 'No cameras are configured'),
-      h('p.empty__body',
-        'The pipeline reported an empty camera list. Add one to ' +
-        'config/cameras.yml and restart the service.'));
-  }
-  S.fallbackEl = el;
-  S.fallbackKind = kind;
-  placeChildren(S.wall, [el]);
-}
-
-/** The cameras in the order the wall shows them: any recording now first,
-    then as configured. */
-function wallOrder() {
-  var list = [];
-  S.cams.forEach(function (cam) {
-    var c = S.cards.get(cam.id);
-    if (c) list.push(c);
-  });
-  return list.filter(function (c) { return c.recording; })
-    .concat(list.filter(function (c) { return !c.recording; }));
-}
-
-/** A camera starting or stopping a recording reorders the wall. */
-function sortIfRecordingChanged() {
-  var now = [];
-  S.cards.forEach(function (c, id) { if (c.recording) now.push(id); });
-  var sig = now.join('\n');
-  if (sig === S.recordingSig) return;
-  S.recordingSig = sig;
-  applyLayout();
-}
-
-function isMini(card) { return card.el.classList.contains('cam--mini'); }
-
-/** A phone shows the camera tapped on large; on a desktop it takes the stage. */
-function pickCamera(id) {
-  var card = S.cards.get(id);
-  if (!card) return;
-  if (S.desktop) { setPrimary(id); return; }
-  S.picked = id;
-  S.primary = id;
-  applyLayout();
-  if (card.stageEl.isConnected) card.stageEl.focus({ preventScroll: true });
-  announce((card.title || card.name) + ' shown large');
-  router.setQuery({ camera: id }, { replace: true });
-}
-
-function applyLayout() {
-  if (!S.wall) return;
-  if (!S.cards.size) { renderFallback(); return; }
-  S.fallbackEl = null;
-  S.fallbackKind = null;
-  var rows = S.cams;
-  var desktopFocus = S.desktop && S.mode === 'focus';
-
-  S.wall.classList.toggle('camwall--focus', desktopFocus);
-  S.wall.classList.toggle('camwall--grid', S.desktop && S.mode === 'grid');
-
-  var order = [];
-  if (desktopFocus) {
-    var prim = S.cards.get(S.primary);
-    if (prim) order.push(prim);
-  } else {
-    order = wallOrder();
-  }
-
-  /* A phone: every camera on one screen. The one picked, else the one
-     recording, else the first, is shown large at its own shape; the others
-     sit two to a row beneath it, and a tap on one brings it up. Two cameras
-     or fewer fit one above the other. */
-  var feature = null;
-  var wall = !S.desktop && order.length > 2;
-  if (wall) {
-    feature = (S.picked && S.cards.get(S.picked)) || order[0];
-    order = [feature].concat(order.filter(function (c) { return c !== feature; }));
-  }
-  S.wall.classList.toggle('camwall--wall', wall);
-  S.cards.forEach(function (card) {
-    var mini = wall && card !== feature;
-    toggleClass(card.el, 'cam--feature', wall && card === feature);
-    toggleClass(card.el, 'cam--mini', mini);
-    setAttr(card.stageEl, 'role', mini ? 'button' : 'group');
-    setAttr(card.stageEl, 'aria-label', mini
-      ? 'Show ' + (card.title || card.name) + ' large'
-      : (card.title || card.name) + ' video' +
-        (card.cam.has_ptz ? '. Click to centre, drag to frame, arrow keys to pan.' : ''));
-  });
-
-  /* Place the cards. This runs on every camera poll, so it must move only
-     what is genuinely out of place: clearing and re-appending would tear
-     down a running MJPEG socket and blur whatever had focus, three seconds
-     at a time. */
-  var nodes = [];
-  S.cards.forEach(function (card) { card.el.classList.remove('cam--primary'); });
-  order.forEach(function (card) {
-    if (desktopFocus) card.el.classList.add('cam--primary');
-    nodes.push(card.el);
-  });
-  if (desktopFocus) {
-    nodes.push(S.operator);
-    nodes.push(S.strip);
-  } else if (wall) {
-    /* The large picture's PTZ panel goes after the small ones, or it would
-       push them off the screen. */
-    nodes.push(S.operator);
-  }
-  var focused = document.activeElement;
-  placeChildren(S.wall, nodes);
-  /* Moving a node can drop its focus; a keyboard user keeps their place. */
-  if (focused && focused !== document.activeElement && focused.isConnected &&
-      S.wall.contains(focused)) {
-    focused.focus({ preventScroll: true });
-  }
-
-  /* Re-parent the operator pieces: the PTZ panel goes beside a desktop
-     focus stage, and the column goes with it when there is none. */
-  var operated = false;
-  S.cards.forEach(function (card) {
-    var wantsOperator = !!card.ptzEl &&
-      ((desktopFocus && card.id === S.primary) || (wall && card === feature));
-    if (wantsOperator) operated = true;
-    var host = wantsOperator ? S.operator : card.bodyEl;
-    if (card.ptzEl && card.ptzEl.parentNode !== host) host.appendChild(card.ptzEl);
-    if (!wantsOperator && card.faultEl.parentNode !== card.bodyEl) {
-      card.bodyEl.appendChild(card.faultEl);
-    }
-    /* The fault block stays in the card on every layout — that was the whole
-       point of the spec's "never desktop-only" note. */
-    if (card.bodyEl.firstChild !== card.faultEl && card.faultEl.parentNode === card.bodyEl) {
-      card.bodyEl.insertBefore(card.faultEl, card.bodyEl.firstChild);
-    }
-    if (card.noControl.parentNode !== card.bodyEl) card.bodyEl.appendChild(card.noControl);
-    paintBody(card);
-  });
-  S.operator.hidden = !operated;
-  S.wall.classList.toggle('camwall--operator', operated && desktopFocus);
-  /* Without a PTZ panel the other cameras stand beside the picture. */
-  S.wall.classList.toggle('camwall--beside', desktopFocus && !operated && rows.length > 1);
-
-  if (desktopFocus) {
-    var others = rows.filter(function (c) { return c.id !== S.primary; });
-    S.strip.hidden = others.length === 0;
-    renderStrip(others);
-  } else {
-    S.strip.hidden = true;
-    clear(S.strip);
-  }
-
-  /* A pinned stage this layout no longer places (its camera removed, a new
-     primary in desktop focus, a phone-width window widened into it) went
-     off the page with its card; left pinned, it would hold every other
-     socket shut. */
-  if (S.full && order.indexOf(S.full) < 0) markFull(null);
-
-  /* Streams follow the layout: only visible stages hold a socket. */
-  S.cards.forEach(function (card) {
-    if (cardWantsStream(card)) {
-      if (!card.attached && !card.retryTimer) attachStream(card);
-    } else if (card.attached) {
-      detachStream(card);
-      paintCard(card);
-    }
-  });
-
-  if (S.layoutBtn) {
-    var gridOn = S.mode === 'grid';
-    S.layoutBtn.setAttribute('aria-pressed', gridOn ? 'true' : 'false');
-    setText(S.layoutBtn.lastChild, gridOn ? 'Focus' : 'Grid');
-    S.layoutBtn.hidden = !S.desktop;
-  }
-}
-
-function setPrimary(id) {
-  if (S.primary === id) return;
-  S.primary = id;
-  S.picked = id;
-  applyLayout();
-  var card = S.cards.get(id);
   if (card) {
-    card.stageEl.focus();
-    announce(card.name + ' promoted to the main stage');
+    card.cam = cam;
+    card.ptzId = ptzIdFor(cam);
+    paintCard(card);
+    return;
   }
-  /* setQuery, not go(): it merges rather than replacing the query, and the
-     router hands the change to update() instead of remounting the view —
-     which would kill every stream and rebuild every card. */
-  router.setQuery({ camera: id }, { replace: true });
-}
-
-/* ========================================================================
-   Chrome, summary and the Streams panel
-   ===================================================================== */
-
-/**
- * A camera's stream state as the summary and the Streams panel report it.
- * A camera on a stage holds a socket, so the watchdog's card state is the
- * answer. One parked in the desktop filmstrip holds none, and its card reads
- * "connecting" for as long as it sits there, so the server's verdict is all
- * there is, as the strip's own dot shows it.
- */
-function streamState(card) {
-  if (cardWantsStream(card)) return card.state;
-  var cam = card.cam || {};
-  var age = num(cam.frame_age);
-  if (cam.state === 'offline' || (age !== null && age >= DEAD_AGE)) return 'offline';
-  if (cam.state === 'stale' || (age !== null && age >= STALE_AGE)) return 'stale';
-  return cam.state === 'live' ? 'live' : 'unknown';
-}
-
-function summarise() {
-  var counts = { live: 0, stale: 0, offline: 0, recording: 0 };
-  S.cards.forEach(function (card) {
-    if (card.recording) counts.recording += 1;
-    var st = streamState(card);
-    if (st === 'live') counts.live += 1;
-    else if (st === 'stale') counts.stale += 1;
-    else if (st === 'offline' || st === 'reconnecting') counts.offline += 1;
-  });
-  var bits = [];
-  if (counts.live) bits.push(counts.live + ' live');
-  if (counts.stale) bits.push(counts.stale + ' stale');
-  if (counts.offline) bits.push(counts.offline + ' down');
-  if (!bits.length) bits.push(plural(S.cams.length, 'camera', 'cameras'));
-  if (counts.recording) bits.push(counts.recording + ' recording');
-  return { text: bits.join(' · '), counts: counts };
-}
-
-function renderSummary() {
-  var s = summarise();
-  var subtitle = S.camsError
-    ? (S.unreachable ? 'Server unreachable' : 'Camera list unavailable')
-    : s.text;
-  /* Called every second by tick(); only a real change touches the chrome or
-     the live region, or a screen reader would never stop talking. */
-  if (subtitle !== S.lastSummary) {
-    S.lastSummary = subtitle;
-    store.setChrome({ subtitle: subtitle });
-    announce('Cameras: ' + subtitle);
+  card = buildCard(cam);
+  S.cards.set(cam.id, card);
+  store.setChrome({ title: card.name });
+  clear(S.host).appendChild(card.el);
+  S.said = '';
+  if (cam.has_ptz) {
+    loadPresets(card);
+    loadMode(card);
+    loadDebug(card);
+    /* Or pan, tilt and zoom would read "-" until the poll next comes round,
+       which looks like a head without an encoder. */
+    pollPositions();
   }
-  var trouble = s.counts.offline || s.counts.stale;
-  if (S.streamsBtn) {
-    setText(S.streamsBtn.lastChild, trouble
-      ? joinMeta(s.counts.stale ? s.counts.stale + ' stale' : '',
-                 s.counts.offline ? s.counts.offline + ' down' : '')
-      : 'Streams');
-    S.streamsBtn.classList.toggle('btn--danger', s.counts.offline > 0);
-  }
-  /* On a phone the pictures come first: the row with the Streams panel is
-     there when a stream needs it. A desktop keeps it for Grid. */
-  if (S.toolbar) {
-    var bare = !S.desktop && !trouble && !S.camsError;
-    if (S.toolbar.hidden !== bare) S.toolbar.hidden = bare;
-  }
+  attachStream(card);
+  paintTelemetry(card);
+  paintLast();
 }
 
-/**
- * The Streams panel: every camera's feed on this page, and a way to reopen
- * one. A bottom sheet is a phone surface (app.css hides it from 1024px up,
- * where this button is still on the page), so the desktop gets the same rows
- * in a dialog. The rows are repainted every tick while it is open, so a
- * Reconnect pressed here shows its outcome here.
- */
-function openStreams() {
-  if (S.streams) return;
-  var intro = 'The video each camera sends to this page. Reconnect reopens a ' +
-    'feed in this browser only; detection and recording carry on either way.';
-  var list = h('div.stack');
-  var empty = h('p.t-sm.t-3', { text: 'The server reported no cameras.' });
-
-  var handle;
-  if (S.mq && S.mq.matches) {
-    handle = dialog({
-      role: 'dialog',
-      title: 'Streams',
-      body: intro,
-      width: 560,
-      content: h('div.stack', { style: { marginTop: 'var(--s-4)' } }, list, empty),
-      actions: [{ label: 'Close', variant: 'secondary', value: null, focus: true }]
-    });
-  } else {
-    handle = sheet({
-      title: 'Streams',
-      snap: 'half',
-      content: h('div.stack', h('p.t-sm.t-3', { text: intro }), list, empty)
-    });
-  }
-
-  S.streams = { handle: handle, list: list, empty: empty };
-  handle.result.then(function () {
-    if (S && S.streams && S.streams.handle === handle) S.streams = null;
-  });
-  paintStreams();
-}
-
-function paintStreams() {
-  var panel = S.streams;
-  if (!panel) return;
-  var rows = S.cams.filter(function (cam) { return S.cards.has(cam.id); });
-  keyedList(panel.list, rows, {
-    key: function (cam) { return cam.id; },
-    create: function (cam) { return buildStreamRow(cam.id); },
-    update: function (el, cam) { paintStreamRow(el, S.cards.get(cam.id)); }
-  });
-  panel.empty.hidden = rows.length > 0;
-}
-
-function buildStreamRow(id) {
-  var pill = makeStatusPill(false);
-  var nameEl = h('span');
-  var metaEl = h('span.t-xs.t-3');
-  var btn = h('button.btn.btn--secondary.btn--sm', { type: 'button' },
-    icon('refresh', { size: 'sm', 'class': 'btn__icon' }),
-    h('span.btn__label', 'Reconnect'));
-  btn.addEventListener('click', function () {
-    var card = S && S.cards.get(id);
-    if (!card) return;
-    reconnectNow(card);
-    paintStreams();
-  });
-  var el = h('div.row.row--between',
-    h('div.stack.stack--tight', nameEl, metaEl),
-    h('div.row', { style: { flex: 'none' } }, pill.el, btn));
-  el._pill = pill;
-  el._name = nameEl;
-  el._meta = metaEl;
-  el._btn = btn;
-  return el;
-}
-
-function paintStreamRow(el, card) {
-  var cam = card.cam || {};
-  var age = num(cam.frame_age);
-  var state = streamState(card);
-  var pill = STATE_PILL[state];
-  /* A filmstrip camera has no socket here, so Reconnect would do nothing.
-     The button keeps its space, so the pills stay in one column. */
-  var streamed = cardWantsStream(card);
-  el._pill.set(pill.kind, pill.word, null);
-  setText(el._name, cam.name || card.id);
-  setText(el._meta, (cam.location ? cam.location + ' · ' : '') +
-    (age === null ? 'no frame age reported' : 'last frame ' + shortAgo(age) + ' ago') +
-    (streamed ? '' : ' · snapshot in the filmstrip'));
-  el._btn.style.visibility = streamed ? '' : 'hidden';
+/** Why there is no picture: no answer, or no such camera. */
+function sayWhy() {
+  var why = S.camsError
+    ? (S.unreachable ? 'No answer from ' + window.location.host + '. Check this device’s network; recording may be going on all the same.'
+      : 'The cameras could not be asked for. ' + api.describe(S.camsError))
+    : S.loaded ? 'There is no camera “' + S.id + '”.' : 'Getting the picture…';
+  if (S.said === why) return;
+  S.said = why;
+  clear(S.host).appendChild(h('div.cam__words', h('h1.big', { tabIndex: -1, text: placeName(S.id, S.cams) }), h('p', { text: why }),
+    h('div.cam__acts',
+      S.camsError ? h('button.link', { type: 'button', onClick: function () { pollCameras(); } }, h('span', 'Try again')) : null,
+      h('a.link', { href: router.href('/now') }, h('span', 'All cameras')))));
 }
 
 /* ========================================================================
@@ -2366,7 +1803,7 @@ function syncVisibility() {
     S.cards.forEach(function (card) {
       card.attempt = 0;
       card.faultCause = '';
-      if (cardWantsStream(card)) attachStream(card);
+      attachStream(card);
     });
   }
 }
@@ -2375,7 +1812,6 @@ function stopPolling() {
   cancel(S.camTimer); S.camTimer = null;
   cancel(S.monTimer); S.monTimer = null;
   cancel(S.posTimer); S.posTimer = null;
-  cancel(S.snapTimer); S.snapTimer = null;
 }
 
 function startPolling() {
@@ -2386,7 +1822,6 @@ function startPolling() {
   S.camTimer = every(pollCameras, CAMERAS_MS);
   S.monTimer = every(pollMonitor, MONITOR_MS);
   S.posTimer = every(pollPositions, POSITION_MS);
-  S.snapTimer = every(refreshSnapshots, SNAPSHOT_MS);
 }
 
 function tick() {
@@ -2397,8 +1832,6 @@ function tick() {
     }
     paintCard(card);
   });
-  renderSummary();
-  paintStreams();
 }
 
 /* ========================================================================
@@ -2410,89 +1843,13 @@ export const view = {
     S = newState();
     S.root = root;
 
-    var q = (ctx && ctx.query) || {};
-    if (q.camera) { S.primary = String(q.camera); S.picked = S.primary; }
-    if (q.mode === 'grid') S.mode = 'grid';
+    S.id = String(ctx.query.camera);
+    store.setChrome({ title: (store.get('cameras') || []).length ? placeName(S.id, store.get('cameras')) : 'Camera', mods: ['bare', 'camera'] });
 
-    /* --- chrome -------------------------------------------------------- */
-    S.layoutBtn = h('button.btn.btn--secondary.btn--sm', {
-      type: 'button', 'aria-pressed': 'false'
-    }, icon('grid', { size: 'sm', 'class': 'btn__icon' }), h('span.btn__label', 'Grid'));
-    S.layoutBtn.addEventListener('click', function () {
-      S.mode = S.mode === 'grid' ? 'focus' : 'grid';
-      applyLayout();
-      router.setQuery({ mode: S.mode === 'grid' ? 'grid' : null }, { replace: true });
-    });
-
-    S.streamsBtn = h('button.btn.btn--secondary.btn--sm', { type: 'button' },
-      icon('live', { size: 'sm', 'class': 'btn__icon' }),
-      h('span.btn__label', 'Streams'));
-    S.streamsBtn.addEventListener('click', openStreams);
-
-    /* The buttons live in the view, not in chrome.actions: .topbar is
-       display:none from 1024px up, and Grid is a desktop-only affordance —
-       parking it there would hide it exactly where it is needed. */
-    store.setChrome({
-      title: 'Live',
-      subtitle: 'Connecting…',
-      actions: [],
-      toolbar: null,
-      rail: null,
-      norail: true,
-      selbar: null,
-      mods: ['no-blur']
-    });
-
-    /* --- skeleton ------------------------------------------------------ */
-    root.appendChild(h('h1.visually-hidden', { tabIndex: -1, text: 'Live cameras' }));
-    S.liveRegion = h('p.visually-hidden', {
-      'aria-live': 'polite', 'aria-atomic': 'true'
-    });
+    S.liveRegion = h('p.visually-hidden', { 'aria-live': 'polite', 'aria-atomic': 'true' });
+    S.host = h('div');
     root.appendChild(S.liveRegion);
-
-    S.toolbar = h('div.row', { role: 'group', 'aria-label': 'Live controls' },
-      h('span.spacer'), S.layoutBtn, S.streamsBtn);
-
-    S.wall = h('div.camwall');
-    S.operator = h('div.stack.camwall__operator', { role: 'group', 'aria-label': 'Operator controls' });
-    S.strip = h('div.camstrip', { role: 'group', 'aria-label': 'Other cameras' });
-    S.strip.hidden = true;
-    /* A stack, as on Recordings: <main> is a plain block, so without one the
-       wall starts on the toolbar's bottom edge and Grid and Streams sit on the
-       operator column's readouts (or on the first card, on a phone). */
-    root.appendChild(h('div.stack', S.toolbar, S.wall));
-
-    reg(delegate(S.strip, 'click', '.camstrip__item', function (ev, node) {
-      var id = node.getAttribute('data-key');
-      if (id) setPrimary(id);
-    }));
-
-    /* placeholder while the first poll is in flight */
-    S.wall.appendChild(h('div.cam',
-      h('div.cam__stage', h('div.frame.frame--skel')),
-      h('div.cam__body', h('div.skel.skel--title'), h('div.skel.skel--row'))));
-
-    /* --- responsive ---------------------------------------------------- */
-    if (window.matchMedia) {
-      S.mq = window.matchMedia('(min-width: 1024px)');
-      S.desktop = S.mq.matches;
-      var onMq = function () {
-        S.desktop = S.mq.matches;
-        S.layoutBtn.hidden = !S.desktop;
-        applyLayout();
-        S.lastSummary = null;
-        renderSummary();
-      };
-      S.layoutBtn.hidden = !S.desktop;
-      if (S.mq.addEventListener) {
-        S.mq.addEventListener('change', onMq);
-        S.mqOff = function () { S.mq.removeEventListener('change', onMq); };
-      } else if (S.mq.addListener) {
-        S.mq.addListener(onMq);
-        S.mqOff = function () { S.mq.removeListener(onMq); };
-      }
-      reg(S.mqOff);
-    }
+    root.appendChild(S.host);
 
     /* --- global stop guarantees --------------------------------------- */
     reg(on(document, 'visibilitychange', syncVisibility));
@@ -2513,15 +1870,14 @@ export const view = {
     /* Rotating the phone, or Safari's bars sliding away, reshapes the box. */
     reg(on(window, 'resize', function () { if (S.full) fitFull(S.full); }));
 
-    /* The shell already holds a camera list for its rail; painting from it
-       first means the operator sees stages, not a skeleton, while the first
-       poll is still in flight. */
+    /* The frame has the cameras already, except when this page is the first. */
     var known = store.get('cameras');
     if (known && known.length) {
       S.cams = known;
+      S.loaded = true;
       syncCards(known);
-      renderSummary();
-    }
+    } else sayWhy();
+    reg(archive.watch(function () { if (S) paintLast(); }));
 
     S.tickTimer = every(tick, TICK_MS);
     if (!S.hidden) startPolling();      /* else syncVisibility does, once shown */
@@ -2529,23 +1885,12 @@ export const view = {
     return true;
   },
 
-  /* The router's contract for a same-route query change. Without it a Back
-     press, or the Grid toggle's own setQuery, would unmount and remount the
-     whole surface — tearing down every MJPEG socket, every poll and any jog
-     in flight. ?camera= and ?mode= are the only state the URL carries. */
+  /* Another camera is another page. */
   update: function (ctx) {
-    if (!S) return;
-    var q = (ctx && ctx.query) || {};
-    var mode = q.mode === 'grid' ? 'grid' : 'focus';
-    var camera = q.camera ? String(q.camera) : null;
-    var changed = false;
-    if (mode !== S.mode) { S.mode = mode; changed = true; }
-    if (camera && (camera !== S.primary || camera !== S.picked) && S.cards.has(camera)) {
-      S.primary = camera;
-      S.picked = camera;
-      changed = true;
-    }
-    if (changed) applyLayout();
+    if (!S || String(ctx.query.camera) === S.id) return;
+    var root = S.root;
+    view.unmount();
+    view.mount(root, ctx);
   },
 
   unmount: function () {
@@ -2554,8 +1899,6 @@ export const view = {
     stopAllMotion();   /* flushes pending pulses: see flushPulse */
     stopPolling();
     cancel(S.tickTimer);
-    /* The panel lives on <body>, so leaving the route does not remove it. */
-    if (S.streams) S.streams.handle.close(null);
 
     S.cards.forEach(function (card) {
       cancel(card.retryTimer);

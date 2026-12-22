@@ -376,7 +376,7 @@ def test_with_no_camera_that_stays_put_there_is_no_run(keeper):
 def test_the_service_stopping_stops_the_run(storage, monkeypatch):
     k = YardKeeper(storage, cameras=lambda: ["back"], settings=lambda: SimpleNamespace(enabled=True, days=1))
     real = subprocess.Popen
-    monkeypatch.setattr(yard.subprocess, "Popen", lambda command, **kw: real(["sleep", "30"], **kw))
+    monkeypatch.setattr(subprocess, "Popen", lambda command, **kw: real(["sleep", "30"], **kw))
     done = []
     t = threading.Thread(target=lambda: done.append(k._run_once(["back"], 1)))
     t.start()

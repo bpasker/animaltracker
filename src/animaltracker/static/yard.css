@@ -2,36 +2,17 @@
    ANIMAL TRACKER — yard.css · the Yard page (views/yard.js)
    Requires tokens.css and app.css.
 
-   One picture of the yard at night fills everything the shell leaves it:
-   below the app bar on a desktop, down to the tab bar on a phone, where it
-   also takes the top bar's place. White type and no other colour. The page is
-   dark in the light theme too, tab bar included.
+   One picture of the yard at night fills everything the places bar leaves it.
+   White type and no other colour.
 
    .yard--yard | --one | --whole | --choose is the way of looking (S.mode),
    .is-wide a page wider than tall: yard.js sets both, since it paints for them.
    ========================================================================= */
 
-/* --- the shell around it --------------------------------------------------- */
-html.is-yard,
-html.is-yard body{ background:var(--c-yard-night); }
-
-.shell--yard{ min-height:0; background:var(--c-yard-night); }
-.shell--yard .topbar{ display:none; }
-.shell--yard .main{ background:none; }
-
-.shell--yard .tabbar{
-  border-top-color:transparent;
-  background:var(--c-yard-night);
-}
-.shell--yard .tabbar__item{ color:var(--c-yard-text-2); }
-.shell--yard .tabbar__item[aria-current="page"]{ color:var(--c-yard-text); }
-.shell--yard .tabbar__item::before{ display:none; }
-.shell--yard .tabbar__item:focus-visible{ outline-color:var(--c-yard-text); }
-
 /* --- the picture ----------------------------------------------------------- */
 .yard{
   --yard-pad:max(12px,var(--inset-top));
-  --yard-side:max(18px,var(--inset-left));
+  --yard-side:max(var(--side),var(--inset-left));
   --yard-shape:.51;             /* height / width of the picture; set by yard.js */
   position:fixed;
   top:0;
@@ -39,9 +20,9 @@ html.is-yard body{ background:var(--c-yard-night); }
   right:0;
   bottom:var(--chrome-bottom);
   overflow:hidden;
-  background:var(--c-yard-night);
-  color:var(--c-yard-text);
-  font:500 1.0625rem/1.35 var(--font-yard);
+  background:var(--c-night);
+  color:var(--c-text);
+  font:500 1.0625rem/1.35 var(--font-sans);
   -webkit-user-select:none;
   user-select:none;
 }
@@ -63,7 +44,7 @@ html.is-yard body{ background:var(--c-yard-night); }
 .yard h2{ margin:0; }
 .yard ul{ margin:0; padding:0; list-style:none; }
 .yard :focus-visible{
-  outline:3px solid var(--c-yard-text);
+  outline:3px solid var(--c-text);
   outline-offset:4px;
   border-radius:4px;
 }
@@ -106,14 +87,14 @@ html.is-yard body{ background:var(--c-yard-night); }
   left:0;
   top:0;
   padding:10px 6px;
-  font:800 1.5625rem/1 var(--font-yard-big);
+  font:800 1.5625rem/1 var(--font-big);
   white-space:nowrap;
-  text-shadow:var(--e-yard-glow);
+  text-shadow:var(--e-glow);
   pointer-events:auto;
   touch-action:none;
   will-change:transform,opacity;
 }
-.yard .yard__tag.is-off{ color:var(--c-yard-text-2); font-size:1.1875rem; padding-block:13px; }
+.yard .yard__tag.is-off{ color:var(--c-text-2); font-size:1.1875rem; padding-block:13px; }
 .yard .yard__tag.is-gone{ visibility:hidden; }
 
 /* --- the top: what is shown, and one thing to do ---------------------------- */
@@ -135,14 +116,14 @@ html.is-yard body{ background:var(--c-yard-night); }
   left:0;
   right:0;
   height:150px;
-  background:var(--c-yard-shade-top);
+  background:var(--c-shade-top);
 }
 .yard__top > button{ position:relative; pointer-events:auto; }
 .yard .yard__title{
   min-height:48px;
   padding:4px 8px;
-  font:800 2.125rem/1.1 var(--font-yard-big);
-  text-shadow:var(--e-yard-glow);
+  font:800 2.125rem/1.1 var(--font-big);
+  text-shadow:var(--e-glow);
   transform-origin:0 0;
   transition:transform .5s cubic-bezier(.3,.7,.2,1);
 }
@@ -165,16 +146,16 @@ html.is-yard body{ background:var(--c-yard-night); }
   padding:0 8px;
   font-weight:600;
   line-height:46px;
-  text-shadow:var(--e-yard-glow);
+  text-shadow:var(--e-glow);
 }
 .yard .yard__act--link{
   text-decoration:underline;
   text-decoration-thickness:2px;
-  text-decoration-color:var(--c-yard-line);
+  text-decoration-color:var(--c-text-3);
   text-underline-offset:6px;
 }
 .yard .yard__act--link:hover{ text-decoration-color:currentColor; }
-.yard .yard__act[disabled]{ color:var(--c-yard-text-2); text-decoration:none; cursor:default; }
+.yard .yard__act[disabled]{ color:var(--c-text-2); text-decoration:none; cursor:default; }
 .yard--choose .yard__top .yard__act{ visibility:hidden; }
 
 /* --- the one that was picked ------------------------------------------------ */
@@ -184,7 +165,7 @@ html.is-yard body{ background:var(--c-yard-night); }
   right:0;
   bottom:0;
   padding:90px calc(var(--yard-side) - 2px) 6px;
-  background:var(--c-yard-shade-foot);
+  background:var(--c-shade-foot);
   opacity:0;
   visibility:hidden;
   pointer-events:none;
@@ -198,7 +179,7 @@ html.is-yard body{ background:var(--c-yard-night); }
   display:block;
   max-width:100%;
   margin-left:-2px;
-  font:800 clamp(3.5rem,17vw,5.75rem)/.88 var(--font-yard-big);
+  font:800 clamp(3.5rem,17vw,5.75rem)/.88 var(--font-big);
   letter-spacing:-.01em;
 }
 .yard .yard__name[disabled]{ cursor:default; }
@@ -237,7 +218,7 @@ html.is-yard body{ background:var(--c-yard-night); }
   grid-column:1 / -1;
   min-height:23px;
   margin-bottom:calc(100vw * var(--yard-shape) + 6px);
-  color:var(--c-yard-text-2);
+  color:var(--c-text-2);
 }
 .yard__cameras{
   grid-column:1 / -1;
@@ -251,33 +232,43 @@ html.is-yard body{ background:var(--c-yard-night); }
   width:100%;
   min-height:44px;
   padding:7px 0;
-  font:800 clamp(1.375rem,6.7vw,1.875rem)/1 var(--font-yard-big);
+  font:800 clamp(1.375rem,6.7vw,1.875rem)/1 var(--font-big);
 }
-.yard__pick small{ margin-left:9px; font:500 1rem/1 var(--font-yard); color:var(--c-yard-text-2); white-space:nowrap; }
+.yard__pick small{ margin-left:9px; font:500 1rem/1 var(--font-sans); color:var(--c-text-2); white-space:nowrap; }
 .yard__pick[aria-current="true"] span{
   text-decoration:underline;
   text-decoration-thickness:4px;
   text-underline-offset:7px;
 }
-.yard .yard__cameras .yard__pick{ font:600 1.0625rem/1.2 var(--font-yard); min-height:44px; }
+.yard .yard__cameras .yard__pick{ font:600 1.0625rem/1.2 var(--font-sans); min-height:44px; }
 .yard .yard__cameras .yard__pick[aria-current="true"] span{ text-decoration-thickness:2px; }
 
 /* --- a word or two ---------------------------------------------------------- */
 .yard .yard__hint,
+.yard .yard__night,
 .yard .yard__say{
   position:absolute;
   left:0;
   right:0;
   text-align:center;
   font-weight:600;
-  text-shadow:var(--e-yard-glow);
+  text-shadow:var(--e-glow);
   opacity:0;
   pointer-events:none;
   transition:opacity .3s;
 }
-.yard .yard__hint{ bottom:18px; }
+.yard .yard__night{
+  bottom:14px;
+  max-width:36rem;
+  padding:0 var(--yard-side);
+  text-align:left;
+  font-weight:500;
+}
+/* It says what to do, above what there is to see. */
+.yard .yard__hint{ bottom:calc(14px + 3.6em); }
 .yard .yard__say{ top:calc(var(--yard-pad) + 62px); }
 .yard .yard__hint.is-on,
+.yard .yard__night.is-on,
 .yard .yard__say.is-on{ opacity:1; }
 
 /* In the yard's place, when there is none. */
@@ -290,10 +281,10 @@ html.is-yard body{ background:var(--c-yard-night); }
   padding:0 var(--yard-side) 28px;
 }
 .yard .yard__notetitle{
-  font:800 clamp(2.75rem,11vw,4rem)/.95 var(--font-yard-big);
+  font:800 clamp(2.75rem,11vw,4rem)/.95 var(--font-big);
   letter-spacing:-.01em;
 }
-.yard .yard__notetext{ margin:12px 0 6px; color:var(--c-yard-text-2); }
+.yard .yard__notetext{ margin:12px 0 6px; color:var(--c-text-2); }
 .yard__note .yard__acts{ margin-left:-8px; }
 
 /* --- wide screens: the lists and the name move to the side ------------------ */
@@ -314,7 +305,7 @@ html.is-yard body{ background:var(--c-yard-night); }
   width:min(760px,100%);
   padding-top:0;
   background:none;
-  text-shadow:var(--e-yard-glow);
+  text-shadow:var(--e-glow);
 }
 .yard.is-wide .yard__name{ font-size:clamp(3.25rem,8.5vw,8rem); }
 

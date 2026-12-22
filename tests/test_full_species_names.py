@@ -11,8 +11,6 @@ from __future__ import annotations
 
 import json
 import re
-import shutil
-import subprocess
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -361,33 +359,3 @@ def test_every_animal_the_settings_page_offers_matches_only_animals_called_that(
     assert families["squirrel"] <= {"sciuridae", "anomaluridae"}
     assert families["turkey"] == {"phasianidae", "megapodiidae"}      # the Australian Brush-turkey
     assert families["duck"] == {"anatidae"}
-
-
-# --- colours ----------------------------------------------------------------------------
-
-def test_every_bird_is_coloured_as_a_bird():
-    """The archive colours a card by its display name; "Mallard" holds no "bird"."""
-    script = r"""
-      const src = require('fs').readFileSync(process.argv[1], 'utf8')
-        .replace(/^import .*$/mg, '').replace(/export /g, '');
-      const key = new Function(src + ';return speciesKey')();
-      const names = JSON.parse(process.argv[2]);
-      console.log(JSON.stringify(names.map(key)));
-    """
-    expected = {
-        "Mallard": "bird", "Wild Turkey": "bird", "Bald Eagle": "bird", "Killdeer": "bird",
-        "Great Crested Flycatcher": "bird", "Common Loon": "bird", "Osprey": "bird", "Gray Catbird": "bird",
-        "Black-capped Chickadee": "bird", "Eastern Whip-poor-will": "bird", "Chimney Swift": "bird",
-        "Mourning Dove": "bird", "Sandhill Crane": "bird", "American Kestrel": "bird",
-        "Swift Fox": "fox", "Red Fox": "fox", "Bobcat": "fox", "Coyote": "coyote", "Domestic Dog": "coyote",
-        "Gray Wolf": "coyote", "Fox Squirrel": "squirrel", "Eastern Chipmunk": "squirrel", "Groundhog": "squirrel",
-        "White-tailed Deer": "deer", "Moose": "deer", "Deer Mouse": "unknown", "American Mink": "opossum",
-        "Eastern Cottontail": "rabbit", "Snowshoe Hare": "rabbit", "Raccoon": "raccoon",
-        "Turkey/Pheasant family": "bird", "Duck/Goose family": "bird", "Weasel/Otter family": "opossum",
-        "Virginia Opossum": "opossum", "Dog/Canid": "coyote", "Squirrel": "squirrel", "Animal": "unknown",
-    }
-    if not shutil.which("node"):
-        pytest.skip("node is not on PATH")
-    out = subprocess.run(["node", "-e", script, str(STATIC / "core/format.js"), json.dumps(list(expected))],
-                         capture_output=True, text=True, check=True).stdout
-    assert dict(zip(expected, json.loads(out))) == expected

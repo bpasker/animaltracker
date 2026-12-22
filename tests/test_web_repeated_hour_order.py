@@ -52,7 +52,3 @@ def test_oldest_first_is_its_reverse(server):
     assert order(body["clips"]) == EPOCHS
 
 
-def test_a_day_runs_in_the_order_things_happened(server):
-    body = json.loads(asyncio.run(server.handle_day_api(Req(date="2026-11-01"))).body)
-
-    assert order(body["clips"]) == EPOCHS

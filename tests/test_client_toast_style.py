@@ -19,7 +19,7 @@ from pathlib import Path
 
 STATIC = Path(__file__).resolve().parents[1] / "src" / "animaltracker" / "static"
 SOURCES = {p.relative_to(STATIC).as_posix(): p.read_text() for p in
-           [STATIC / "app.js", *sorted((STATIC / "views").glob("*.js"))]}
+           [STATIC / "app.js", STATIC / "core" / "clips.js", *sorted((STATIC / "views").glob("*.js"))]}
 TOAST = (STATIC / "core" / "toast.js").read_text()
 
 CALL = re.compile(r"\b(toast(?:\.(?:success|info|danger|error|progress))?|shout)\(")
@@ -70,7 +70,7 @@ def literals(title: str) -> list[str]:
 
 
 def test_the_review_found_every_call_site():
-    assert len(list(calls())) >= 90
+    assert len(list(calls())) >= 60
 
 
 def test_a_headline_never_ends_in_a_full_stop():
@@ -144,14 +144,13 @@ def test_background_polls_leave_an_outage_to_the_disconnected_toast():
     # is still raised (2026-10-04).
     assert "monitorFailing = raisePollToast(" in monitor
     assert "logsFailing = raisePollToast(" in monitor
-    assert "if (api.isDisconnected(err)) return;" in SOURCES["views/recordings.js"]
     assert "!api.isDisconnected(err)" in SOURCES["views/settings.js"]
 
 
 def test_no_progress_toast_is_left_spinning_by_a_page_that_went_away():
-    detail = SOURCES["views/detail.js"]
-    unmount = detail[detail.index("unmount: function"):]
-    assert "S.job.toast.close();" in unmount
+    # A reanalysis belongs to the app, not to a page: it knows no session.
+    clips = SOURCES["core/clips.js"]
+    assert not re.search(r"\bS\b", clips) and clips.count("toast.progress(") == clips.count("t.close();") == 1
     settings = SOURCES["views/settings.js"]
     wait = settings[settings.index("function waitForServer("):settings.index("YAML PREVIEW")]
     assert "S.abort.signal" not in wait and "if (!S || S.destroyed) return;" not in wait
@@ -162,12 +161,6 @@ def test_a_deliberate_restart_is_not_reported_as_a_disconnection():
     assert "store.select(['connected', 'restarting']" in app
     assert "var down = !s.connected && !s.restarting;" in app
     assert "store.set({ restarting: true });" in SOURCES["views/settings.js"]
-
-
-def test_bulk_reanalysis_says_what_the_server_did():
-    rec = SOURCES["views/recordings.js"]
-    assert "' queued for SpeciesNet'" not in rec and "'The rest were queued." not in rec
-    assert "' reanalyzed');" in rec
 
 
 def test_copy_works_over_plain_http_everywhere():
@@ -188,16 +181,9 @@ def test_flush_fires_deadlines_and_leaves_every_other_toast_up():
 
 def test_a_retry_that_needs_its_page_goes_down_with_the_page():
     # Left up, such a Retry ran against a session that was gone and threw.
-    detail = SOURCES["views/detail.js"]
-    for title in ("Could not play this clip", "Could not load this clip",
-                  "Could not read the processing log"):
-        at = detail.index(f"toast.error('{title}'")
-        assert detail[:at].rstrip().endswith("closeWithPage("), title
-    rec = SOURCES["views/recordings.js"]
-    report = rec[rec.index("function reportError("):]
-    assert "if (S) track(function () { t.close(); });" in report[:500]
-    # ...but the delete's Retry needs no screen and the clips are still on disk.
-    commit = rec[rec.index("function commitDelete("):rec.index("function reanalyzeSelection(")]
-    assert "reportError(" not in commit and "commitDelete(batch, restoreTotal); }" in commit
+    # Find and a visit say what failed on the page itself, with its own button.
+    for name in ("views/find.js", "views/visit.js", "views/now.js"):
+        assert "toast." not in SOURCES[name], name
+    assert "if (me === S) go(" in SOURCES["views/yard.js"]
     assert "if (S.saveToast) S.saveToast.close();" in SOURCES["views/settings.js"]
     assert "if (S) reg(function () { et.close(); });" in SOURCES["views/live.js"]

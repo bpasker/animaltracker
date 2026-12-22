@@ -13,7 +13,7 @@ import pytest
 from client_page import FIXTURES, page
 
 HEAD = """
-const { back, broken, choices, depth, drawn, films, at: urlNow, mode, placeOf, server, touch, visit, words, world, yard, Y } =
+const { back, broken, choices, drawn, films, mode, placeOf, server, touch, visit, words, world, yard, Y } =
   await import(%s);
 const press = async (el, ms) => { await click(el); await tick(ms || 900); };
 const title = () => $('.yard__title');
@@ -43,10 +43,10 @@ def test_touching_somebody_picks_them_and_everyone_brings_the_rest_back(tmp_path
         await yard(base, '/app/yard');
         const it = Y().scene.items.find(i => i.on && i.a > 0.5);
         await touch(...placeOf(it.v.id));
-        const one = { mode: mode(), same: Y().sel === it, url: urlNow(), name: words('.yard__name'), when: words('.yard__when'),
+        const one = { mode: mode(), same: Y().sel === it, url: url(), name: words('.yard__name'), when: words('.yard__when'),
                       others: Y().scene.items.filter(i => i.wanted).length };
         await press(act());
-        report({ one, id: it.v.id, after: { mode: mode(), url: urlNow(), depth: depth(), all: Y().scene.items.every(i => i.wanted) } });
+        report({ one, id: it.v.id, after: { mode: mode(), url: url(), depth: depth(), all: Y().scene.items.every(i => i.wanted) } });
     """)
     assert seen["one"]["mode"] == "one" and seen["one"]["same"] and seen["one"]["others"] == 1
     assert seen["one"]["url"] == f"/app/yard?visit={seen['id']}"
@@ -59,7 +59,7 @@ def test_leaving_a_visit_goes_back_in_history_instead_of_piling_up(tmp_path):
         await yard(base, '/app/yard');
         await press(tag('1796990001'));
         await press($$('.yard__one .yard__act')[1], 2500);
-        const whole = { mode: mode(), depth: depth(), url: urlNow(), button: $$('.yard__one .yard__act')[1].textContent, loop: Y().scene.el.paused };
+        const whole = { mode: mode(), depth: depth(), url: url(), button: $$('.yard__one .yard__act')[1].textContent, loop: Y().scene.el.paused };
         await press($$('.yard__one .yard__act')[1], 1500);
         const best = { mode: mode(), depth: depth(), playing: !Y().scene.el.paused };
         fire(document, 'keydown', { key: 'Escape' }); await tick(900);
@@ -76,10 +76,10 @@ def test_back_and_a_link_lead_to_the_same_place(tmp_path):
         await yard(base, '/app/yard?show=2026-12-10&visit=1796990002&whole=1', 6000);
         const link = [mode(), Y().sel.v.id];
         await press(act());
-        const all = [mode(), urlNow(), depth()];
+        const all = [mode(), url(), depth()];
         await press(title());
         await back();
-        report({ link, all, back: [mode(), urlNow()] });
+        report({ link, all, back: [mode(), url()] });
     """)
     assert seen["link"] == ["whole", "1796990002"]
     assert seen["all"] == ["yard", "/app/yard?show=2026-12-10", 0], "there was nothing to go back to"
@@ -101,7 +101,7 @@ def test_an_animal_goes_where_the_finger_leads_it(tmp_path):
         for (let k = 1; k <= 8; k++) { p('pointermove', from[0] + k * 12); await tick(70); }
         const led = { u: s.scene.into(s.sel), held: s.scene.el.paused, mode: mode() };
         p('pointerup', from[0] + 96); await tick(300);
-        report({ u0, led, after: { playing: !s.scene.el.paused, mode: mode(), url: urlNow() } });
+        report({ u0, led, after: { playing: !s.scene.el.paused, mode: mode(), url: url() } });
     """)
     assert seen["led"]["u"] > seen["u0"] + 5 and seen["led"]["held"] and seen["led"]["mode"] == "one"
     assert seen["after"] == {"playing": True, "mode": "one", "url": "/app/yard?visit=1796990001"}, "a drag is not a tap"
@@ -113,10 +113,10 @@ def test_the_days_and_the_animals_are_there_to_choose_from(tmp_path):
         await press(title());
         const choose = { mode: mode(), sum: words('.yard__sum'), choices: choices(), open: title().getAttribute('aria-expanded') };
         await press($$('.yard__choose .yard__pick').find(b => /Raccoon/.test(b.textContent)), 3000);
-        const raccoon = { mode: mode(), title: title().textContent, url: urlNow(), depth: depth(), up: up() };
+        const raccoon = { mode: mode(), title: title().textContent, url: url(), depth: depth(), up: up() };
         await back();
         await tick(2500);
-        report({ choose, raccoon, back: { url: urlNow(), title: title().textContent, up: up() } });
+        report({ choose, raccoon, back: { url: url(), title: title().textContent, up: up() } });
     """)
     assert seen["choose"]["sum"] == "2 deer and the spotted dog" and seen["choose"]["open"] == "true"
     assert seen["choose"]["choices"] == ["Yesterday10th", "Wednesday9th", "Spotted dog9", "Deer2", "Raccoon1"]
@@ -129,7 +129,7 @@ def test_all_visits_of_an_animal_open_with_the_same_one_in_hand(tmp_path):
         await yard(base, '/app/yard?visit=1796990001');
         const label = words('.yard__act--other');
         await press($('.yard__act--other'), 3500);
-        const own = { title: title().textContent, act: act().textContent, url: urlNow() };
+        const own = { title: title().textContent, act: act().textContent, url: url() };
         await press(tag('1796990002'));
         const back_ = words('.yard__act--other');
         report({ label, own, back_ });
@@ -155,7 +155,7 @@ def test_a_clip_that_does_not_load_leaves_the_best_part_playing(tmp_path):
         broken.add(api.clipUrl('back/2026/12/10/1796990001_x.mp4'));
         await yard(base, '/app/yard?visit=1796990001');
         await press($$('.yard__one .yard__act')[1], 2500);
-        report({ mode: mode(), url: urlNow(), said: toasts(), playing: !Y().scene.el.paused, button: $$('.yard__one .yard__act')[1].textContent });
+        report({ mode: mode(), url: url(), said: toasts(), playing: !Y().scene.el.paused, button: $$('.yard__one .yard__act')[1].textContent });
     """)
     assert seen["mode"] == "one" and seen["url"] == "/app/yard?visit=1796990001" and seen["playing"]
     assert seen["said"] == ["Could not play the whole visit | The clip did not load. The best part of it still plays here."]
@@ -168,7 +168,7 @@ def test_a_day_that_does_not_load_leaves_the_one_that_is_up(tmp_path):
         await yard(base, '/app/yard');
         await press(title());
         await press($$('.yard__choose .yard__pick').find(b => /Wednesday/.test(b.textContent)), 3000);
-        report({ said: toasts(), title: title().textContent, url: urlNow(), up: up(), playing: !Y().scene.el.paused });
+        report({ said: toasts(), title: title().textContent, url: url(), up: up(), playing: !Y().scene.el.paused });
     """)
     assert seen["said"][0].startswith("Could not load Wednesday")
     assert seen["title"] == "Yesterday" and seen["url"] == "/app/yard?show=2026-12-10" and seen["up"] == 1 and seen["playing"]
@@ -176,8 +176,8 @@ def test_a_day_that_does_not_load_leaves_the_one_that_is_up(tmp_path):
 
 @pytest.mark.parametrize("change, title, action, asks", [
     ("enabled: false", "The yard is switched off", "Open Settings", False),
-    ("preparing: true", "The yard is being prepared", "Go to Recordings", True),
-    ("days: 7", "Nobody to show yet", "Go to Recordings", True),
+    ("preparing: true", "The yard is being prepared", "Find a visit", True),
+    ("days: 7", "Nobody to show yet", "Find a visit", True),
 ])
 def test_without_a_yard_the_page_says_why(tmp_path, change, title, action, asks):
     seen = run(tmp_path, """
@@ -214,7 +214,7 @@ def test_a_browser_that_cannot_draw_it_is_told_so(tmp_path):
         world.webgl = false;
         const app = await yard(base, '/app/yard');
         const note = words('.yard__notetitle');
-        app.router.navigate('/app/recordings'); await tick(500);
+        app.router.navigate('/app/find'); await tick(500);
         report({ note, left: $$('.yard').length });
     """)
     assert seen == {"note": "This browser cannot draw the yard", "left": 0}
@@ -238,7 +238,7 @@ def test_leaving_at_any_moment_leaves_nothing_behind(tmp_path, wait):
         let late = 0;
         process.on('unhandledRejection', () => { late += 1; });
         const app = await yard(base, '/app/yard?visit=1796990001&whole=1', %d);
-        app.router.navigate('/app/recordings');
+        app.router.navigate('/app/find');
         await tick(8000);
         report({ late, videos: up(), left: films.filter(f => f.src).length, textures: world.textures,
                  mark: document.documentElement.className, meta: $$('meta').length });
@@ -265,7 +265,7 @@ def test_a_clip_being_deleted_is_not_shown_and_comes_back_with_undo(tmp_path):
     seen = run(tmp_path, """
         const app = await yard(base, '/app/yard');
         const ids = () => Y().scene.items.map(i => i.v.id.slice(-1)).join('');
-        app.store.set({ deletingClips: { 'back/2026/12/10/1796990002_x.mp4': true } }); await tick(3000);
+        app.store.set({ deletingClips: { 'back/2026/12/10/1796990002': 'pending' } }); await tick(3000);
         const during = ids();
         app.store.set({ deletingClips: {} }); await tick(3000);
         report({ during, after: ids() });
@@ -291,7 +291,8 @@ def test_a_new_visitor_is_there_when_the_phone_comes_out_of_the_pocket(tmp_path)
 
 def test_the_words_for_who_came(tmp_path):
     seen = run(tmp_path, """
-        const { whoCame, manyOf, allVisitsLabel, dayInFull } = await import(base + 'views/yard.js');
+        const { whoCame, allVisitsLabel, dayInFull } = await import(base + 'views/yard.js');
+        const { manyOf } = await import(base + 'core/words.js');
         const some = (...names) => whoCame(names.map(n => ({ name: n, pet: n === 'Spotted dog' || n === 'Rex' })));
         report([some('Deer'), some('Opossum', 'Squirrel', 'Squirrel'), some('Spotted dog', 'Rex', 'Coyote'), some(),
                 manyOf('Red Fox'), manyOf('Deer'), manyOf('Bobcat'), manyOf('Canada Goose'), manyOf('Turkey'),
@@ -301,3 +302,19 @@ def test_the_words_for_who_came(tmp_path):
     assert seen == ["A deer", "2 squirrels and an opossum", "The spotted dog, Rex and a coyote", "",
                     "red foxes", "deer", "bobcats", "canada geese", "turkeys", "See 7 of 21 visits", "See all 5 visits",
                     ["Today", "Yesterday", "Saturday", "Friday the 4th", "Wednesday the 2nd"]]
+
+
+def test_a_line_says_what_the_last_night_brought(tmp_path):
+    seen = run(tmp_path, """
+        await yard(base, '/app/yard');
+        const line = $('.yard__night');
+        const up_ = { text: line.textContent, on: line.classList.contains('is-on') };
+        await press(tag('1796990001'));
+        const one = line.classList.contains('is-on');
+        await press(act());
+        const again = line.classList.contains('is-on');
+        await press(title());
+        report({ up_, one, again, choosing: line.classList.contains('is-on') });
+    """)
+    assert seen["up_"] == {"text": "Last night: a raccoon at 9:04 PM. Nothing out of the ordinary.", "on": True}
+    assert (seen["one"], seen["again"], seen["choosing"]) == (False, True, False), "it belongs to the whole yard"

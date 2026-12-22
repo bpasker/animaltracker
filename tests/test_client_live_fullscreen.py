@@ -1,7 +1,6 @@
-"""Full screen on the Live page works on an iPhone, checked in the source.
+"""Full screen on a camera's page works on an iPhone, checked in the source.
 
-iPhone Safari has no Fullscreen API for anything but a <video>, so the Live
-card's full-screen button found no requestFullscreen and posted an info toast
+iPhone Safari has no Fullscreen API for anything but a <video>, so the page's full-screen button found no requestFullscreen and posted an info toast
 ("This browser will not put the video full screen") on every tap; three taps
 stacked three toasts over the page and the picture stayed where it was. The
 stage is an <img> under the veil, the hatch and the age pill that keep a
@@ -43,11 +42,11 @@ def test_no_api_pins_the_stage_rather_than_saying_no():
 
 
 def test_the_pinned_stage_has_a_way_out():
-    # The head and its button are under the pinned stage; the exit rides on
-    # the picture, and the stage must not capture its press as "centre here".
+    # The exit rides on the picture, and the stage must not capture its press
+    # as "centre here".
     card = body_of("buildCard")
-    assert "card.exitBtn.addEventListener('pointerdown', function (ev) { ev.stopPropagation(); });" in card
-    assert "card.exitBtn)" in card                       # inside .frame__tr
+    assert "card.exitBtn = onPicture(" in card and "card.exitBtn)," in card
+    assert "addEventListener('pointerdown', function (ev) { ev.stopPropagation(); })" in body_of("onPicture")
 
     stage = body_of("wireStage")
     assert "if (S.full === card && !S.fullApi) setFull(null);" in stage
@@ -63,16 +62,6 @@ def test_a_tap_on_the_letterbox_does_not_aim_the_head():
     assert guard < stage.index("card.dragStart = {")
 
 
-def test_only_the_full_stage_holds_a_socket():
-    assert "if (S.full) return S.full === card;" in body_of("cardWantsStream")
-    assert "applyLayout();" in body_of("setFull")
-    # ...so a pin the layout stops placing (a phone-width window widened into
-    # desktop focus, which shows only the primary) must go, or nothing streams.
-    layout = body_of("applyLayout")
-    unpin = layout.index("if (S.full && order.indexOf(S.full) < 0) markFull(null);")
-    assert unpin < layout.index("cardWantsStream(card)")
-
-
 def test_the_picture_and_its_overlays_share_one_box():
     # The veil and hatch are what stop a frozen frame reading as live; they,
     # the frame and the crosshair layer all take the fitted box.
@@ -83,8 +72,8 @@ def test_the_picture_and_its_overlays_share_one_box():
     assert "width:var(--full-w" in shared.group(2) and "height:var(--full-h" in shared.group(2)
 
 
-def test_the_desktop_focus_stage_does_not_collapse():
-    # .cam--primary .cam__stage centres itself with align-self, which engines
-    # now apply to a fixed box too: pinned, it shrank to 0px tall.
+def test_the_pinned_stage_takes_the_window():
+    # What a desktop limits the stage to must not hold once it is pinned.
     rule = css_rule(".cam__stage.is-full")
-    assert "position:fixed" in rule and "align-self:stretch" in rule and "max-width:none" in rule
+    assert "position:fixed" in rule and "max-width:none" in rule and "margin:0" in rule
+    assert ".cam__stage:not(.is-full){ max-width:" in CSS

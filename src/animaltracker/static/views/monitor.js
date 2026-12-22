@@ -19,10 +19,8 @@
 
    THE TIMEZONE KEY IS LOAD-BEARING
    The old page wrote localStorage['logTimezone'] as a RAW string ('local',
-   'UTC', 'America/Chicago'). core/store.js readLocal() JSON.parses, which
-   throws on every one of those values and silently returns the fallback — so
-   this file reads and writes that key by hand, raw, and stays bidirectionally
-   compatible with the old page.
+   'UTC', 'America/Chicago'), and what somebody chose there still holds: this
+   file reads and writes that key raw, never as JSON.
 
    POLLING
    Monitor every 2s, logs every 5s, countdown every 1s; a tick is skipped
@@ -41,7 +39,9 @@ import { store } from '../core/store.js';
 import { router } from '../core/router.js';
 import { api } from '../core/api.js';
 import { toast } from '../core/toast.js';
-import { plural, joinMeta, shortAgo, clockTime, dayKey, dayLabel, cameraLabel, clipName } from '../core/format.js';
+import { plural, joinMeta, shortAgo } from '../core/format.js';
+import { allWell, troubles } from '../core/health.js';
+import { placeName } from '../core/words.js';
 
 /* --- Tuning --------------------------------------------------------------- */
 
@@ -260,7 +260,6 @@ function makeGauge(label, unit) {
     h('div.gauge__head', readout, stateEl), meterEl, srEl, sparkEl, subEl);
 
   var samples = [];
-  var lastState = '';
 
   return {
     el: el,
@@ -288,7 +287,7 @@ function makeGauge(label, unit) {
       var mod = 'nominal';
       var meterMod = '';
       if (!available) { word = 'unavailable'; mod = 'unavailable'; }
-      else if (p >= CRIT_AT) { word = 'critical'; mod = 'critical'; meterMod = 'meter--danger'; }
+      else if (p >= CRIT_AT) { word = 'nearly full'; mod = 'critical'; meterMod = 'meter--danger'; }
       else if (p >= WARN_AT) { word = 'high'; mod = 'warn'; meterMod = 'meter--stale'; }
 
       el.className = 'gauge gauge--' + mod;
@@ -302,7 +301,7 @@ function makeGauge(label, unit) {
       stateEl.textContent = word;
       subEl.textContent = subtitle || '';
       srEl.textContent = available
-        ? label + ' ' + fmtPct(p) + (unit || '') + ' · ' + word + (subtitle ? ' · ' + subtitle : '')
+        ? label + ' ' + fmtPct(p) + (unit || '') + ', ' + word + (subtitle ? ', ' + subtitle : '')
         : label + ' unavailable';
 
       /* Sparkline: 60 samples across a 100x34 box, stroke non-scaling. */
@@ -319,9 +318,6 @@ function makeGauge(label, unit) {
         poly.setAttribute('points', '');
       }
 
-      var crossed = (mod === 'critical' && lastState !== 'critical');
-      lastState = mod;
-      return crossed ? word : null;
     }
   };
 }
@@ -348,12 +344,10 @@ export const view = {
 
     var monitorFailing = false;
     var logsFailing = false;
-    var criticalAlerted = {};
     /* The toasts this page raised about its own polls: each poll closes its
        own once it recovers, and teardown closes whatever is left, because
        nothing would ever take them down after that. */
     var pollToasts = { monitor: null, logs: null };
-    var criticalToasts = {};
     var gpuSamples = [];       /* GPU chip utilisation, last GPU_AVG_N polls */
     var cameraOptionSig = '';
 
@@ -387,10 +381,11 @@ export const view = {
        custom properties. Nothing below is ever rebuilt wholesale.
        ------------------------------------------------------------------ */
 
-    root.appendChild(h('h1.visually-hidden', { tabIndex: -1, text: 'Monitor' }));
-
     var page = h('div.stack.stack--loose');
     root.appendChild(page);
+
+    var troubleHost = h('div.well__say', { role: 'status' });
+    page.appendChild(troubleHost);
 
     /* --- 1 · resource gauges --------------------------------------------- */
 
@@ -483,22 +478,10 @@ export const view = {
     });
     var camEmpty = h('p.t-sm.t-3', { text: 'Waiting for the first sample…' });
 
-    page.appendChild(h('section.stack.stack--tight', { 'aria-label': 'Camera pipelines' },
-      h('h2.overline.overline--strong', { text: 'Pipelines' }),
+    page.appendChild(h('section.stack.stack--tight', { 'aria-label': 'Cameras' },
+      h('h2.overline.overline--strong', { text: 'Cameras' }),
       camEmpty,
       camList));
-
-    /* --- 5 · recent clips ------------------------------------------------ */
-
-    var clipList = h('ul.stack.stack--tight', {
-      style: { listStyle: 'none', margin: '0', padding: '0' }
-    });
-    var clipEmpty = h('p.t-sm.t-3', { text: 'No clips recorded yet.' });
-
-    page.appendChild(h('section.stack.stack--tight', { 'aria-label': 'Recent clips' },
-      h('h2.overline.overline--strong', { text: 'Recent clips' }),
-      clipEmpty,
-      clipList));
 
     /* --- 6 · the log viewer ---------------------------------------------- */
 
@@ -515,7 +498,7 @@ export const view = {
     var inEnd = labelledInput('mon-log-end', 'To', 'datetime-local');
     var customWrap = h('div.row.row--wrap', {
       hidden: filters.range !== 'custom',
-      style: { padding: '0 12px 12px' }
+      style: { paddingBottom: '12px' }
     },
       inStart.field, inEnd.field,
       h('span.t-micro.t-3', { text: 'Server time' }));
@@ -561,7 +544,7 @@ export const view = {
     var overflowNote = h('div.logview__spacer.t-micro.t-3', {
       hidden: true, style: { padding: '8px 12px' }
     });
-    var logStatus = h('div.table__empty', { hidden: true });
+    var logStatus = h('div.logview__none', { hidden: true });
     var jumpCount = h('span.logview__jump-count', { text: '' });
     var jumpBtn = h('button.logview__jump', { type: 'button', hidden: true },
       icon('arrow-down', { size: 'sm' }),
@@ -576,7 +559,7 @@ export const view = {
     var logView = h('div.logview',
       logHead,
       customWrap,
-      h('div.row.row--wrap', { style: { padding: '0 12px 12px' } }, searchBox, logCount),
+      h('div.row.row--wrap', { style: { paddingBottom: '12px' } }, searchBox, logCount),
       logBody);
 
     page.appendChild(h('section.stack.stack--tight', { 'aria-label': 'System log' },
@@ -592,16 +575,20 @@ export const view = {
     }, icon('refresh', { size: 'sm' }));
     disposers.push(on(chromeRefresh, 'click', function () { refreshAll(true); }));
 
-    var lastSubtitle = null;
     store.setChrome({
-      title: 'Monitor', subtitle: 'Sampling…', actions: [chromeRefresh],
-      toolbar: null, rail: null, norail: false, selbar: null, mods: []
+      title: 'Monitor', subtitle: '', actions: [chromeRefresh], mods: []
     });
 
-    function setSubtitle(text) {
-      if (text === lastSubtitle) return;
-      lastSubtitle = text;
-      store.setChrome({ subtitle: text });
+    /** What is wrong, in sentences, above every figure. */
+    var saidTroubles = null;
+    function renderTroubles(list, data) {
+      var say = list.join('\n') || allWell(data);
+      if (say === saidTroubles) return;
+      saidTroubles = say;
+      clear(troubleHost);
+      (list.length ? list : [say]).forEach(function (text) {
+        troubleHost.appendChild(h('p', { 'class': list.length ? 'is-bad' : null, text: text }));
+      });
     }
 
     /* --------------------------------------------------------------------
@@ -612,14 +599,8 @@ export const view = {
       var sys = data.system || {};
       var gpu = data.gpu || {};
 
-      var crossed = [];
-      var c;
-
-      c = gCpu.set(sys.cpu_percent, '', {});
-      if (c) crossed.push('CPU');
-
-      c = gMem.set(sys.memory_percent, usedOf(sys.memory_used_gb, sys.memory_total_gb), {});
-      if (c) crossed.push('Memory');
+      gCpu.set(sys.cpu_percent, '', {});
+      gMem.set(sys.memory_percent, usedOf(sys.memory_used_gb, sys.memory_total_gb), {});
 
       /* Recordings the pipeline could not save yet sit on the local disk (or
          the only disk) until the archive takes them. */
@@ -630,16 +611,14 @@ export const view = {
         : '';
       var diskName = rec ? 'Archive disk' : 'Disk';
       gDisk.rename(diskName);
-      c = gDisk.set(sys.disk_percent,
+      gDisk.set(sys.disk_percent,
         joinMeta(usedOf(sys.disk_used_gb, sys.disk_total_gb), rec ? '' : unsavedText), {});
-      if (c) crossed.push(diskName);
 
       gRec.el.hidden = !rec;
       gaugeRow.classList.toggle('gaugerow--four', !!rec);
       if (rec) {
-        c = gRec.set(rec.percent,
+        gRec.set(rec.percent,
           joinMeta(num(rec.free_gb) === null ? '' : fmtGb(rec.free_gb) + ' GB free', unsavedText), {});
-        if (c) crossed.push('Local disk');
       }
 
       /* The chip reading, averaged over the last minute of polls, for the
@@ -651,34 +630,7 @@ export const view = {
         gpuSamples.length = 0;
       }
 
-      /* One persistent toast per crossing, not one every poll. */
-      for (var i = 0; i < crossed.length; i++) {
-        var name = crossed[i];
-        if (criticalAlerted[name]) continue;
-        criticalAlerted[name] = true;
-        criticalToasts[name] = toast.error(name + ' is critical', {
-          detail: name === 'Local disk'
-            ? 'Local disk has crossed ' + CRIT_AT + '%. Events record here first, ' +
-              'and a clip stops where this disk runs out of room.'
-            : name + ' has crossed ' + CRIT_AT + '%. Recording may stall.'
-        });
-      }
-      /* Reset the latch once the reading recovers, so a second excursion
-         raises a second toast, and take the first one down. A reading that
-         is missing says nothing about recovery and leaves the alarm up. */
-      [['CPU', sys.cpu_percent], ['Memory', sys.memory_percent], [diskName, sys.disk_percent],
-        ['Local disk', rec ? rec.percent : null]]
-        .forEach(function (reading) {
-          if (num(reading[1]) === null || reading[1] >= CRIT_AT) return;
-          criticalAlerted[reading[0]] = false;
-          if (criticalToasts[reading[0]]) criticalToasts[reading[0]].close();
-          criticalToasts[reading[0]] = null;
-        });
-
-      /* The gauges are right below; under the title only what needs a look. */
-      var disk = num(sys.disk_percent);
-      setSubtitle(plural((data.cameras || []).length, 'camera', 'cameras') +
-        (disk !== null && disk >= WARN_AT ? ', disk ' + Math.floor(disk) + '% full' : ''));
+      renderTroubles(troubles(data, data.cameras || []), data);
     }
 
     function renderDetector(data) {
@@ -733,7 +685,7 @@ export const view = {
       }).length - (waiting || 0));
       capAnalysis.textContent = 'Species analysis: ' + (running
         ? plural(running, 'clip', 'clips') + ' in progress'
-        : 'idle') + (waiting ? ' · ' + waiting + ' waiting' : (waiting === 0 ? ' · none waiting' : ''));
+        : 'idle') + (waiting ? ', ' + waiting + ' waiting' : (waiting === 0 ? ', none waiting' : ''));
 
       var chip = null;
       if (gpuSamples.length) {
@@ -770,12 +722,12 @@ export const view = {
       if (checked <= 0 && blurry > 0) {
         return {
           share: 0, mod: 'warn',
-          text: 'None checked · every frame rejected as too blurry' +
+          text: 'None checked: every frame rejected as too blurry' +
             (cam.blur_threshold != null ? ' (blur threshold ' + cam.blur_threshold + ')' : '')
         };
       }
       if (checked <= 0 && settling > 0) {
-        return { share: 0, mod: 'warn', text: 'None checked · waiting for the PTZ to settle' };
+        return { share: 0, mod: 'warn', text: 'None checked: waiting for the PTZ to settle' };
       }
       var turnedAway = blurry + settling;
       var noMotion = num(d.no_motion_fps) || 0;
@@ -789,15 +741,15 @@ export const view = {
       /* Few checks because nothing moves is the gate working, not a camera
          falling behind: it still checks every few seconds. */
       if (noMotion > 0 && checked < CAM_MIN_CHECK_FPS) {
-        return { share: share, text: parts.join(' · '), mod: 'live' };
+        return { share: share, text: parts.join(', '), mod: 'live' };
       }
       /* Frames recorded, few checked, and not because the filters turned
          them away: the detector cannot get to this camera often enough. */
       if (cap > 0 && checked < CAM_MIN_CHECK_FPS) {
         parts.push('falling behind');
-        return { share: share, text: parts.join(' · '), mod: 'critical' };
+        return { share: share, text: parts.join(', '), mod: 'critical' };
       }
-      return { share: share, text: parts.join(' · '), mod: checked > 0 ? 'live' : 'off' };
+      return { share: share, text: parts.join(', '), mod: checked > 0 ? 'live' : 'off' };
     }
 
     /* The motion gate's last minute, in the camera's row. Observing, it
@@ -818,18 +770,6 @@ export const view = {
     }
 
     function renderCapacityCameras(cams) {
-      /* Two cameras can share a name (production has two "Front Door"s at
-         different locations); the row then adds the location, or the id. */
-      var seen = {};
-      cams.forEach(function (cam) {
-        var n = cam.name ? String(cam.name) : String(cam.id);
-        seen[n] = (seen[n] || 0) + 1;
-      });
-      function rowName(cam) {
-        var n = cam.name ? String(cam.name) : String(cam.id);
-        if (seen[n] < 2) return n;
-        return n + ' · ' + (cam.location ? String(cam.location) : String(cam.id));
-      }
       keyedList(capCams, cams, {
         key: function (cam) { return String(cam.id); },
         create: function () {
@@ -843,7 +783,7 @@ export const view = {
         },
         update: function (li, cam) {
           var c = cameraCoverage(cam);
-          li._parts.name.textContent = rowName(cam);
+          li._parts.name.textContent = placeName(cam.id, cams);
           li._parts.name.title = joinMeta(cam.name, cam.id, cam.location);
           li._parts.fill.style.width = Math.round(c.share * 100) + '%';
           li._parts.text.textContent = c.text;
@@ -926,7 +866,7 @@ export const view = {
           p.age.textContent = down ? shortAgo(frameAge) : '';
           p.status.title = down ? 'Last frame ' + shortAgo(frameAge) + ' ago' : '';
 
-          p.name.textContent = cam.name ? String(cam.name) : String(cam.id);
+          p.name.textContent = placeName(cam.id, cams);
           p.sub.textContent = joinMeta(cam.id, cam.location);
 
           var seconds = num(cam.buffer_seconds) || 0;
@@ -970,7 +910,7 @@ export const view = {
 
           p.viewLog.setAttribute('data-camlog', String(cam.id));
           p.viewLog.setAttribute('aria-label',
-            'Filter the log to ' + (cam.name || cam.id));
+            'Show only the log of ' + placeName(cam.id, cams));
         }
       });
     }
@@ -998,50 +938,8 @@ export const view = {
 
         update: function (li, job) {
           li._parts.name.textContent = String(job.clip_name || 'clip');
-          var started = job.started ? ' · started ' + String(job.started).slice(11, 19) : '';
+          var started = job.started ? ', started ' + String(job.started).slice(11, 19) : '';
           li._parts.meta.textContent = String(job.camera || '') + started;
-        }
-      });
-    }
-
-    function renderRecentClips(data) {
-      var clips = data.recent_clips || [];
-      clipEmpty.hidden = clips.length > 0;
-
-      keyedList(clipList, clips, {
-        key: function (clip, i) { return String(clip.path || i); },
-
-        create: function () {
-          var img = h('img.frame__img', { alt: '', decoding: 'async', hidden: true });
-          var name = h('span.recent__name', { text: '' });
-          var flag = h('span.clipsum__unusual', { hidden: true }, 'Unusual');
-          var meta = h('span.recent__meta', { text: '' });
-          var link = h('a.recent', { href: '#' },
-            h('span.frame.frame--sm.recent__pic', img), h('span.recent__text', h('span.recent__line', name, flag), meta));
-          var li = h('li', link);
-          li._parts = { link: link, name: name, meta: meta, img: img, flag: flag };
-          return li;
-        },
-
-        update: function (li, clip) {
-          var p = li._parts;
-          var species = clip.pets ? clipName(clip) : prettySpecies(clip.species);
-          p.name.textContent = species;
-          var where = cameraLabel(clip.camera, store.get('cameras'));
-          /* The five newest can reach back past midnight. */
-          var day = dayLabel(dayKey(clip.time));
-          var when = (day.relative === 'Today' ? '' : (day.relative || day.full) + ', ') +
-            clockTime(clip.time);
-          p.meta.textContent = when + ', ' + where;
-          p.flag.hidden = !clip.unusual;
-          p.img.hidden = !clip.thumbnail;
-          if (clip.thumbnail && p.img.getAttribute('src') !== clip.thumbnail) {
-            p.img.setAttribute('src', clip.thumbnail);
-          }
-          p.link.setAttribute('href',
-            router.href('/clips/' + api.encodePath(String(clip.path || ''))));
-          p.link.setAttribute('aria-label',
-            species + ' on ' + where + ' at ' + when);
         }
       });
     }
@@ -1087,7 +985,6 @@ export const view = {
           renderDetector(data);
           renderCameras(data);
           renderReprocessing(data);
-          renderRecentClips(data);
           syncCameraOptions(data.cameras || []);
         })
         .catch(function (err) {
@@ -1095,7 +992,7 @@ export const view = {
           if (aborts.monitor === ctrl) aborts.monitor = null;
           var msg = api.describe(err);
           systemError.hidden = false;
-          systemError.textContent = 'System sample failed — ' + msg;
+          systemError.textContent = 'The figures below are old. ' + msg;
           /* Failure is always visible, but the toast fires on the transition
              only; a two-second poll must not produce a toast every two
              seconds. A manual press always gets an answer. */
@@ -1109,11 +1006,7 @@ export const view = {
        poll never clobbers an open dropdown or the current choice. */
     function syncCameraOptions(cams) {
       var ids = cams.map(function (c) { return String(c.id); });
-      /* Two cameras can share a name; the id then says which is which. */
-      var names = cams.map(function (c) { return c.name ? String(c.name) : String(c.id); });
-      var labels = names.map(function (n, at) {
-        return names.indexOf(n) === names.lastIndexOf(n) ? n : n + ' · ' + ids[at];
-      });
+      var labels = ids.map(function (id) { return placeName(id, cams); });
       var sig = JSON.stringify([ids, labels]);
       if (sig === cameraOptionSig) return;
       cameraOptionSig = sig;
@@ -1304,7 +1197,7 @@ export const view = {
         if (logMeta.source) parts.push(String(logMeta.source));
         if (logMeta.error) parts.push(String(logMeta.error));
       }
-      var countText = parts.join(' · ');
+      var countText = parts.join(', ');
       if (countText !== logCount.textContent) logCount.textContent = countText;
 
       logStatus.hidden = shown > 0;
@@ -1583,10 +1476,6 @@ export const view = {
       disposers.length = 0;
       closePollToast('monitor');
       closePollToast('logs');
-      for (var name in criticalToasts) {
-        if (criticalToasts[name]) criticalToasts[name].close();
-      }
-      criticalToasts = {};
       logRows = [];
       logMeta = null;
     };

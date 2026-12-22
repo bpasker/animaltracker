@@ -40,9 +40,7 @@ import math
 import os
 import re
 import shutil
-import subprocess
 import sys
-import threading
 import time
 from collections import Counter, defaultdict
 from dataclasses import dataclass
@@ -51,6 +49,7 @@ from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from .analysis_recovery import has_analysis_sidecar, sidecar_path
+from .background import Keeper
 from .pets import PET_SPECIES, pets_in_log
 from .species_names import UNIDENTIFIED_KIND, animal_kind, could_be_domestic, species_lineage
 from .storage import write_json_atomically
@@ -879,129 +878,43 @@ def cameras_that_stay_put(cameras: Iterable[object]) -> List[str]:
     return [cam.id for cam in cameras if cam.id not in turned]
 
 
-class YardKeeper(threading.Thread):
-    """Starts a run whenever the archive's last days have changed.
+class YardKeeper(Keeper):
+    """Starts a run whenever the archive's last days have changed."""
 
-    Every couple of minutes it lists the clips of the window. An event that is
-    still being analysed waits, because its name is about to change anyway;
-    but not for ever, on a camera where something is always going on.
-    """
-
-    CHECK_S = 120.0
-    FIRST_S = 180.0
-    # A run that failed is tried again after this long, or when a clip is new.
-    AGAIN_S = 3600.0
-    WAIT_FOR_LIVE = 10              # checks
-    LONGEST_RUN_S = 6 * 3600.0
+    TAG = "YARD"
+    NOTHING_DONE = "done: 0 visits, 0 views"
+    log = LOGGER
 
     def __init__(self, storage_root, cameras: Callable[[], Sequence[str]], settings: Callable[[], object],
                  busy: Callable[[], bool] = lambda: False) -> None:
-        super().__init__(name="yard-keeper", daemon=True)
-        self.storage_root = Path(storage_root)
+        super().__init__("yard-keeper", storage_root, busy)
         self.cameras = cameras
         self.settings = settings
-        self.busy = busy
-        self._halt = threading.Event()
-        self._lock = threading.Lock()
-        self._proc: Optional[subprocess.Popen] = None
-        self._seen: Optional[tuple] = None
-        self._failed_at: Optional[float] = None
-        self._waited = 0
-        self._running = False
 
-    def stop(self) -> None:
-        self._halt.set()
-        with self._lock:
-            if self._proc is not None and self._proc.poll() is None:
-                self._proc.terminate()
-
-    @property
-    def working(self) -> bool:
-        return self._running
-
-    def run(self) -> None:  # pragma: no cover - exercised through check()
-        delay = self.FIRST_S
-        while not self._halt.wait(delay):
-            delay = self.CHECK_S
-            try:
-                self.check()
-            except Exception:  # noqa: BLE001 - the thread must outlive a bad check
-                LOGGER.exception("The yard could not be checked")
-
-    def _archive(self, cameras: Sequence[str], days: int) -> tuple:
-        """Everything a run depends on: another value, another run."""
-        dates = last_days(Date.today(), days)
-        clips = self.storage_root / "clips"
-        return tuple(cameras), tuple(dates), tuple(
-            (camera, date, *clip_names(clips, camera, date)) for camera in cameras for date in dates)
-
-    def check(self) -> bool:
-        """Start a run if there is something new; True when one was made."""
+    def wanted(self) -> Optional[tuple]:
         settings = self.settings()
         if not getattr(settings, "enabled", True):
             self._seen = None
             clear(self.storage_root)
-            return False
+            return None
         cameras = list(self.cameras())
         if not cameras:                     # without one named, a run would take them all
-            return False
+            return None
         days = int(getattr(settings, "days", 7))
-        archive = self._archive(cameras, days)
-        if archive == self._seen:
-            if self._failed_at is None or time.monotonic() - self._failed_at < self.AGAIN_S:
-                return False
-        if self.busy() and self._waited < self.WAIT_FOR_LIVE:
-            self._waited += 1
-            return False
-        self._waited = 0
-        self._running = True
-        try:
-            ok = self._run_once(cameras, days)
-        finally:
-            self._running = False
-        self._seen = archive
-        self._failed_at = None if ok else time.monotonic()
-        return True
+        dates = last_days(Date.today(), days)
+        clips = self.storage_root / "clips"
+        return tuple(cameras), days, tuple(dates), tuple(
+            (camera, date, *clip_names(clips, camera, date)) for camera in cameras for date in dates)
+
+    def make(self, wanted: tuple) -> bool:
+        cameras, days = wanted[:2]
+        return self._run_once(cameras, days)
 
     def _run_once(self, cameras: Sequence[str], days: int) -> bool:
         command = [sys.executable, "-m", "animaltracker.yard", "--storage", str(self.storage_root), "--days", str(days)]
         for camera in cameras:
             command += ["--camera", camera]
-        with self._lock:
-            if self._halt.is_set():
-                return True
-            self._proc = proc = subprocess.Popen(
-                command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, errors="replace")
-        killer = threading.Timer(self.LONGEST_RUN_S, proc.kill)
-        killer.daemon = True
-        killer.start()
-        last = ""
-        try:
-            for line in proc.stdout:
-                line = line.rstrip()
-                if not line:
-                    continue
-                last = line
-                level, _, text = line.partition(" ")
-                if level in ("WARNING", "ERROR"):
-                    LOGGER.warning("[YARD] %s", text)
-                else:
-                    LOGGER.debug("[YARD] %s", text if level == "INFO" else line)
-            code = proc.wait()
-        finally:
-            killer.cancel()
-            proc.stdout.close()
-            with self._lock:
-                self._proc = None
-        if self._halt.is_set():
-            return True
-        if code == 0:
-            if not last.startswith("INFO done: 0 visits, 0 views"):
-                LOGGER.info("[YARD] %s", last.partition(" ")[2])
-            return True
-        LOGGER.warning("[YARD] the run ended with code %s: %s", code, last)
-        return False
+        return self.run_command(command)
 
 
 if __name__ == "__main__":

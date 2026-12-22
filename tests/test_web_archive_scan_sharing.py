@@ -26,6 +26,7 @@ DAY = "cam1/2026/09/07"
 
 class Req:
     def __init__(self, date=None, **query):
+        self.headers = {}
         self.query = query
         self.match_info = {"date": date}
 
@@ -141,8 +142,8 @@ def test_a_page_s_requests_share_one_scan_and_one_thread(server, monkeypatch):
 
     async def page():
         return await asyncio.gather(
-            server.handle_recordings_api(Req()), server.handle_calendar_api(Req()),
-            server.handle_day_api(Req(date="2026-09-07")), server.handle_recordings_api(Req(limit="5")))
+            server.handle_recordings_api(Req()), server.handle_visits_api(Req()),
+            server.handle_visits_api(Req()), server.handle_recordings_api(Req(limit="5")))
 
     answers = asyncio.run(page())
 

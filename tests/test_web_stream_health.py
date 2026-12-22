@@ -449,8 +449,9 @@ def test_tiny_frame_stale_banner_overflows_but_still_encodes(server):
 # --------------------------------------------------------------------------
 
 class FakeRequest:
-    def __init__(self, camera_id):
+    def __init__(self, camera_id, **query):
         self.match_info = {'camera_id': camera_id}
+        self.query = query
 
 
 class FakeClock:
@@ -463,8 +464,8 @@ class FakeClock:
         return self._now
 
 
-def snapshot(server, camera_id='cam1'):
-    return asyncio.run(server.handle_snapshot(FakeRequest(camera_id)))
+def snapshot(server, camera_id='cam1', **query):
+    return asyncio.run(server.handle_snapshot(FakeRequest(camera_id, **query)))
 
 
 @pytest.fixture
@@ -490,6 +491,16 @@ def test_stale_after_sec_threshold_is_strictly_greater_than_5(server, frozen_clo
     )
     resp = snapshot(server)
     assert resp.headers['X-Stream-Status'] == status
+
+
+@pytest.mark.parametrize("asked, width", [
+    ({}, 640), ({'w': '1280'}, 1280), ({'w': '960'}, 960),
+    ({'w': '99999'}, 1280), ({'w': '-5'}, 160), ({'w': 'wide'}, 640), ({'w': ''}, 640),
+])
+def test_a_snapshot_is_as_wide_as_it_was_asked_for_within_reason(server, frozen_clock, asked, width):
+    server.workers['cam1'] = FakeWorker(
+        frame=gray_frame(2688, 1520), frame_ts=frozen_clock.time(), connected=True)
+    assert decode(snapshot(server, **asked).body).shape[1] == width
 
 
 def test_disconnected_stream_is_stale_even_with_a_fresh_frame(server, frozen_clock):
@@ -598,3 +609,24 @@ def test_snapshot_for_an_unknown_camera_is_404(server):
 def test_snapshot_for_an_empty_camera_id_is_404(server):
     resp = snapshot(server, '')
     assert resp.status == 404
+
+
+def test_a_stream_ends_when_its_page_says_so_even_before_it_began(tmp_path):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    async def go():
+        server = WebServer({"cam1": FakeWorker(connected=False)}, tmp_path, tmp_path / "logs", port=0)
+        async with TestClient(TestServer(server.app)) as client:
+            one = await client.get("/stream/cam1?viewer=a")
+            other = await client.get("/stream/cam1?viewer=b")
+            assert (await client.post("/stream/close?viewer=a")).status == 200
+            await asyncio.wait_for(one.read(), 5)
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(other.read(), 1.5)
+            other.close()
+            await client.post("/stream/close?viewer=late")
+            late = await client.get("/stream/cam1?viewer=late")
+            assert await asyncio.wait_for(late.read(), 1) == b""
+            refused = await client.post("/stream/close?viewer=b", headers={"Origin": "http://elsewhere.example"})
+            assert refused.status == 403
+    asyncio.run(go())

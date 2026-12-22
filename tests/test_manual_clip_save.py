@@ -178,15 +178,11 @@ def test_an_unknown_camera_is_a_404(tmp_path):
 
 # --- the page reads what the server sends -----------------------------------------------------
 
-def test_both_callers_take_the_filename_from_the_json_body():
-    app = (SRC / "static" / "app.js").read_text()
+def test_the_page_opens_the_saved_clip_by_its_path():
     live = (SRC / "static" / "views" / "live.js").read_text()
-    assert "var filename = res && typeof res === 'object' ? res.filename : null;" in app
-    # View searches for the saved file, and is offered only when there is one,
-    # as on the Live card.
-    assert "action: filename ? { label: 'View'" in app
-    assert "router.go('/recordings', { q: filename });" in app
-    assert "var filename = res && typeof res === 'object' ? (res.filename || null) : null;" in live
+    # "Show it" is offered only when the server said where the clip is.
+    assert "var path = (res && res.path) || '';" in live
+    assert "action: path ? {" in live
 
 
 # --- space is checked, never made -------------------------------------------------------------

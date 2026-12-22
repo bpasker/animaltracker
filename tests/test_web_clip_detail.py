@@ -159,6 +159,8 @@ def test_returned_keys_are_exactly_this_set(server):
         "fps",
         "global_settings",
         "unfinished",
+        "who",
+        "follow",
     }
 
 
@@ -318,7 +320,7 @@ def test_no_sidecar_returns_cleanly_with_unenriched_thumbnails(server):
     assert detail is not None
     assert len(detail["thumbnails"]) == 2
     for thumb in detail["thumbnails"]:
-        assert set(thumb) == {"path", "species", "url", "track_index"}
+        assert set(thumb) == {"path", "species", "url", "track_index", "who"}
         assert "start_time" not in thumb
         assert "track_id" not in thumb
 

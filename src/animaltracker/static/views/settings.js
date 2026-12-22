@@ -42,7 +42,7 @@ import { store } from '../core/store.js';
 import { toast } from '../core/toast.js';
 import { dialog, isOverlayOpen } from '../core/overlay.js';
 import { router } from '../core/router.js';
-import { speciesClass, shortAgo } from '../core/format.js';
+import { shortAgo } from '../core/format.js';
 
 /* --------------------------------------------------------------------------
    STATIC CATALOGUES
@@ -119,7 +119,7 @@ var DEFAULT_SECTION = 'general.detection';
 
 var GENERAL_SECTIONS = [
   {
-    id: 'general.detection', label: 'Detection', iconName: 'sparkle',
+    id: 'general.detection', label: 'Detection',
     blurb: 'Which models run, and where in the world the cameras are.',
     groups: [
       { id: 'detectors', legend: 'Detectors', hint: 'Models load once at startup.', fields: [
@@ -158,7 +158,7 @@ var GENERAL_SECTIONS = [
     ]
   },
   {
-    id: 'general.recording', label: 'Recording', iconName: 'film',
+    id: 'general.recording', label: 'Recording',
     blurb: 'Clip length, post-processing and false-positive cleanup.',
     groups: [
       { id: 'buffer', legend: 'Clip buffer', fields: [
@@ -246,7 +246,7 @@ var GENERAL_SECTIONS = [
     ]
   },
   {
-    id: 'general.storage', label: 'Storage', iconName: 'disk',
+    id: 'general.storage', label: 'Storage',
     blurb: 'Where clips and logs live, and how long clips are kept.',
     groups: [
       { id: 'paths', legend: 'Paths', fields: [
@@ -270,7 +270,7 @@ var GENERAL_SECTIONS = [
     ]
   },
   {
-    id: 'general.notifications', label: 'Notifications', iconName: 'external',
+    id: 'general.notifications', label: 'Notifications',
     blurb: 'Pushover alerts, how often an animal alerts again, and the species that never alert.',
     groups: [
       { id: 'pushover', legend: 'Pushover', hint: 'Only variable names are stored here. The values live in config/secrets.env and can be set under Secrets below.', fields: [
@@ -302,7 +302,7 @@ var GENERAL_SECTIONS = [
     ]
   },
   {
-    id: 'general.system', label: 'System', iconName: 'settings',
+    id: 'general.system', label: 'System',
     blurb: 'Process-level settings and the running service.',
     groups: [
       { id: 'process', legend: 'Process', fields: [
@@ -1195,7 +1195,7 @@ function currentCamera() {
    ========================================================================= */
 
 function restartBadge() {
-  return h('span.badge.sp--unknown', { title: 'Takes effect after a restart', text: 'Restart' });
+  return h('span.badge', { title: 'Takes effect after a restart', text: 'Restart' });
 }
 
 function fieldShell(o) {
@@ -1891,7 +1891,7 @@ function speciesField(o) {
         key: function (item) { return item.name.toLowerCase(); },
         create: function (item) {
           return h('button.chip', {
-            type: 'button', 'class': speciesClass(speciesLabel(item.name)), dataset: { species: item.name }
+            type: 'button', dataset: { species: item.name }
           },
             h('span.chip__dot', { 'aria-hidden': 'true' }),
             h('span.chip__label'),
@@ -2258,7 +2258,7 @@ function destinationsField(o) {
     }
     var n = cur.length;
     countEl.textContent = n
-      ? n + ' ' + plural(n, 'destination') + ' · every camera alerts all of them unless it picks some.'
+      ? n + ' ' + plural(n, 'destination') + '. Every camera alerts all of them unless it picks some.'
       : (o.emptyMeans || 'No destinations.');
     refreshTags();
   }
@@ -2657,7 +2657,7 @@ function renderSecretsCard() {
       var row = h('div.secretrow',
         h('div.secretrow__text',
           h('div.secretrow__head', h('span.secretrow__name', { text: v.name }), tag),
-          h('p.field__hint', { text: usedText + (v.live ? '' : ' · read when the service starts, so restart after changing it') })),
+          h('p.field__hint', { text: usedText + (v.live ? '' : '. Read when the service starts, so restart after changing it') })),
         h('div.secretrow__actions', setBtn, removeBtn));
       /* Registered like a field so the batched env probe and a saved value
          refresh this tag too; it is never dirty and never validated. */
@@ -2870,7 +2870,7 @@ function renderGroup(group, ctx) {
     var details = h('details.disclosure', { open: !!S.openAdvanced[gid] });
     var summary = h('summary.disclosure__summary',
       h('span.disclosure__chev', { 'aria-hidden': 'true' }, icon('chevron-down', { size: 'sm' })),
-      h('span', { text: 'Advanced · ' + adv.length + ' ' + plural(adv.length, 'setting') }));
+      h('span', { text: 'Advanced, ' + adv.length + ' ' + plural(adv.length, 'setting') }));
     var body = h('div.disclosure__body');
     for (var a = 0; a < adv.length; a++) {
       var actl = renderField(adv[a], ctx);
@@ -2958,7 +2958,7 @@ function rtspProbeRow(cameraId) {
         return {
           ok: true,
           text: 'Stream opened: ' + r.width + '×' + r.height + (r.fps ? ' at ' + r.fps + ' fps' : ''),
-          detail: h('span.probe__detail', { text: 'software decode · ' + r.elapsed_ms + ' ms' })
+          detail: h('span.probe__detail', { text: 'software decode, ' + r.elapsed_ms + ' ms' })
         };
       }
       return { ok: false, text: r.error || 'The stream did not open.',
@@ -3062,14 +3062,12 @@ function cameraStatusLine(cam) {
   var dotCls = rt.state === 'live' ? 'camrow__dot--live' : rt.state === 'stale' ? 'camrow__dot--stale' : 'camrow__dot--offline';
   line.appendChild(h('span.camrow__dot.' + dotCls, { 'aria-hidden': 'true' }));
   var words = rt.state === 'live' ? 'Live' : rt.state === 'stale' ? 'Stale' : 'Offline';
-  if (rt.frame_age !== null && rt.frame_age !== undefined) words += ' · last frame ' + shortAgo(rt.frame_age) + ' ago';
+  if (rt.frame_age !== null && rt.frame_age !== undefined) words += ', last picture ' + shortAgo(rt.frame_age) + ' ago';
   line.appendChild(h('span', { text: words }));
-  line.appendChild(h('span.statusline__sep', { 'aria-hidden': 'true', text: '·' }));
   if (rt.onvif_connected) line.appendChild(h('span', { text: 'ONVIF ' + (rt.profile_token || 'connected') }));
   else line.appendChild(h('span', { text: 'no ONVIF session' }));
   if (rt.has_tracker) {
-    line.appendChild(h('span.statusline__sep', { 'aria-hidden': 'true', text: '·' }));
-    line.appendChild(h('span', { text: 'PTZ tracker active' }));
+      line.appendChild(h('span', { text: 'PTZ tracker active' }));
   }
   return line;
 }
@@ -3083,7 +3081,7 @@ function renderServiceCard() {
   var fs = h('fieldset.fieldset', h('legend.fieldset__legend', { text: 'Service' }));
   var facts = h('dl.facts',
     h('div', h('dt', 'Configuration file'), h('dd', { text: S.configPath || 'config/cameras.yml' })),
-    h('div', h('dt', 'Backups'), h('dd', { text: (S.backupDir || 'config/backups') + ' (last 20 saves)' })),
+    h('div', h('dt', 'Backups'), h('dd', { text: (S.backupDir || 'config/backups') + ' (the last 20 saves; comments in the file are not kept)' })),
     h('div', h('dt', 'Service unit'), h('dd', { text: S.restart && S.restart.unit ? S.restart.unit : 'not running under systemd' })));
   fs.appendChild(facts);
   var restartBtn = h('button.btn.btn--secondary', { type: 'button', disabled: !(S.restart && S.restart.supported) },
@@ -3140,13 +3138,13 @@ function renderSection() {
 
   var titleId = uid('sec');
   var titleText = sectionTitle();
-  var headStack = h('div.stack.stack--tight', h('h2.t-h3#' + titleId, { tabIndex: -1, text: titleText }));
+  var headStack = h('div.stack.stack--tight', h('h2#' + titleId, { tabIndex: -1, text: titleText }));
   var isGeneral = S.section.indexOf('general.') === 0;
   var sec = isGeneral ? findGeneralSection(S.section) : null;
   var cam = isGeneral ? null : currentCamera();
   if (sec && sec.blurb) headStack.appendChild(h('p.settings__blurb', { text: sec.blurb }));
   if (cam) {
-    headStack.appendChild(h('p.settings__blurb', { text: 'Camera id ' + cam.id + (cam.location ? ' · ' + cam.location : '') }));
+    headStack.appendChild(h('p.settings__blurb', { text: 'Camera id ' + cam.id + (cam.location ? ', ' + cam.location : '') }));
     headStack.appendChild(cameraStatusLine(cam));
   }
   S.panelEl.setAttribute('aria-labelledby', titleId);
@@ -3407,7 +3405,7 @@ function save(opts) {
 
   var progress = toast.progress(n ? 'Writing config/cameras.yml…' : 'Applying the file to the running process…', {
     detail: n
-      ? n + ' ' + plural(n, 'change') + ' · ' + S.draft.order.length + ' ' + plural(S.draft.order.length, 'camera')
+      ? n + ' ' + plural(n, 'change') + ', ' + S.draft.order.length + ' ' + plural(S.draft.order.length, 'camera')
       : 'Nothing to write; taking the settings already in the file.'
   });
 
@@ -3440,7 +3438,7 @@ function save(opts) {
     var applied = isArray(res && res.applied_live) ? res.applied_live.length : 0;
     if (n) {
       toast.success(n + ' ' + plural(n, 'change') + ' saved to config/cameras.yml', {
-        detail: detail + (res && res.backup ? ' · backup kept' : '')
+        detail: detail + (res && res.backup ? ', backup kept' : '')
       });
     } else {
       toast.success(applied
@@ -3755,7 +3753,7 @@ function removeCamera(id) {
     body: wasNew
       ? 'It was only added to this draft; nothing on disk changes.'
       : 'It leaves cameras.yml when you save and stops at the next restart. Recordings under clips/' + id + ' stay on disk.',
-    stakes: wasNew ? null : 'Camera ' + id + ' · ' + (cam.runtime && cam.runtime.running ? 'currently running' : 'not running'),
+    stakes: wasNew ? null : 'Camera ' + id + ', ' + (cam.runtime && cam.runtime.running ? 'currently running' : 'not running'),
     actions: [
       { label: 'Keep it', variant: 'secondary', value: false, focus: true },
       { label: 'Remove camera', variant: 'danger', value: true }
@@ -3985,7 +3983,6 @@ function revealYaml() {
 
 function navButton(item) {
   return h('button.tab', { type: 'button', dataset: { section: item.id } },
-    h('span', { 'aria-hidden': 'true' }, icon(item.iconName, { size: 'sm' })),
     h('span.truncate', { dataset: { role: 'label' } }),
     h('span.field__dirty', { hidden: true, 'aria-hidden': 'true' }),
     h('span.tab__meta', { dataset: { role: 'meta' } }));
@@ -4008,7 +4005,7 @@ function navUpdate(node, item) {
 function renderNav() {
   var general = [];
   for (var i = 0; i < GENERAL_SECTIONS.length; i++) {
-    general.push({ id: GENERAL_SECTIONS[i].id, label: GENERAL_SECTIONS[i].label, iconName: GENERAL_SECTIONS[i].iconName });
+    general.push({ id: GENERAL_SECTIONS[i].id, label: GENERAL_SECTIONS[i].label });
   }
   keyedList(S.navGeneral, general, { key: function (it) { return it.id; }, create: navButton, update: navUpdate });
 
@@ -4026,7 +4023,7 @@ function renderNav() {
     var sw = statusWord(cam);
     var label = cam.name || id;
     if (named[label] > 1) label += ' (' + (cam.location || id) + ')';
-    cams.push({ id: id, label: label, iconName: 'camera', meta: sw.word, metaCls: sw.cls });
+    cams.push({ id: id, label: label, meta: sw.word, metaCls: sw.cls });
   }
   keyedList(S.navCameras, cams, { key: function (it) { return it.id; }, create: navButton, update: navUpdate });
 }
@@ -4051,16 +4048,12 @@ function buildNav() {
 function buildBody() {
   clear(S.contentEl);
 
-  var intro = h('p.settings__intro',
-    icon('info', { size: 'sm' }),
-    h('span', { text: 'Saving rewrites config/cameras.yml; the previous version is kept in config/backups (last 20). Comments in the file are not preserved. Fields marked Restart are read at startup.' }));
-
   S.bannerEl = h('div', { hidden: true });
   var nav = buildNav();
   S.panelEl = h('section.settings__panel', { role: 'region', tabIndex: -1 });
   var layout = h('div.settings', nav, S.panelEl);
 
-  S.contentEl.appendChild(h('div.stack.stack--loose', intro, S.bannerEl, layout));
+  S.contentEl.appendChild(h('div.stack.stack--loose', S.bannerEl, layout));
 
   renderBanner();
   renderSection();
@@ -4351,16 +4344,11 @@ export var view = {
 
     store.setChrome({
       title: 'Settings',
-      subtitle: 'Detection, recording, storage, notifications and cameras',
-      actions: [],
-      toolbar: null,
-      rail: null,
-      norail: true,
+      subtitle: 'Nothing changes until you save. What is marked Restart takes effect when the service restarts.',
       selbar: null,
       mods: []
     });
 
-    root.appendChild(h('h1.visually-hidden', { tabIndex: -1, text: 'Settings' }));
     S.contentEl = h('div');
     root.appendChild(S.contentEl);
 

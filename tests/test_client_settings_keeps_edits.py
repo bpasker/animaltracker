@@ -169,14 +169,14 @@ def test_leaving_while_a_save_is_out_lets_it_finish_and_says_how(run, fails):
       button('Save changes').click();
       await tick(100);
       const { router } = await load('core/router.js');
-      router.go('/live');
+      router.go('/now');
       await tick(100);
       const during = toasts().map(t => t.kind);
       await tick(3000);
       report({ path: location.pathname, during, end: server.log.filter(e => e.method === 'POST').map(e => e.end),
         toasts: toasts() });
     """ % ("true" if fails else "false"))
-    assert out["path"] == "/app/live"
+    assert out["path"] == "/app/now"
     assert out["during"] == ["progress"]
     assert out["end"] == ["ok"]                              # answered, not cut off
     assert [t["kind"] for t in out["toasts"]] == (["error"] if fails else ["success"])
@@ -193,7 +193,7 @@ def test_a_save_that_ends_during_the_next_visit_leaves_that_visit_alone(run):
       button('Save changes').click();
       await tick(100);
       const { router } = await load('core/router.js');
-      router.go('/live');
+      router.go('/now');
       await tick(100);
       router.go('/settings', { section: 'cam1' });
       await tick(200);

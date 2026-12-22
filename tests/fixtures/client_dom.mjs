@@ -134,6 +134,12 @@ class Element extends Node {
         return want;
       }
     };
+    if (tag === 'a') Object.defineProperty(this, 'href', { get: () => el.getAttribute('href') || '', set: v => el.setAttribute('href', v) });
+    /* A picture out of the page's own memory is there at once. */
+    if (tag === 'img') Object.defineProperty(this, 'src', {
+      get: () => el.getAttribute('src') || '',
+      set: v => { el.setAttribute('src', v); if (/^blob:/.test(v)) Promise.resolve().then(() => { if (el.onload) el.onload(); }); }
+    });
     if (tag === 'video') Object.assign(this, {
       paused: true, currentTime: 0, duration: NaN, buffered: { length: 0 }, plays: [],
       play() {
@@ -147,6 +153,8 @@ class Element extends Node {
   set className(v) { this._attrs['class'] = String(v); }
   get id() { return this._attrs.id || ''; }
   set id(v) { this._attrs.id = String(v); }
+  get hidden() { return this.hasAttribute('hidden'); }
+  set hidden(v) { if (v) this._attrs.hidden = ''; else delete this._attrs.hidden; }
   get tabIndex() { return Number(this._attrs.tabindex === undefined ? -1 : this._attrs.tabindex); }
   set tabIndex(v) { this._attrs.tabindex = String(v); }
   setAttribute(k, v) { this._attrs[k] = String(v); }
@@ -227,9 +235,13 @@ document.documentElement = document.appendChild(new Element('html'));
 document.body = document.documentElement.appendChild(new Element('body'));
 document.activeElement = document.body;
 
-const loc = new URL('http://app.test/app/recordings');
-export const trail = [];                         // every URL the history was given
-function go(url) { const u = new URL(url, loc.href); loc.pathname = u.pathname; loc.search = u.search; trail.push(u.pathname + u.search); }
+const loc = new URL('http://app.test/app/find');
+function go(url) { const u = new URL(url, loc.href); loc.pathname = u.pathname; loc.search = u.search; }
+const entries = [{ url: '/app/find', state: null }];
+let here = 0;
+/** How many pages Back can go. */
+export const depth = () => here;
+export const at = () => loc.pathname + loc.search;
 const storage = {};
 const media = [];
 
@@ -239,7 +251,24 @@ function define(name, value) {
 define('window', win);
 define('location', { get pathname() { return loc.pathname; }, get search() { return loc.search; },
                      get href() { return loc.href; }, get origin() { return loc.origin; }, hash: '' });
-define('history', { pushState: (s, t, url) => go(url), replaceState: (s, t, url) => go(url), back() {} });
+define('history', {
+  get state() { return entries[here].state; },
+  get length() { return entries.length; },
+  pushState(state, t, url) { entries.splice(++here, entries.length, { url, state }); go(url); },
+  replaceState(state, t, url) { entries[here] = { url: url || entries[here].url, state }; go(entries[here].url); },
+  go(n) {
+    const to = here + n;
+    if (to < 0 || to >= entries.length) return;
+    win.setTimeout(() => { here = to; go(entries[here].url); fire(win, 'popstate', { state: entries[here].state }); }, 5);
+  },
+  back() { this.go(-1); },
+  forward() { this.go(1); }
+});
+URL.createObjectURL = () => 'blob:' + (++urls);
+URL.revokeObjectURL = () => { urls_gone += 1; };
+let urls = 0, urls_gone = 0;
+/** Pictures made of an answer and not let go of again. */
+export const kept = () => urls - urls_gone;
 define('navigator', { userAgent: 'test' });
 define('localStorage', { getItem: k => (k in storage ? storage[k] : null),
                          setItem: (k, v) => { storage[k] = String(v); }, removeItem: k => { delete storage[k]; } });
@@ -309,6 +338,8 @@ let answer = () => undefined;
     either; undefined is a 404 and a thrown error a network failure. */
 export function serve(fn) { answer = fn; }
 export function status(code, body) { return { __status: code, body }; }
+/** A camera's picture; `down` as the server marks an old or missing one. */
+export function snapshot(down) { return { __picture: true, down: !!down }; }
 export function asked(path, method) {
   return requests.filter(r => r.path === path && (!method || r.method === method));
 }
@@ -335,9 +366,15 @@ win.fetch = (url, init) => {
     if (signal && signal.aborted) { cancel(); return; }
     if (signal) signal.addEventListener('abort', cancel);
     Promise.resolve().then(() => answer(req)).then(a => {
+      if (a && a.__picture) {
+        resolve({ ok: true, status: 200, headers: { get: k => (k === 'X-Stream-Status' ? (a.down ? 'down' : 'live') : 'image/jpeg') },
+                  blob: async () => ({}) });
+        return;
+      }
       const code = a === undefined ? 404 : (a && a.__status) || 200;
-      const body = JSON.stringify(a === undefined ? { error: 'not found' } : (a && a.__status ? a.body : a));
-      resolve({ ok: code < 300, status: code, headers: { get: () => 'application/json' },
+      const tag = (a && a.tag) || null;                 // goes into the headers, as the server's does
+      const body = JSON.stringify(a === undefined ? { error: 'not found' } : (a && a.__status ? a.body : tag ? { ...a, tag: undefined } : a));
+      resolve({ ok: code < 300, status: code, headers: { get: k => (/^etag$/i.test(k) ? tag : 'application/json') },
                 text: async () => body, json: async () => JSON.parse(body) });
     }).catch(reject);
   });
@@ -386,7 +423,7 @@ export function button(label, root) {
 
 /** Start the app at a URL with the given views on their real routes. */
 export async function boot(base, url, views) {
-  go(url);
+  win.history.replaceState(null, '', url);
   const { router } = await import(base + 'core/router.js');
   const { store } = await import(base + 'core/store.js');
   /* The shell's part: whatever the view puts in its chrome is on the page. */
@@ -397,7 +434,7 @@ export async function boot(base, url, views) {
     (c.actions || []).concat(c.rail, c.selbar).forEach(n => { if (n && n.nodeType) shell.appendChild(n); });
   });
   const main = document.body.appendChild(document.createElement('main'));
-  const routes = { recordings: '/recordings', detail: '/clips/:path*', live: '/live' };
+  const routes = { now: '/now', find: '/find', visit: '/clips/:path*', live: '/live', yard: '/yard', monitor: '/monitor' };
   for (const name of views) {
     const mod = await import(base + 'views/' + name + '.js');
     router.register(routes[name], mod.view);

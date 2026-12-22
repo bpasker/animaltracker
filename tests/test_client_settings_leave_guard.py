@@ -31,8 +31,8 @@ def test_the_router_can_be_vetoed_and_puts_the_url_back():
     assert "guardAllows(" in start
     # popstate cannot be cancelled, so the guard's "no" is honoured by pushing
     # the previous URL back before resolve() would have mounted anything.
-    assert "window.history.pushState(null, '', current.url);" in start
-    assert start.index("pushState(null, '', current.url)") < start.index("resolve();")
+    assert "window.history.pushState({ inApp: true }, '', current.url);" in start
+    assert start.index("pushState({ inApp: true }, '', current.url)") < start.index("resolve();")
     assert "guard: function (fn)" in ROUTER
 
 

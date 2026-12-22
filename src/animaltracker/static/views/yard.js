@@ -35,17 +35,19 @@
    ========================================================================= */
 
 import { h, clear, on } from '../core/dom.js';
-import { store } from '../core/store.js';
+import { store, isClipDeleting } from '../core/store.js';
 import { router } from '../core/router.js';
 import { api } from '../core/api.js';
 import { toast } from '../core/toast.js';
 import { isOverlayOpen } from '../core/overlay.js';
 import {
-  clockTime, dateFromKey, dayLabel, cameraLabel, DAY_NAMES, DAY_NAMES_SHORT, MONTH_NAMES_SHORT
+  clockTime, dateFromKey, dayLabel, DAY_NAMES, DAY_NAMES_SHORT, MONTH_NAMES_SHORT
 } from '../core/format.js';
+import { capital, manyOf, oneOf, placeName } from '../core/words.js';
+import { lastNight } from '../core/ask.js';
+import { archive } from '../core/archive.js';
 import { painter } from '../core/yardgl.js';
 
-var NIGHT = '#0a0b0f';          /* --c-yard-night, for the browser's own bars */
 var WAY_S = 0.25;               /* the way through a whole clip: one point each */
 var FADE_S = 0.42;
 var COME_IN_MS = 1900;          /* how long the whole yard shows before we go in */
@@ -76,7 +78,6 @@ function byFinger() {
 var NUMBERS = ['no', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten',
   'eleven', 'twelve', 'thirteen', 'fourteen'];
 function inWords(n) { return NUMBERS[n] || String(n); }
-function capital(t) { return t ? t.charAt(0).toUpperCase() + t.slice(1) : t; }
 
 function nth(d) {
   if (d % 100 > 10 && d % 100 < 14) return d + 'th';
@@ -108,24 +109,13 @@ function dayInText(date) {
   return rel ? rel.toLowerCase() : 'on ' + dayInFull(date);
 }
 
-/** Over a visitor's head in an animal's own yard: "Sat", or "8 Dec" once a
+/** Over a visitor's head in an animal's own yard: "Sat", or "Dec 8" once a
     weekday alone could be either of two. */
 function dayShort(date) {
   var d = dateFromKey(date);
   if (!d) return '';
-  if (longAgo(date)) return d.getDate() + ' ' + MONTH_NAMES_SHORT[d.getMonth()];
+  if (longAgo(date)) return MONTH_NAMES_SHORT[d.getMonth()] + ' ' + d.getDate();
   return DAY_NAMES_SHORT[d.getDay()];
-}
-
-var MANY = { deer: 'deer', moose: 'moose', elk: 'elk', sheep: 'sheep', mouse: 'mice', goose: 'geese', wolf: 'wolves' };
-
-/** An animal's name for several of them: "squirrels", "foxes", "deer". */
-export function manyOf(name) {
-  var words = String(name).toLowerCase().split(' ');
-  var last = words.pop();
-  words.push(MANY[last] || (/(s|x|z|ch|sh)$/.test(last) ? last + 'es'
-    : (/[^aeiou]y$/.test(last) ? last.slice(0, -1) + 'ies' : last + 's')));
-  return words.join(' ');
 }
 
 /** "3 squirrels, a raccoon and the spotted dog": who is in a view, most first. */
@@ -139,9 +129,7 @@ export function whoCame(visits) {
   order.sort(function (a, b) { return counts[b].n - counts[a].n; });
   var parts = order.map(function (name) {
     var c = counts[name];
-    if (c.pet) return / (dog|cat|puppy|hound)$/i.test(name) ? 'the ' + name.toLowerCase() : name;
-    if (c.n > 1) return c.n + ' ' + manyOf(name);
-    return (/^[aeiou]/i.test(name) ? 'an ' : 'a ') + name.toLowerCase();
+    return c.n > 1 && !c.pet ? c.n + ' ' + manyOf(name) : oneOf(name, c.pet);
   });
   var last = parts.pop();
   return capital(parts.length ? parts.join(', ') + ' and ' + last : last || '');
@@ -410,6 +398,14 @@ function up() {
   else if (S.mode !== 'yard') upTo(hrefOf());
 }
 
+/** What the last night brought, on the yard as one comes to it: gone as soon
+    as somebody is picked, or another day. */
+function tellNight() {
+  var on_ = S.mode === 'yard' && !!S.scene && !S.q.show && !S.q.visit && !!archive.world;
+  if (on_) S.el.night.textContent = lastNight(archive.world, S.index.camera);
+  S.el.night.classList.toggle('is-on', on_);
+}
+
 /** Make the page what the URL says. */
 function follow() {
   if (!S || !S.index || !S.P) return;
@@ -492,15 +488,15 @@ function nobody() {
   var index = S.index;
   if (!index.enabled) {
     note('The yard is switched off', 'Nothing is being prepared for it. It can be switched on again in Settings, under Recording.',
-      [link('Open Settings', router.href('/settings', { section: 'general.recording' })), link('Go to Recordings', router.href('/recordings'))]);
+      [link('Open Settings', router.href('/settings', { section: 'general.recording' })), link('Find a visit', router.href('/find'))]);
     return;
   }
   if (index.preparing) {
     note('The yard is being prepared', 'Every visitor is cut out of its clip first, which takes about half a minute each. The newest day appears here as soon as it is ready.',
-      [link('Go to Recordings', router.href('/recordings'))]);
+      [link('Find a visit', router.href('/find'))]);
   } else {
     note('Nobody to show yet', 'An animal seen in the last ' + inWords(index.days) + ' days appears here some minutes after its visit.',
-      [link('Go to Recordings', router.href('/recordings'))]);
+      [link('Find a visit', router.href('/find'))]);
   }
   var me = S;
   S.again = window.setTimeout(function () { if (me === S && store.get('visible') !== false) loadIndex(); },
@@ -509,7 +505,7 @@ function nobody() {
 
 function labelOf(view) { return view.kind === 'day' ? dayName(view.date) : view.name; }
 
-function beingDeleted(v) { return !!(store.get('deletingClips') || {})[v.clip]; }
+function beingDeleted(v) { return isClipDeleting(v.clip); }
 
 function open(id) {
   var me = S;
@@ -602,6 +598,7 @@ function tell() {
   var t = S.mode === 'yard' && S.scene && !S.wide && !S.touched && !S.paused ? (byFinger() ? 'Touch somebody' : 'Click somebody') : '';
   if (t) S.el.hint.textContent = t;
   S.el.hint.classList.toggle('is-on', !!t);
+  tellNight();
 }
 
 function say(text, keep) {
@@ -915,7 +912,7 @@ function fillChooser() {
     }
   }
   fill(el.cameras, index.cameras.length > 1 ? index.cameras : [], function (c) {
-    return { text: cameraLabel(c.id, index.cameras), small: '', on: c.id === index.camera,
+    return { text: placeName(c.id, index.cameras), small: '', on: c.id === index.camera,
       go: function () { go(router.href('/yard', { camera: c.id }), S.mode === 'choose'); } };
   });
   var entryRow = function (v) {
@@ -1510,7 +1507,7 @@ function build(root) {
   el.when = h('p.yard__when');
   el.other = h('button.yard__act.yard__act--link.yard__act--other', { type: 'button' });
   el.whole = h('button.yard__act.yard__act--link', { type: 'button', text: 'Watch the whole visit' });
-  el.clip = h('a.yard__act.yard__act--link.yard__act--clip', { href: router.href('/recordings'), text: 'Open the clip' });
+  el.clip = h('a.yard__act.yard__act--link.yard__act--clip', { href: router.href('/find'), text: 'Open the clip' });
   el.one = h('section.yard__one', { 'aria-live': 'polite', 'aria-label': 'The one you picked' },
     el.name, el.when, h('p.yard__acts', el.other, el.whole, el.clip));
   el.sum = h('p.yard__sum');
@@ -1520,19 +1517,19 @@ function build(root) {
   el.choose = h('nav.yard__choose', { 'aria-label': 'Choose a day or an animal' },
     el.sum, el.cameras, el.days, el.animals);
   el.hint = h('p.yard__hint', { 'aria-hidden': 'true' });
+  el.night = h('p.yard__night');
   el.say = h('p.yard__say', { role: 'status' });
   el.note = h('div.yard__note', { role: 'status' });
   el.note.hidden = true;
   el.reels = h('div.yard__reels', { 'aria-hidden': 'true' });
-  el.yard = h('div.yard.yard--yard', el.canvas, el.tags, el.top, el.one, el.choose, el.hint, el.say, el.note, el.reels);
+  el.yard = h('div.yard.yard--yard', el.canvas, el.tags, el.top, el.one, el.choose, el.hint, el.night, el.say, el.note, el.reels);
   root.appendChild(h('h1.visually-hidden', { tabIndex: -1, text: 'The yard' }));
   root.appendChild(el.yard);
   return el;
 }
 
 function mount(root, ctx) {
-  store.setChrome({ title: 'Yard', subtitle: '', actions: [], toolbar: null, rail: null, norail: true,
-    selbar: null, mods: ['yard', 'no-blur'] });
+  store.setChrome({ title: 'Yard', mods: ['bare', 'yard'] });
   var el = build(root);
   S = {
     el: el, P: null, q: ctx.query, offs: [],
@@ -1545,9 +1542,6 @@ function mount(root, ctx) {
   };
   var me = S;
   window.__atYard = S;          /* debugging handle only; nothing reads it */
-  document.documentElement.classList.add('is-yard');
-  S.themeColor = h('meta', { name: 'theme-color', content: NIGHT });
-  if (document.head) document.head.appendChild(S.themeColor);
 
   try {
     S.P = painter(el.canvas);
@@ -1555,8 +1549,8 @@ function mount(root, ctx) {
     if (window.console) console.error('[yard] the painter failed', err);
   }
   if (!S.P) {
-    note('This browser cannot draw the yard', 'It needs WebGL 2, which is missing or switched off here. Every visit is in Recordings as well.',
-      [link('Go to Recordings', router.href('/recordings'))]);
+    note('This browser cannot draw the yard', 'It needs WebGL 2, which is missing or switched off here. Every visit is under Find as well.',
+      [link('Find a visit', router.href('/find'))]);
     return;
   }
 
@@ -1582,6 +1576,7 @@ function mount(root, ctx) {
   track(on(el.canvas, 'webglcontextlost', function (ev) { ev.preventDefault(); }));
   track(on(el.canvas, 'webglcontextrestored', restored));
   track(store.select('visible', seenAgain));
+  track(archive.watch(function () { if (S) tellNight(); }));
   track(store.select('deletingClips', function () {
     if (!S || !S.scene || S.mode !== 'yard') return;
     /* A clip whose delete is undone from here brings its visitor back. */
@@ -1670,6 +1665,7 @@ function update(ctx) {
   S.leaving = false;
   S.q = ctx.query;
   follow();
+  tellNight();
 }
 
 function unmount() {
@@ -1683,8 +1679,6 @@ function unmount() {
   me.older.concat(me.scene || [], me.loading || []).forEach(function (s) { s.drop(); });
   if (me.whole) putAway(me.whole.el);
   if (me.P) me.P.destroy();
-  if (me.themeColor.parentNode) me.themeColor.parentNode.removeChild(me.themeColor);
-  document.documentElement.classList.remove('is-yard');
 }
 
 export var view = { mount: mount, update: update, unmount: unmount };

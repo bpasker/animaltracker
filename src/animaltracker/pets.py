@@ -40,6 +40,7 @@ from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Sequence, Tupl
 import cv2
 import numpy as np
 
+from .hand_names import named_in_log, own_tracks
 from .people import animals_in_log
 
 if TYPE_CHECKING:
@@ -103,7 +104,9 @@ def pets_in_log(log: object) -> Dict[int, str]:
     """The household's dogs a clip's log recognised: ``{track id: name}``.
 
     Tracks are recognised before they are merged, so an id here may be of a
-    track that is part of another one in the summary.
+    track that is part of another one in the summary. Where somebody named the
+    clip (``hand_names``), that goes before what the analysis made of the
+    animal it was named for.
     """
     entries = log.get("log_entries") if isinstance(log, dict) else None
     found: Dict[int, str] = {}
@@ -113,6 +116,13 @@ def pets_in_log(log: object) -> Dict[int, str]:
         said = _RECOGNIZED.match(str(entry.get("reason") or ""))
         if said and isinstance(entry.get("track_id"), int):
             found[entry["track_id"]] = said.group(1)
+    named = named_in_log(log)
+    if named is None:
+        return found
+    if named["was"] == PET_SPECIES:
+        found.clear()
+    if named["pet"]:
+        found.update(dict.fromkeys(own_tracks(log, named["was"]) or (0,), named["pet"]))
     return found
 
 
@@ -146,6 +156,14 @@ def save_pet(storage_root: Path, camera_id: str, name: str, looks: Sequence[np.n
                             clips=np.asarray(list(clips), dtype=str), model=np.asarray(model))
     os.replace(partial, path)
     return path
+
+
+def pets_known(storage_root: Path, camera_id: str) -> List[str]:
+    """The names of the dogs a camera was taught (``learn``)."""
+    try:
+        return sorted(p.stem for p in pets_dir(storage_root, camera_id).glob("*.npz"))
+    except OSError:
+        return []
 
 
 def load_pet(path: Path) -> Pet:

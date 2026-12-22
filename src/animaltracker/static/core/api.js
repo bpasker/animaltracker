@@ -14,18 +14,15 @@
 
    PUBLIC API
      api.cameras(opts)                       -> { cameras, timezone }
-     api.recordings(query, opts)             -> { clips, total, archive_total,
-                                                  offset, limit, has_more, facets }
+     api.visits(opts)                        -> { visits, cameras, names, pets, tag }
+     api.nameClip(path, who, opts)           -> { path }
      api.clip(path, opts)                    -> clip detail
-     api.calendar(opts)                      -> { years, filters }
-     api.day(date, query, opts)              -> { date, clips, summary }
      api.monitor(opts)                       -> monitor payload
      api.logs(query, opts)                   -> logs payload
      api.config(opts) / api.saveConfig(body, opts)
      api.probeCamera(body, opts)             -> { rtsp?, onvif?, env? }
      api.restart(opts)                       -> { status:'restarting', unit }
      api.setSecret({ name, value }, opts)    -> { status:'ok', name, set, live, backup }
-     api.deleteClip(path, opts)              -> true
      api.bulkDelete(paths, opts)             -> { deleted_count, ... }
      api.reprocess(path, settings, opts)     -> server payload
      api.processingLog(path, opts)           -> { exists, ... }
@@ -154,15 +151,11 @@ function request(method, endpoint, opts) {
           { status: res.status, endpoint: endpoint });
       });
     }
-    if (o.raw) {
-      /* The caller reads the body itself, past the reach of this timeout. */
-      if (timer) clearTimeout(timer);
-      return res;
-    }
     var type = res.headers.get('Content-Type') || '';
     var body = type.indexOf('application/json') < 0 ? res.text() : res.json();
     return body.then(function (value) {
       if (timer) clearTimeout(timer);
+      if (o.tagged) value.tag = res.headers.get('ETag') || '';
       return value;
     }, function (err) {
       if (timer) clearTimeout(timer);
@@ -244,35 +237,31 @@ export var api = {
     return request('GET', '/api/cameras', opts);
   },
 
-  /**
-   * query: { camera, species, from, to, q, sort, limit, offset }
-   * camera/species may be arrays; they are joined with commas (OR within a
-   * category, AND across categories — the server's semantics).
-   */
-  recordings: function (query, opts) {
-    return request('GET', '/api/recordings' + qs(query), opts);
+  streamUrl: function (camera, viewer) {
+    return '/stream/' + encodeURIComponent(camera) + qs({ viewer: viewer });
+  },
+
+  /** Nobody watches that stream any more (live.js, letGo). keepalive: it has
+      to get away while the page is being closed, too. */
+  closeStream: function (viewer) {
+    return request('POST', '/stream/close' + qs({ viewer: viewer }), { timeout: 10000, keepalive: true });
+  },
+
+  /** The whole archive as visits (visits.py), with `tag` from its ETag: the
+      same tag, the same archive. The browser asks with If-None-Match by itself
+      and hands back its own copy when nothing changed. */
+  visits: function (opts) {
+    return request('GET', '/api/visits', Object.assign({ tagged: true, timeout: 30000 }, opts || {}));
+  },
+
+  /** Say who a clip is of: `who` is { animal: 'Raccoon' }, { pet: 'Rex' }, or
+      { animal: null } for what the analysis had said. -> { path } */
+  nameClip: function (path, who, opts) {
+    return request('POST', '/recordings/name', Object.assign({ body: Object.assign({ path: path }, who), timeout: 30000 }, opts || {}));
   },
 
   clip: function (path, opts) {
     return request('GET', '/api/clip/' + encodePath(path), opts);
-  },
-
-  /** The clips before and after this one in the list `query` describes (the
-      filters and sort of /api/recordings): { prev, next, index, total }.
-      All null but the total when the clip is not in that list. */
-  neighbors: function (path, query, opts) {
-    return request('GET', '/api/recordings/neighbors' +
-      qs(Object.assign({ path: path }, query || {})), opts);
-  },
-
-  calendar: function (opts) {
-    return request('GET', '/api/recordings/calendar', opts);
-  },
-
-  /** query: { camera, species } — single values; the server matches species
-      as a case-insensitive substring, so multi-select is refined client-side. */
-  day: function (date, query, opts) {
-    return request('GET', '/api/recordings/day/' + encodeURIComponent(date) + qs(query), opts);
   },
 
   /** Whose yard there is and what it can show: { enabled, preparing, days,
@@ -331,10 +320,6 @@ export var api = {
   /* The server deletes for real — there is no soft-delete window on disk.
      The undo affordance in the UI is therefore a DEFERRED delete: the view
      holds the request until the toast's deadline expires. */
-  deleteClip: function (path, opts) {
-    return request('DELETE', '/recordings?path=' + encodeURIComponent(path), opts)
-      .then(function () { return true; });
-  },
 
   /* No timeout: the server removes hundreds of clips one at a time, and
      giving up on the answer reported a failure while it carried on. */

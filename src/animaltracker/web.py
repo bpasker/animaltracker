@@ -1,4 +1,5 @@
 import asyncio
+import gzip
 import hashlib
 import logging
 import logging.handlers
@@ -8,7 +9,7 @@ import json
 import re
 import numpy as np
 from aiohttp import web
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from typing import Dict, Optional, Tuple, TYPE_CHECKING
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
@@ -19,8 +20,11 @@ from .species_names import (
     get_species_icon, species_rank,
 )
 from .analysis_recovery import has_analysis_sidecar, is_unclassified_clip
-from .people import animals_in_log
-from .pets import PET_SPECIES, pets_in_log
+from .hand_names import NAMES, CannotName, label_in_name, name_clip, named_in_log, own_tracks
+from .pets import PET_SPECIES, pets_in_log, pets_known
+from .pictures import PictureReader
+from .sightings import path_of
+from .visits import called, clip_entry, group, picture_url, visit_entry
 from .yard import YardReader
 from . import configstore
 
@@ -543,97 +547,6 @@ _EMPTY_GPU_STATS = {
 }
 
 
-POSTER_MAX_WIDTH = 1280
-# A poster is cut to the video's own shape around the animal, so the player is
-# filled and the animal is seen: a deer 6% of a 2688-px frame is a speck on a
-# phone, under the play button. The box takes about POSTER_BOX_SHARE of the
-# cut's width, and the cut is never under POSTER_MIN_SHARE of the frame's.
-POSTER_BOX_SHARE = 0.35
-POSTER_MIN_SHARE = 0.4
-
-
-def poster_sighting(sidecar: Path, total_frames: int) -> Tuple[int, Optional[Tuple[float, float, float, float]]]:
-    """The frame of a clip to show before it plays and the animal's box in it:
-    the accepted sighting of an animal (not a person, ``animals_in_log``) with
-    the best confidence for the size of its box, so a clear, close look beats
-    a sure but distant one. Without a log, or a sighting in it, the middle of
-    the clip and no box."""
-    middle = max(0, total_frames // 2)
-    try:
-        with open(sidecar, encoding='utf-8') as f:
-            entries = json.load(f).get('log_entries') or []
-    except (OSError, ValueError, AttributeError):
-        return middle, None
-    best, best_box, best_score = None, None, 0.0
-    for entry in animals_in_log(entries):
-        try:
-            x1, y1, x2, y2 = (float(v) for v in entry['bbox'][:4])
-            score = float(entry.get('confidence') or 0) * max(0.0, (x2 - x1) * (y2 - y1)) ** 0.5
-            frame_idx = int(entry['frame_idx'])
-        except (KeyError, TypeError, ValueError):
-            continue
-        if score > best_score:
-            best, best_box, best_score = frame_idx, (x1, y1, x2, y2), score
-    if best is None:
-        return middle, None
-    return (min(best, total_frames - 1) if total_frames > 0 else best), best_box
-
-
-def poster_crop(box: Optional[Tuple[float, float, float, float]], width: int, height: int) -> Tuple[int, int, int, int]:
-    """The part of a ``width`` x ``height`` frame to show for an animal in
-    ``box``: the frame's own shape, about POSTER_BOX_SHARE of it the animal,
-    at least POSTER_MIN_SHARE of the frame, moved inside the frame rather than
-    cut by its edge. The whole frame without a box.
-
-    The animal sits a third of the way in from the side of the frame it was
-    on, and a little above the middle: centred, it was under the player's
-    play button, and lower down under its scrubber."""
-    if not box or width <= 0 or height <= 0:
-        return 0, 0, width, height
-    x1, y1, x2, y2 = box
-    bw, bh = max(1.0, x2 - x1), max(1.0, y2 - y1)
-    aspect = width / height
-    crop_w = max(bw / POSTER_BOX_SHARE, bh / POSTER_BOX_SHARE * aspect, width * POSTER_MIN_SHARE)
-    crop_w = min(float(width), crop_w)
-    crop_h = min(float(height), crop_w / aspect)
-    cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
-    across = 1 / 3 if cx < width / 2 else 2 / 3
-    left = min(max(0.0, cx - crop_w * across), width - crop_w)
-    top = min(max(0.0, cy - crop_h * 0.4), height - crop_h)
-    return int(round(left)), int(round(top)), int(round(left + crop_w)), int(round(top + crop_h))
-
-
-def clip_poster_jpeg(clip_path: Path) -> Optional[bytes]:
-    """The frame ``poster_sighting`` picks, cut by ``poster_crop`` and at most
-    POSTER_MAX_WIDTH wide, as a JPEG; None if the clip cannot be read.
-    Blocking."""
-    cap = cv2.VideoCapture(str(clip_path))
-    try:
-        if not cap.isOpened():
-            return None
-        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-        index, box = poster_sighting(clip_path.with_suffix('.log.json'), total)
-        if index > 0:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, index)
-        ok, frame = cap.read()
-        if not ok or frame is None:
-            return None
-        height, width = frame.shape[:2]
-        left, top, right, bottom = poster_crop(box, width, height)
-        frame = frame[top:bottom, left:right]
-        height, width = frame.shape[:2]
-        if width > POSTER_MAX_WIDTH:
-            frame = cv2.resize(frame, (POSTER_MAX_WIDTH, round(height * POSTER_MAX_WIDTH / width)),
-                               interpolation=cv2.INTER_AREA)
-        ok, buf = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 82])
-        return buf.tobytes() if ok else None
-    except cv2.error as e:
-        LOGGER.debug("Could not read a poster frame from %s: %s", clip_path, e)
-        return None
-    finally:
-        cap.release()
-
-
 class WebServer:
     def __init__(self, workers: Dict[str, 'StreamWorker'], storage_root: Path, logs_root: Path, port: int = 8080, config_path: Path = None, runtime = None,
                  analysis_registry=None, recovery=None, storage=None, yard=None):
@@ -655,6 +568,7 @@ class WebServer:
         # read from the archive disk.
         self.yard = yard
         self.yard_reader = YardReader(storage_root)
+        self.picture_reader = PictureReader(storage_root)
 
         # Configure timezone from config (or auto-detect if not specified)
         configured_tz = None
@@ -684,6 +598,8 @@ class WebServer:
         self._pet_names: Dict[str, tuple] = {}     # clip path -> (sidecar's version, dogs named in it)
         self.asset_version = _compute_asset_version(STATIC_DIR)
         LOGGER.info("Static asset version: %s", self.asset_version)
+        # Streams whose viewer has gone, by the id the page gave them.
+        self._closed_streams = deque(maxlen=500)
         self.app = web.Application(middlewares=[self._same_origin_middleware, _static_cache_middleware])
         # Every path the server-rendered pages once answered sends its
         # bookmark, query string intact, into the client-side app below.
@@ -696,6 +612,7 @@ class WebServer:
 
         self.app.router.add_get('/snapshot/{camera_id}', self.handle_snapshot)
         self.app.router.add_get('/stream/{camera_id}', self.handle_stream)
+        self.app.router.add_post('/stream/close', self.handle_stream_close)
         self.app.router.add_post('/save_clip/{camera_id}', self.handle_save_clip)
         self.app.router.add_post('/ptz/{camera_id}', self.handle_ptz)
         self.app.router.add_get('/ptz/{camera_id}/position', self.handle_ptz_position)
@@ -714,6 +631,7 @@ class WebServer:
         self.app.router.add_delete('/recordings', self.handle_delete_recording)
         self.app.router.add_post('/recordings/bulk_delete', self.handle_bulk_delete)
         self.app.router.add_post('/recordings/reprocess', self.handle_reprocess)
+        self.app.router.add_post('/recordings/name', self.handle_name_clip)
         self.app.router.add_get('/recordings/log/{path:.*}', self.handle_get_processing_log)
         self.app.router.add_get('/api/monitor', self.handle_get_monitor_data)
         self.app.router.add_get('/api/logs', self.handle_get_logs)
@@ -732,10 +650,10 @@ class WebServer:
         self.app.router.add_get('/app/{tail:.*}', self.handle_app_shell)
 
         # JSON API for the front-end
+        self.app.router.add_get('/api/visits', self.handle_visits_api)
+        self.app.router.add_get('/pictures/{camera}/{name}', self.handle_picture)
         self.app.router.add_get('/api/recordings', self.handle_recordings_api)
-        self.app.router.add_get('/api/recordings/neighbors', self.handle_neighbors_api)
         self.app.router.add_get('/api/clip/{path:.*}', self.handle_clip_api)
-        self.app.router.add_get('/api/poster/{path:.*}', self.handle_clip_poster)
         self.app.router.add_get('/api/cameras', self.handle_cameras_api)
 
         # The yard page: what yard.py prepared, under the archive's names
@@ -743,10 +661,6 @@ class WebServer:
         self.app.router.add_get('/api/yard/{camera}/{view}', self.handle_yard_view_api)
         self.app.router.add_get('/yard/{camera}/{folder}/{name}', self.handle_yard_file)
 
-        # Calendar API endpoints
-        self.app.router.add_get('/api/recordings/calendar', self.handle_calendar_api)
-        self.app.router.add_get('/api/recordings/day/{date}', self.handle_day_api)
-        
         # Front-end assets (stylesheet, modules, icon sprite)
         STATIC_DIR.mkdir(parents=True, exist_ok=True)
         self.app.router.add_static('/static', STATIC_DIR)
@@ -824,8 +738,8 @@ class WebServer:
             {'error': 'This request came from another site, so it was refused.'}, status=403)
 
     async def handle_root_redirect(self, request):
-        """The root lands in the app's archive."""
-        raise web.HTTPFound('/app/recordings')
+        """The root lands on the app's first page."""
+        raise web.HTTPFound('/app/now')
 
     @staticmethod
     def _redirect_to(target: str):
@@ -1695,26 +1609,21 @@ class WebServer:
             names.append(name)
         return names
 
+    @staticmethod
+    def _thumbnail_label(thumb_file) -> str:
+        """The species label in a key frame's name, which is
+        ``<clip>_thumb_<label>_t<track index>.jpg`` or, before there were
+        tracks, ``<clip>_thumb_<label>[_<number>].jpg``; "" without one."""
+        parts = Path(thumb_file).stem.split('_thumb_')
+        return re.sub(r'(?<=.)_t?\d+$', '', parts[-1]) if len(parts) >= 2 else ''
+
     def _thumbnail_entry(self, thumb_file: Path) -> dict:
         """The API's description of one thumbnail file, parsed from its name."""
         clips_dir = self.storage_root / 'clips'
-        # Extract species from filename: {timestamp}_{species}_thumb_{specific_species}.jpg
-        # or: {timestamp}_{species}_thumb_{specific_species}_t{track_idx}.jpg (new format)
-        parts = thumb_file.stem.split("_thumb_")
-        track_index = None
-
-        if len(parts) >= 2:
-            raw_species = parts[-1]
-
-            # Check for track index suffix (e.g., "corvidae_t0" or "corvidae_t1")
-            track_match = re.match(r'^(.+?)_t(\d+)$', raw_species)
-            if track_match:
-                raw_species = track_match.group(1)
-                track_index = int(track_match.group(2))
-            else:
-                # Remove trailing legacy index numbers (e.g., "bird_1" -> "bird")
-                raw_species = re.sub(r'_\d+$', '', raw_species)
-
+        track_match = re.search(r'_t(\d+)$', thumb_file.stem)
+        track_index = int(track_match.group(1)) if track_match and '_thumb_' in thumb_file.stem else None
+        raw_species = self._thumbnail_label(thumb_file)
+        if raw_species:
             species = archive_name(raw_species)
             group = archive_name(family_label(raw_species))
         else:
@@ -1813,189 +1722,6 @@ class WebServer:
         
         return (display_name, first_raw)
 
-    def _build_calendar_data(self, clips: list) -> dict:
-        """
-        Group clips into hierarchical calendar structure.
-        
-        Returns dict with years -> months -> days structure plus filter options.
-        """
-        from collections import defaultdict
-        
-        # Nested defaultdict for year -> month -> day
-        years_data = defaultdict(lambda: {'total': 0, 'months': defaultdict(lambda: {'total': 0, 'days': {}})})
-        all_cameras = set()
-        all_species = set()
-        
-        for clip in clips:
-            clip_time = clip['time']
-            year = clip_time.year
-            month = clip_time.month
-            day = clip_time.day
-            camera = clip['camera']
-            species = clip.get('species', 'Unknown')
-            
-            all_cameras.add(camera)
-            # Handle comma-separated species
-            for sp in species.split(', '):
-                if sp and sp != 'Unknown':
-                    all_species.add(sp)
-            
-            # Increment totals
-            years_data[year]['total'] += 1
-            years_data[year]['months'][month]['total'] += 1
-            
-            # Initialize or update day data
-            day_key = day
-            if day_key not in years_data[year]['months'][month]['days']:
-                years_data[year]['months'][month]['days'][day_key] = {
-                    'count': 0,
-                    'species': set(),
-                    'unusual': set(),
-                    'cameras': set(),
-                    'first_clip_time': clip_time.strftime('%H:%M'),
-                    'last_clip_time': clip_time.strftime('%H:%M'),
-                    'clips': []  # Store clip refs for quick access
-                }
-            
-            day_data = years_data[year]['months'][month]['days'][day_key]
-            day_data['count'] += 1
-            day_data['cameras'].add(camera)
-            for sp in species.split(', '):
-                if sp and sp != 'Unknown':
-                    day_data['species'].add(sp)
-            
-            if clip.get('unusual'):
-                day_data['unusual'].add(species)
-
-            # Update time range
-            clip_time_str = clip_time.strftime('%H:%M')
-            if clip_time_str < day_data['first_clip_time']:
-                day_data['first_clip_time'] = clip_time_str
-            if clip_time_str > day_data['last_clip_time']:
-                day_data['last_clip_time'] = clip_time_str
-        
-        # Convert sets to lists and defaultdicts to regular dicts for JSON serialization
-        result_years = {}
-        for year, year_data in sorted(years_data.items(), reverse=True):
-            result_years[str(year)] = {
-                'total': year_data['total'],
-                'months': {}
-            }
-            for month, month_data in sorted(year_data['months'].items(), reverse=True):
-                result_years[str(year)]['months'][str(month)] = {
-                    'total': month_data['total'],
-                    'days': {}
-                }
-                for day, day_data in sorted(month_data['days'].items(), reverse=True):
-                    result_years[str(year)]['months'][str(month)]['days'][str(day)] = {
-                        'count': day_data['count'],
-                        'species': sorted(list(day_data['species'])),
-                        **({'unusual': sorted(day_data['unusual'])} if day_data['unusual'] else {}),
-                        'cameras': sorted(list(day_data['cameras'])),
-                        'first_clip_time': day_data['first_clip_time'],
-                        'last_clip_time': day_data['last_clip_time']
-                    }
-        
-        return {
-            'years': result_years,
-            'filters': {
-                'cameras': sorted(list(all_cameras)),
-                'species': sorted(list(all_species))
-            }
-        }
-
-    def _get_clips_for_date(self, clips: list, date_str: str, camera: str = None, species: str = None) -> dict:
-        """
-        Filter clips for a specific date with optional filters.
-        
-        Args:
-            clips: Full list of clips from _scan_recordings
-            date_str: "YYYY-MM-DD" format
-            camera: Optional camera filter
-            species: Optional species filter (part of the species' name or its family's)
-        
-        Returns:
-            Dict with clips list and summary stats
-        """
-        from collections import defaultdict
-        
-        filtered = []
-        by_species = defaultdict(int)
-        by_camera = defaultdict(int)
-        by_hour = defaultdict(int)
-        
-        for clip in clips:
-            clip_date = clip['time'].strftime('%Y-%m-%d')
-            if clip_date != date_str:
-                continue
-            
-            # Apply camera filter
-            if camera and clip['camera'] != camera:
-                continue
-            
-            # Apply species filter
-            clip_species = clip.get('species', 'Unknown')
-            group = clip.get('species_group')
-            if species and species.lower() not in f"{clip_species}\n{group or ''}".lower():
-                continue
-            
-            # Build clip response object
-            clip_hour = clip['time'].hour
-            day_thumbs = [
-                {'url': f"/clips/{t['path']}", 'species': t['species'],
-                 **({'species_group': t['species_group']} if t.get('species_group') else {})}
-                for t in clip.get('thumbnails', [])
-            ]
-            clip_data = {
-                'path': clip['path'],
-                'camera': clip['camera'],
-                'time': clip['time'].strftime('%H:%M:%S'),
-                'time_display': clip['time'].strftime('%I:%M %p'),
-                'hour': clip_hour,
-                'species': clip_species,
-                'raw_species': clip.get('raw_species', 'unknown'),
-                'species_icon': get_species_icon(clip.get('raw_species', 'unknown')),
-                'size_mb': round(clip['size'] / (1024 * 1024), 2),
-                'filename': clip['filename'],
-                'thumbnails': day_thumbs,
-                'thumbnail': primary_thumbnail({'species': clip_species, 'thumbnails': day_thumbs}),
-            }
-            clip_data['kind'] = clip_kind(clip)
-            if clip.get('unusual'):
-                clip_data['unusual'] = True
-            if group:
-                clip_data['species_group'] = group
-            analysis = self._analysis_state(clip['path'], clip.get('unfinished'))
-            if analysis:
-                clip_data['analysis'] = analysis
-            filtered.append((_by_time(clip), clip_data))
-            
-            # Update stats
-            by_camera[clip['camera']] += 1
-            by_hour[clip_hour] += 1
-            for sp in clip_species.split(', '):
-                if sp:
-                    by_species[sp] += 1
-        
-        # Sort by time (see _by_time), not by the clock string the clip carries
-        filtered.sort(key=lambda pair: pair[0])
-        filtered = [clip_data for _, clip_data in filtered]
-        
-        # Find peak hour
-        peak_hour = max(by_hour.keys(), key=lambda h: by_hour[h]) if by_hour else None
-        
-        return {
-            'date': date_str,
-            'clips': filtered,
-            'summary': {
-                'total': len(filtered),
-                'by_species': dict(by_species),
-                'by_camera': dict(by_camera),
-                'by_hour': dict(by_hour),
-                'peak_hour': peak_hour
-            }
-        }
-
     def _camera_identity(self) -> Dict[str, Dict[str, str]]:
         """Camera id -> {'name', 'location'} for every configured camera.
 
@@ -2027,10 +1753,12 @@ class WebServer:
         finished and nothing will pick it up (recovery off, or no pipeline
         behind this server). None for every clip that has been analysed.
         The registry is consulted per request because a job starts and ends
-        within the archive cache's lifetime.
+        within the archive cache's lifetime. A second opinion or a new name
+        holds a clip whose analysis is done.
         """
         registry = self.analysis_registry
-        if registry is not None and registry.is_active(self.storage_root / 'clips' / rel_path):
+        if registry is not None and registry.source_of(self.storage_root / 'clips' / rel_path) not in (
+                None, 'review', 'name'):
             return 'running'
         if not unfinished:
             return None
@@ -2043,6 +1771,22 @@ class WebServer:
             if status.get('enabled') and status.get('running'):
                 return 'queued'
         return 'unfinished'
+
+    # A second opinion takes about 13 s and begins when the clip's alert goes
+    # out, which is when somebody opens it.
+    REVIEW_WAIT_S = 25.0
+
+    async def _when_reviewed(self, rel_path) -> None:
+        """Wait for a clip's second opinion (``review.py``) to be written: it
+        rewrites the sidecar, so the clip is not renamed, analysed again or
+        deleted meanwhile."""
+        registry = self.analysis_registry
+        if registry is None or not isinstance(rel_path, str):
+            return
+        clip = self.storage_root / 'clips' / rel_path
+        until = _time.monotonic() + self.REVIEW_WAIT_S
+        while registry.source_of(clip) == 'review' and _time.monotonic() < until:
+            await asyncio.sleep(0.25)
 
     def _pets_named(self, clips) -> Dict[str, list]:
         """Which of the household's dogs each clip is of: ``{path: names}``.
@@ -2077,6 +1821,120 @@ class WebServer:
     async def _pets_on(self, clips) -> Dict[str, list]:
         """``_pets_named`` for a request handler."""
         return await asyncio.get_running_loop().run_in_executor(None, self._pets_named, list(clips))
+
+    def _archive_answers(self) -> bool:
+        """Whether every camera's clips can be listed. The scan goes on without
+        what it cannot read, and a share that is away then looks like a yard
+        nobody ever came to."""
+        try:
+            with _os.scandir(self.storage_root / 'clips') as listing:
+                cameras = [entry.path for entry in listing if entry.is_dir()]
+            for camera in cameras:
+                _os.scandir(camera).close()
+        except OSError as err:
+            LOGGER.warning("The archive cannot be listed: %s", err)
+            return False
+        return True
+
+    async def handle_visits_api(self, request):
+        """GET /api/visits — the whole archive as visits (``visits.py``).
+
+        All of it at once: a search is answered in the browser. The page asks
+        again every minute, and is told in a few bytes when nothing changed.
+        """
+        clips = await self._archive_clips()
+        identity = self._camera_identity()
+
+        def pack():
+            if not self._archive_answers():
+                return None, None
+            pets = self._pets_named(clips)
+            pictures = {camera: self.picture_reader.of(camera) for camera in {c['camera'] for c in clips}}
+            visits = []
+            for some in group(clips, pets):
+                there = pictures[some[0]['camera']]
+                entries = [clip_entry(c, primary_thumbnail(c), there, self._analysis_state(c['path'], c.get('unfinished')))
+                           for c in some]
+                visits.append(visit_entry(some, entries, pets, there))
+            cameras = [{'id': cam_id, **about} for cam_id, about in identity.items()]
+            cameras += [{'id': cam_id, 'name': cam_id, 'location': ''} for cam_id in sorted(set(pictures) - set(identity))]
+            body = json.dumps({
+                'timezone': TIMEZONE_DISPLAY, 'cameras': cameras, 'visits': visits, 'names': list(NAMES),
+                'pets': {cam['id']: pets_known(self.storage_root, cam['id']) for cam in cameras},
+            }, separators=(',', ':')).encode()
+            return gzip.compress(body, 5), hashlib.sha1(body).hexdigest()[:16]
+
+        body, tag = await asyncio.get_running_loop().run_in_executor(None, pack)
+        if body is None:
+            self._invalidate_scan_cache()
+            return web.json_response({'error': 'The disk with the clips does not answer.'}, status=503)
+        headers = {'Cache-Control': 'no-cache', 'ETag': f'"{tag}"', 'Vary': 'Accept-Encoding'}
+        if tag in request.headers.get('If-None-Match', ''):
+            return web.Response(status=304, headers=headers)
+        if 'gzip' in request.headers.get('Accept-Encoding', ''):
+            headers['Content-Encoding'] = 'gzip'
+        else:
+            body = gzip.decompress(body)
+        return web.Response(body=body, content_type='application/json', headers=headers)
+
+    async def handle_picture(self, request):
+        """GET /pictures/{camera}/{epoch}.jpg — a large picture (``pictures.py``).
+
+        Its address says which version it is, so a browser may keep it.
+        """
+        path = await asyncio.get_running_loop().run_in_executor(
+            None, self.picture_reader.file, request.match_info['camera'], request.match_info['name'])
+        if path is None:
+            return web.Response(status=404, text='Not found')
+        return web.FileResponse(path, headers={'Cache-Control': 'private, max-age=604800, immutable'})
+
+    async def handle_name_clip(self, request):
+        """POST /recordings/name — say who a clip is of (``hand_names.py``).
+
+        ``{"path": ..., "animal": "Raccoon"}``, or ``"pet": "Golden dog"`` for
+        one of the camera's own dogs, or ``"animal": null`` for the name the
+        analysis gave it. Answers with the clip's new path.
+        """
+        try:
+            data = await request.json()
+            rel_path, animal, pet = data['path'], data.get('animal'), data.get('pet') or ''
+            if not isinstance(pet, str) or not (pet or 'animal' in data):
+                raise ValueError
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return web.json_response({'error': "Say which clip ('path') and who it is ('animal' or 'pet')."}, status=400)
+        if not pet and animal is not None and animal not in NAMES:
+            return web.json_response({'error': f'There is no animal called {animal!r} to choose.'}, status=400)
+
+        def do_name():
+            clip = self._confined_clip_path(rel_path)
+            if clip is None:
+                return 403, 'That is not a clip.'
+            if clip.suffix.lower() != '.mp4' or not clip.is_file():
+                return 404, 'This clip is not there any more.'
+            if pet and pet not in pets_known(self.storage_root, Path(rel_path).parts[0]):
+                return 400, f'This camera knows no dog called {pet!r}.'
+            # Nothing else may be renaming the clip or writing its sidecar.
+            registry = self.analysis_registry
+            if rel_path in self.reprocessing_jobs or (
+                    registry is not None and not registry.begin(clip, source='name')):
+                return 409, 'This clip is still being analyzed. Try again in a minute.'
+            try:
+                return 200, name_clip(clip, PET_SPECIES if pet else NAMES.get(animal), pet)
+            except CannotName as err:
+                return 409, f'{str(err)[:1].upper()}{str(err)[1:]}.'
+            except OSError as err:
+                LOGGER.error("Could not name %s: %s", rel_path, err)
+                return 500, f'The archive could not be written ({err.strerror or err}).'
+            finally:
+                if registry is not None:
+                    registry.end(clip)
+
+        await self._when_reviewed(rel_path)
+        status, result = await asyncio.get_running_loop().run_in_executor(None, do_name)
+        self._invalidate_scan_cache()
+        if status != 200:
+            return web.json_response({'error': result}, status=status)
+        return web.json_response({'path': result.relative_to(self.storage_root / 'clips').as_posix()})
 
     def _clip_to_json(self, clip: dict, identity: dict = None, pets: dict = None) -> dict:
         """Serialise a _scan_recordings entry for the API.
@@ -2199,7 +2057,8 @@ class WebServer:
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="color-scheme" content="light dark">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#0a0b0f">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Tracker">
@@ -2209,16 +2068,8 @@ class WebServer:
 <link rel="manifest" href="/static/manifest.json?v={v}">
 <link rel="stylesheet" href="/static/tokens.css?v={v}">
 <link rel="stylesheet" href="/static/app.css?v={v}">
+<link rel="stylesheet" href="/static/places.css?v={v}">
 <link rel="stylesheet" href="/static/yard.css?v={v}">
-<script>
-  /* Resolve the theme before first paint so a manual choice never flashes the
-     other palette. Storage can throw in a private window; the OS preference is
-     the fallback and the stylesheet already handles it. */
-  try {{
-    var t = localStorage.getItem('at:theme');
-    if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t;
-  }} catch (e) {{}}
-</script>
 </head>
 <body>
 <a class="skiplink" href="#main">Skip to content</a>
@@ -2360,44 +2211,6 @@ class WebServer:
             'unusual': {'count': len(unusual), 'thumbnails': list(pictures.values())[:4]},
         }
 
-    async def handle_neighbors_api(self, request):
-        """GET /api/recordings/neighbors?path=<clip> — the clips either side of one.
-
-        Takes the filter and sort parameters of /api/recordings and answers
-        for that list, so a clip page can offer previous and next without
-        downloading it. ``index`` is null when the clip is not in the list.
-        """
-        q = dict(request.query)
-        path = q.get('path')
-        if not path:
-            return web.json_response({'error': 'Missing path parameter'}, status=400)
-        clips = await self._archive_clips()
-        matched = self._matching_clips(clips, q)
-        index = next((i for i, clip in enumerate(matched) if clip['path'] == path), None)
-        before = after = None
-        if index is not None:
-            identity = self._camera_identity()
-            pets = await self._pets_on(matched[max(0, index - 1):index + 2])
-            if index > 0:
-                before = self._clip_to_json(matched[index - 1], identity, pets)
-            if index + 1 < len(matched):
-                after = self._clip_to_json(matched[index + 1], identity, pets)
-        answer = {'prev': before, 'next': after, 'index': index, 'total': len(matched)}
-        clip = next((c for c in clips if c['path'] == path), None)
-        if clip is not None:
-            # What the clip page says about how rare this is on its camera.
-            by = 'species' if clip.get('unusual') == 'species' else 'kind'
-            name = clip['species'] if by == 'species' else clip_kind(clip)
-            answer['sighting'] = {
-                'by': by,
-                'name': name,
-                'count': sum(1 for c in clips if c['camera'] == clip['camera']
-                             and (c['species'] if by == 'species' else clip_kind(c)) == name),
-                'unusual': bool(clip.get('unusual')),
-                'plain': clip_kind(clip) in PLAIN_KINDS,
-            }
-        return web.json_response(answer)
-
     async def handle_clip_api(self, request):
         """GET /api/clip/{path} — detail for one clip, including track timing."""
         rel_path = request.match_info.get('path', '')
@@ -2424,27 +2237,6 @@ class WebServer:
         payload.pop('unfinished', None)
         return web.json_response(payload)
 
-    async def handle_clip_poster(self, request):
-        """GET /api/poster/{path} — the frame where the clip's animal was seen
-        best, cut to the video's shape around it, as a JPEG: the clip page's
-        poster.
-
-        The key frames are square crops, which sat in the wide player with
-        bars either side. Read in an executor thread; nothing is written, so
-        nothing has to be cleaned up when the clip goes.
-        """
-        clip_path = self._confined_clip_path(request.match_info.get('path', ''))
-        if clip_path is None or clip_path.suffix.lower() != '.mp4' or not clip_path.is_file():
-            return web.Response(status=404, text='Clip not found')
-        loop = asyncio.get_running_loop()
-        body = await loop.run_in_executor(None, clip_poster_jpeg, clip_path)
-        if body is None:
-            return web.Response(status=422, text='No frame of this clip could be read')
-        # The video under a name never changes, but a reanalysis that keeps
-        # the name may choose another frame: an hour's cache, not a day's.
-        return web.Response(body=body, content_type='image/jpeg',
-                            headers={'Cache-Control': 'private, max-age=3600'})
-
     async def handle_cameras_api(self, request):
         """GET /api/cameras — identity plus live health for the shell chrome."""
         cameras = []
@@ -2467,12 +2259,6 @@ class WebServer:
                 'ptz_target': getattr(ptz, 'target_camera_id', None) if ptz else None,
             })
         return web.json_response({'cameras': cameras, 'timezone': TIMEZONE_DISPLAY, 'process': PROCESS_ID})
-
-    async def handle_calendar_api(self, request):
-        """GET /api/recordings/calendar - Returns full calendar structure as JSON"""
-        clips = await self._archive_clips()
-        calendar_data = self._build_calendar_data(clips)
-        return web.json_response(calendar_data)
 
     def _yard_clips(self, camera: str, clips: list) -> Tuple[Dict[str, dict], Dict[str, list]]:
         """A camera's clips of the yard's days by event epoch, and the dogs
@@ -2545,31 +2331,6 @@ class WebServer:
             return web.Response(status=404, text='Not found')
         return web.FileResponse(path, headers={'Cache-Control': 'private, max-age=604800, immutable'})
 
-    async def handle_day_api(self, request):
-        """GET /api/recordings/day/{date} - Returns clips for specific date"""
-        date_str = request.match_info.get('date')
-        
-        # Validate date format
-        try:
-            datetime.strptime(date_str, '%Y-%m-%d')
-        except ValueError:
-            return web.json_response({'error': 'Invalid date format. Use YYYY-MM-DD'}, status=400)
-        
-        # Get optional filters from query params
-        camera = request.query.get('camera')
-        species = request.query.get('species')
-
-        clips = await self._archive_clips()
-        clips = self._filter_clips(clips, {
-            k: v for k, v in request.query.items() if k in ('kind', 'unusual', 'hide', 'dogs')})
-        day_data = self._get_clips_for_date(clips, date_str, camera, species)
-        pets = await self._pets_on(day_data['clips'])
-        for clip in day_data['clips']:
-            if clip['path'] in pets:
-                clip['pets'] = pets[clip['path']]
-
-        return web.json_response(day_data)
-
     async def handle_snapshot(self, request):
         camera_id = request.match_info['camera_id']
         worker = self.workers.get(camera_id)
@@ -2604,8 +2365,15 @@ class WebServer:
         # Get current detections for overlay
         detections = getattr(worker, 'latest_detections', []) or []
         
+        # The Now page asks for as many pixels as the screen shows (?w=).
+        try:
+            max_width = min(1280, max(160, int(request.query.get('w', 640))))
+        except ValueError:
+            max_width = 640
+
         success, buffer = await loop.run_in_executor(
-            None, self._render_frame_jpeg, worker.latest_frame.copy(), detections, is_stale, age,
+            None, lambda: self._render_frame_jpeg(
+                worker.latest_frame.copy(), detections, is_stale, age, max_width=max_width),
         )
 
         if not success:
@@ -2618,8 +2386,8 @@ class WebServer:
         }
         return web.Response(body=buffer.tobytes(), content_type='image/jpeg', headers=headers)
 
-    def _render_frame_jpeg(self, img, detections, stale, age_seconds, quality=70):
-        """Downscale to 640px wide, draw overlays, encode JPEG.
+    def _render_frame_jpeg(self, img, detections, stale, age_seconds, quality=70, max_width=640):
+        """Downscale to max_width, draw overlays, encode JPEG.
 
         Shared by the single-shot /snapshot handler and the /stream MJPEG
         handler so both render identically. Pure function of its arguments;
@@ -2683,10 +2451,10 @@ class WebServer:
 
         # Resize for web display
         scale = 1.0
-        if width > 640:
-            scale = 640 / width
+        if width > max_width:
+            scale = max_width / width
             new_height = int(height * scale)
-            img = cv2.resize(img, (640, new_height), interpolation=cv2.INTER_AREA)
+            img = cv2.resize(img, (max_width, new_height), interpolation=cv2.INTER_AREA)
 
         # Draw bounding boxes only if the stream is live (otherwise the boxes
         # would be drawn on a stale frame and look misleading). Detections
@@ -2736,6 +2504,16 @@ class WebServer:
         ).encode('ascii')
         await response.write(header + payload + b"\r\n")
 
+    async def handle_stream_close(self, request):
+        """The page has taken a stream off the screen. Safari goes on loading
+        it all the same, whatever becomes of the picture, and allows six
+        connections: a few leftovers and the whole app stops. A close can
+        overtake the stream it is for, so it is remembered."""
+        viewer = request.query.get('viewer', '')[:64]
+        if viewer:
+            self._closed_streams.append(viewer)
+        return web.json_response({'closed': bool(viewer)})
+
     async def handle_stream(self, request):
         """MJPEG stream for a camera: multipart/x-mixed-replace.
 
@@ -2745,8 +2523,12 @@ class WebServer:
 
         ``latest_frame`` is updated on every decoded frame (pipeline.py, before
         the frame_skip gate), so this is independent of the detector's rate.
+
+        It ends when the page says so (``handle_stream_close``) or the
+        connection does.
         """
         camera_id = request.match_info['camera_id']
+        viewer = request.query.get('viewer', '')[:64]
         worker = self.workers.get(camera_id)
 
         if not worker:
@@ -2772,7 +2554,7 @@ class WebServer:
         idle_poll = 0.05
 
         try:
-            while True:
+            while not (viewer and viewer in self._closed_streams):
                 now = _time.time()
                 last_ts = float(getattr(worker, 'latest_frame_ts', 0.0) or 0.0)
                 stream_connected = bool(getattr(worker, 'stream_connected', False))
@@ -2971,6 +2753,7 @@ class WebServer:
             return web.Response(status=400, text="Missing path parameter")
         
         loop = asyncio.get_running_loop()
+        await self._when_reviewed(rel_path)
         success, message = await loop.run_in_executor(None, self._delete_file, rel_path)
         
         if success:
@@ -3000,6 +2783,7 @@ class WebServer:
         results = []
         
         for rel_path in paths:
+            await self._when_reviewed(rel_path)
             success, message = await loop.run_in_executor(None, self._delete_file, rel_path)
             results.append({'path': rel_path, 'success': success, 'message': message})
 
@@ -3084,6 +2868,7 @@ class WebServer:
         full_path = await loop.run_in_executor(None, self._confined_clip_path, clip_path)
         if full_path is None:
             return web.Response(status=403, text="Invalid path")
+        await self._when_reviewed(clip_path)
         if not await loop.run_in_executor(None, full_path.is_file):
             return web.Response(status=404, text="Clip not found")
         
@@ -3333,8 +3118,8 @@ class WebServer:
                     thumb['track_id'] = ti['track_id']
                     thumb['confidence'] = ti['confidence']
 
-            if thumb.get('track_id') in pets:
-                thumb['pet'] = pets[thumb['track_id']]
+            # One name for one animal, as everywhere: its kind, or the dog's own.
+            thumb['who'] = pets.get(thumb.get('track_id')) or animal_kind(self._thumbnail_label(thumb['path']))
 
             # A reanalysis writes its key frames under the old names. The
             # version makes the URL change with the picture, or the open page
@@ -3343,6 +3128,14 @@ class WebServer:
                 thumb['url'] += f"?v={(clips_dir / thumb['path']).stat().st_mtime_ns}"
             except OSError:
                 pass        # gone since it was listed
+
+        named = named_in_log(log_data)
+        if named and not named['pet']:
+            # Somebody said who it is: so are the animals the clip was named for.
+            own = own_tracks(log_data, named['was'])
+            for thumb in thumbnails:
+                if thumb.get('track_id') in own or len(thumbnails) == 1:
+                    thumb['who'] = animal_kind(named['label'])
         
         # Determine camera from path; a manual clip sits in no camera's
         # directory and carries it in its name.
@@ -3353,6 +3146,11 @@ class WebServer:
             species_display, raw_species = 'Manual clip', 'manual'
         camera = parts[0] if len(parts) > 1 else (manual_camera or 'unknown')
         
+        listed = {'filename': clip_path.name, 'camera': camera, 'raw_species': raw_species,
+                  **({'kind': MANUAL_KIND} if manual_camera else {})}
+        dogs = sorted(set(pets.values())) if raw_species == PET_SPECIES else []
+        picture = picture_url(listed, self.picture_reader.of(camera)) if len(parts) > 1 else None
+
         # Get global processing settings from runtime config
         clip_cfg = self.runtime.general.clip if self.runtime else None
         global_settings = {
@@ -3375,7 +3173,11 @@ class WebServer:
             'camera': camera,
             'species': species_display,
             'raw_species': raw_species,
-            **({'pets': sorted(set(pets.values()))} if pets and raw_species == PET_SPECIES else {}),
+            'who': called(listed, dogs),
+            **({'pets': dogs} if dogs else {}),
+            **({'named': {'was': animal_kind(named['was'])}} if named else {}),
+            **({'picture': picture} if picture else {}),
+            'follow': path_of(log_data, label_in_name(clip_path)),
             'time': clip_start_time(clip_path, stat),
             'size': stat.st_size,
             'size_mb': stat.st_size / (1024 * 1024),
@@ -3392,12 +3194,13 @@ class WebServer:
     def _renamed_clip(self, rel_path: str) -> 'str | None':
         """Where a clip that is no longer at ``rel_path`` went, if it was renamed.
 
-        Post-processing renames ``<epoch>_animal.mp4`` to the species it
-        found, in place. A page that was watching the old name can follow it
-        when exactly one clip with that epoch remains in the directory.
+        An analysis renames a clip to the species it found, and a person to
+        who it is (``hand_names``), in place. A page that was watching the old
+        name, or an alert that links to it, can follow when exactly one clip
+        with that epoch remains in the directory.
         """
         clip_path = self._confined_clip_path(rel_path)
-        if clip_path is None or clip_path.suffix.lower() != '.mp4' or not is_unclassified_clip(clip_path):
+        if clip_path is None or clip_path.suffix.lower() != '.mp4' or not label_in_name(clip_path):
             return None
         epoch = clip_path.stem.split('_', 1)[0]
         try:

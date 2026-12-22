@@ -23,9 +23,10 @@ from pathlib import Path
 from typing import Callable, Iterable, Iterator, List, Optional, Dict, Tuple
 
 from .detector import BaseDetector, Detection, create_detector, cleanup_gpu_memory, NON_ANIMAL_REASON_PREFIX
+from .hand_names import named_in_log
 from .people import PERSON, PeopleSeen, could_be_person, is_person, likeness
 from .pets import PET_SPECIES, closest, pets_for
-from .storage import write_json_atomically
+from .storage import drop_directory_cache, write_json_atomically
 from .tracker import ObjectTracker, TrackClassification, TrackInfo, create_tracker
 from .species_names import (
     AMBIGUOUS_GENERA, FAMILY_RANK, could_be_domestic, family_label, get_common_name, labels_under,
@@ -407,33 +408,6 @@ def _verified_write(path: "Path", write_fn, *, min_bytes: int = 1, label: str = 
 
     LOGGER.error("%s FAILED to persist after retry: %s", label, path)
     return False
-
-
-def _drop_directory_cache(directory: Path) -> None:
-    """Discard the kernel's cached listing of ``directory``.
-
-    On the production NFS mount a listing fetched between the clip rename and
-    the sidecar writes can stay cached for good: everything lands in one
-    server clock tick, so the directory's change attribute never moves and
-    the client keeps a listing that predates the thumbnails. The files open
-    fine by name, but every glob (the web UI's key frames, the alert photo)
-    misses them. POSIX_FADV_DONTNEED on the directory drops those pages so
-    the next listing is fetched from the server. No-op where unsupported.
-    """
-    fadvise = getattr(os, "posix_fadvise", None)
-    if fadvise is None:
-        return
-    try:
-        fd = os.open(str(directory), os.O_RDONLY)
-    except OSError as e:
-        LOGGER.debug("Could not open %s to drop its listing cache: %s", directory, e)
-        return
-    try:
-        fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-    except OSError as e:
-        LOGGER.debug("Could not drop the listing cache of %s: %s", directory, e)
-    finally:
-        os.close(fd)
 
 
 # Default configuration values
@@ -1013,6 +987,7 @@ class ClipPostProcessor:
         # them at the end of the old log). Read before any rename: they are
         # under the old name.
         carried_ptz_decisions = self._read_ptz_decisions(clip_path)
+        named = named_in_log(self._read_sidecar(clip_path))
 
         # Determine best species classification. Species set aside because
         # the camera excludes them have no vote (see _weigh_exclusions).
@@ -1024,6 +999,11 @@ class ClipPostProcessor:
         if not new_species:
             new_species = original_species
             confidence = 0.0
+        if named:
+            # Somebody said who it is. That stands, and the log keeps what
+            # this analysis would have called the clip.
+            named["was"] = new_species
+            new_species = named["label"]
         
         # Where the clip is going, if it is going anywhere. The key frames and
         # the log are written under that name FIRST and the clip is renamed
@@ -1058,12 +1038,13 @@ class ClipPostProcessor:
         
         # Save processing log as JSON alongside the clip. It names the
         # thumbnails written above so readers can find them without trusting
-        # a directory listing (see _drop_directory_cache).
+        # a directory listing (see drop_directory_cache).
         log_saved = self._save_processing_log(
             working_path, processing_log, tracking_summary, video_metadata,
             thumbnails=thumbnails_saved if regenerate_thumbnails else None,
             ptz_decisions=carried_ptz_decisions,
             seen_live=seen_live,
+            named=named,
         )
         if not log_saved:
             # Most likely the archive is full. Renamed without its log, the
@@ -1071,7 +1052,7 @@ class ClipPostProcessor:
             # keeps its name and any log and key frames it had, and the sweep
             # tries it again. Key frames filed under the name it did not take
             # go; those written in place replaced the old ones and stay.
-            _drop_directory_cache(clip_path.parent)
+            drop_directory_cache(clip_path.parent)
             if rename_to is not None:
                 self._remove_thumbnails(rename_to)
             return failed("the processing log could not be written")
@@ -1100,7 +1081,7 @@ class ClipPostProcessor:
                 except OSError as e:
                     LOGGER.warning("Failed to remove superseded processing log for %s: %s",
                                    clip_path.name, e)
-        _drop_directory_cache(working_path.parent)
+        drop_directory_cache(working_path.parent)
         
         # Count unique tracks (animals) detected
         # Tracks that resolved to an animal. (A person's shadow track is gone by
@@ -1271,6 +1252,7 @@ class ClipPostProcessor:
         thumbnails: Optional[List[Path]] = None,
         ptz_decisions: Optional[list] = None,
         seen_live: Optional[List[Tuple[int, int]]] = None,
+        named: Optional[dict] = None,
     ) -> bool:
         """Save processing log as JSON file alongside clip. False if it could not be.
 
@@ -1283,7 +1265,8 @@ class ClipPostProcessor:
         ``ptz_decisions`` are the event's PTZ decisions from an earlier
         sidecar; they go last, where the pipeline appends them, so writing
         the log again does not lose them. ``seen_live`` are the stretches in
-        which the live detector saw an animal, for the next analysis.
+        which the live detector saw an animal, for the next analysis. ``named``
+        is the name somebody gave the clip (``hand_names``).
         """
         from dataclasses import asdict
         
@@ -1334,6 +1317,8 @@ class ClipPostProcessor:
                 log_data["thumbnails"] = [{"file": Path(p).name} for p in thumbnails]
             if seen_live:
                 log_data["seen_live"] = [list(stretch) for stretch in seen_live]
+            if named:
+                log_data["named"] = named
             log_data["log_entries"] = [asdict(entry) for entry in processing_log]
             if ptz_decisions:
                 log_data["ptz_decisions"] = ptz_decisions

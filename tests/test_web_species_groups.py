@@ -46,8 +46,6 @@ def names(body):
 def test_a_family_chip_finds_its_species_and_a_species_chip_only_itself(server, deer_and_dogs, chip, found):  # noqa: F811
     _, body = call(server.handle_recordings_api, query={"species": chip})
     assert names(body) == found
-    _, day = call(server.handle_day_api, match_info={"date": "2026-12-11"}, query={"species": chip})
-    assert names(day) == found
 
 
 def test_the_counts_on_the_chips_are_what_the_chips_find(server, deer_and_dogs):  # noqa: F811

@@ -10,7 +10,7 @@ import json
 from animaltracker.postprocess import (
     ClipPostProcessor,
     ProcessingSettings,
-    _drop_directory_cache,
+    drop_directory_cache,
 )
 
 
@@ -46,7 +46,7 @@ def test_log_omits_the_list_when_thumbnails_were_not_regenerated(tmp_path):
 def test_dropping_a_directory_cache_is_harmless(tmp_path):
     (tmp_path / "a.jpg").write_bytes(b"x")
 
-    _drop_directory_cache(tmp_path)  # Linux: fadvise on the directory; macOS: no-op
-    _drop_directory_cache(tmp_path / "missing")
+    drop_directory_cache(tmp_path)  # Linux: fadvise on the directory; macOS: no-op
+    drop_directory_cache(tmp_path / "missing")
 
     assert [p.name for p in tmp_path.iterdir()] == ["a.jpg"]

@@ -166,21 +166,6 @@ def test_running_is_reported_for_a_classified_clip_being_reanalysed(tmp_path, ba
     assert body["clips"][0]["thumbnail"]   # the frame is still there to show
 
 
-# ------------------------------------------------------------- day payload
-
-def test_day_payload_carries_the_state(tmp_path, base):
-    server = make_server(tmp_path, analysis_registry=ClipAnalysisRegistry(), recovery=FakeRecovery())
-    make_clip(tmp_path / "clips", "cam1", base, "animal")
-    make_clip(tmp_path / "clips", "cam1", base + 20, "mammalia_carnivora_canidae", thumb=True)
-
-    date = time.strftime("%Y-%m-%d", time.localtime(base))
-    status, body = call(server.handle_day_api, match_info={"date": date})
-    assert status == 200
-    states = {c["filename"]: c.get("analysis") for c in body["clips"]}
-    assert states[f"{int(base)}_animal.mp4"] == "queued"
-    assert states[f"{int(base + 20)}_mammalia_carnivora_canidae.mp4"] is None
-
-
 # ---------------------------------------------------------- detail payload
 
 def test_detail_reports_the_state_and_reprocessing_covers_pipeline_jobs(tmp_path, base):

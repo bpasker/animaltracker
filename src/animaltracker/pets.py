@@ -24,7 +24,9 @@ together, a coyote came nearly as close as the dogs themselves.
 
 They live in ``<storage_root>/pets/<camera>/<name>.npz``, beside the clips
 they came from, so a live event, a reanalysis and the recovery sweep all
-compare with the same ones.
+compare with the same ones. ``rabbits.py`` keeps the same kind of pictures of
+wild animals, under ``animals`` in place of ``pets``: the functions here that
+read and write them take that as ``kept``, and nothing else here looks there.
 """
 from __future__ import annotations
 
@@ -126,8 +128,8 @@ def pets_in_log(log: object) -> Dict[int, str]:
     return found
 
 
-def pets_dir(storage_root: Path, camera_id: str) -> Path:
-    return Path(storage_root) / "pets" / camera_id
+def pets_dir(storage_root: Path, camera_id: str, kept: str = "pets") -> Path:
+    return Path(storage_root) / kept / camera_id
 
 
 def check_name(name: str) -> str:
@@ -139,15 +141,15 @@ def check_name(name: str) -> str:
 
 
 def save_pet(storage_root: Path, camera_id: str, name: str, looks: Sequence[np.ndarray],
-             clips: Sequence[str], model: str) -> Path:
+             clips: Sequence[str], model: str, kept: str = "pets") -> Path:
     """Write one pet's looks, replacing what was kept under that name."""
     name = check_name(name)
     if len(looks) < MIN_LOOKS:
-        raise ValueError(f"{len(looks)} pictures are too few to know a dog by; {MIN_LOOKS} at least")
+        raise ValueError(f"{len(looks)} pictures are too few to know {name} by; {MIN_LOOKS} at least")
     if len(looks) != len(clips):
         raise ValueError("one look and one clip name for each picture")
     rows = _unit(looks)
-    folder = pets_dir(storage_root, camera_id)
+    folder = pets_dir(storage_root, camera_id, kept)
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / f"{name}.npz"
     partial = folder / f".{name}.partial"
@@ -179,7 +181,8 @@ _cache: Dict[Path, Tuple[Tuple, List[Pet]]] = {}
 _cache_lock = threading.Lock()
 
 
-def pets_for(storage_root: Path, camera_id: Optional[str], model: Optional[str]) -> List[Pet]:
+def pets_for(storage_root: Path, camera_id: Optional[str], model: Optional[str],
+             kept: str = "pets") -> List[Pet]:
     """The pets ``camera_id`` knows, as ``model`` sees them.
 
     Read again only when a file changed, so a pet learnt while the service
@@ -190,12 +193,12 @@ def pets_for(storage_root: Path, camera_id: Optional[str], model: Optional[str])
     """
     if not camera_id or not model:
         return []
-    folder = pets_dir(storage_root, camera_id)
+    folder = pets_dir(storage_root, camera_id, kept)
     try:
         files = sorted(folder.glob("*.npz"))
         stamp = tuple((f.name, f.stat().st_mtime_ns, f.stat().st_size) for f in files)
     except OSError as e:
-        LOGGER.warning("Could not look for the pets %s knows: %s", camera_id, e)
+        LOGGER.warning("Could not look for the %s %s knows: %s", kept, camera_id, e)
         return []
     with _cache_lock:
         known = _cache.get(folder)
@@ -213,7 +216,7 @@ def pets_for(storage_root: Path, camera_id: Optional[str], model: Optional[str])
     for p in known[1]:
         if p.model != model:
             LOGGER.warning("%s was learnt from %s and cannot be recognised by %s; "
-                           "run 'pets learn' again", p.name, p.model, model)
+                           "run '%s learn' again", p.name, p.model, model, kept)
     return usable
 
 
@@ -262,7 +265,7 @@ def looks_in(clip: Path, detector, count: int = LOOKS_PER_CLIP) -> List[np.ndarr
 
 
 def learn(storage_root: Path, camera_id: str, name: str, epochs: Sequence[str],
-          make_detector: Callable[[], "BaseDetector"]) -> Tuple[Pet, int]:
+          make_detector: Callable[[], "BaseDetector"], kept: str = "pets") -> Tuple[Pet, int]:
     """Make ``name`` known to ``camera_id`` from clips that show nothing else,
     in place of whatever it was known by before.
 
@@ -289,5 +292,5 @@ def learn(storage_root: Path, camera_id: str, name: str, epochs: Sequence[str],
     rows, clips = _unit(looks), np.asarray(source)
     keep = [i for i in range(len(rows))
             if _likeness(rows[clips != clips[i]], rows[i]) >= STRAY_LIKENESS]
-    path = save_pet(storage_root, camera_id, name, rows[keep], clips[keep].tolist(), detector.look_model)
+    path = save_pet(storage_root, camera_id, name, rows[keep], clips[keep].tolist(), detector.look_model, kept)
     return load_pet(path), len(rows) - len(keep)

@@ -35,6 +35,10 @@ python -m animaltracker.cli --config config/cameras.yml review --days 7 --summar
 # number their names start with); list and forget work alike
 python -m animaltracker.cli --config config/cameras.yml pets learn --camera cam1 --name "Golden dog" 1797181192 1797181294 ...
 
+# Teach a camera its own deer and rabbits, which the species model mixes up at
+# night: 20 clips of each or more, once-misnamed rabbits among them
+python -m animaltracker.cli --config config/cameras.yml animals learn --camera cam1 --name rabbit 1797181192 ...
+
 # Prepare the Yard page by hand (the service does it by itself); it only
 # writes <storage>/yard, so try a change on a copy of the archive's paths
 python -m animaltracker.yard --storage /path/to/storage --camera cam1 --days 7
@@ -182,7 +186,7 @@ The system uses a two-stage detection approach:
   nothing would ever revisit.
   Tracks are made in this order: ByteTrack, person-shadow filter (by place,
   then `_people_among` by looks), `_link_tracks`, `_name_pets`,
-  `_merge_tracks`. The filter must come before
+  `_name_rabbits`, `_merge_tracks`. The filter must come before
   the link, or a person's boxes are strung onto the dog beside them, and
   before the pets, because a person in the dusk resembles the dog. Pets are
   named on linked tracks and before the merges, which would keep the dog's
@@ -324,8 +328,28 @@ The system uses a two-stage detection approach:
   0.69 to 0.50 until pictures in snow were added. `pets learn` replaces what a
   name was known by, so give it the old clips and the new ones together.
   Looks belong to one classifier version: after changing
-  `speciesnet_version`, run `pets learn` again (until then nothing is
-  recognised, and a warning says so).
+  `speciesnet_version`, run `pets learn` and `animals learn` again (until then
+  nothing is recognised, and a warning says so).
+- `rabbits.py` - a night rabbit read as a deer, told by how it looks. The same
+  idea as the pets, with pictures of the camera's own deer and rabbits in
+  `<storage_root>/animals/<camera>/{Deer,Rabbit}.npz` (`animals learn`; a camera
+  that does not know both is left alone). `_name_rabbits` asks only about what
+  would be named in the deer family, and only whether it is nearer the rabbits
+  (`RABBIT_*`), so no other animal can change. The log says why in a
+  `rabbit_recognized` or `rabbit_compared` entry.
+  It is part of the cautious passes of `_conclude`, tried in front of the ones
+  there were and never in place of them: a clip kept only by a cautious name
+  would otherwise fall through to the last pass and be deleted. So where
+  rabbits are excluded, its clip stays a "deer" and is kept.
+  Dogs, raccoons and opossums lie between the two and would pass for a rabbit
+  if they were read as a deer. The dog is compared as well and left alone; of
+  the others none was among 375 clips named Deer (2026-12-23).
+  What it is taught decides how good it is, more than the limits do: from
+  rabbits the species model had recognised by itself it caught 30 of 45, with
+  ten once-misnamed ones among them 44. From 10 clips of deer instead of 20 it
+  took one or two of 331 real deer for rabbits. Fawns were never tested: the
+  clips are from October to December. Judge a change on clips from another half
+  of the archive than the pictures.
 - `ptz_tracker.py` - PTZ auto-tracking controller, pixel-to-PTZ coordinate mapping
   `PTZTracker._lock` is held for the whole of an update, ONVIF requests
   included, and cam1 and cam2 share one tracker. Nothing the event loop

@@ -26,6 +26,7 @@ from .detector import BaseDetector, Detection, create_detector, cleanup_gpu_memo
 from .hand_names import named_in_log
 from .people import PERSON, PeopleSeen, could_be_person, is_person, likeness
 from .pets import PET_SPECIES, closest, pets_for
+from .rabbits import DEER, RABBIT, Likeness, known_to
 from .storage import drop_directory_cache, write_json_atomically
 from .tracker import ObjectTracker, TrackClassification, TrackInfo, create_tracker
 from .species_names import (
@@ -439,6 +440,20 @@ PET_DOUBT_SHARE = 1 / 4
 PET_SURE_SIGHTINGS = 5
 PET_SURE_SHARE = 0.8
 PET_SURE_CONFIDENCE = 0.95
+
+# When what the species model calls a deer is a rabbit (rabbits.py): by how much
+# it must resemble this camera's rabbits more than its deer in the middle of a
+# track's sightings, by how much where there is a single one to go by, and how
+# much it must resemble the rabbits at all, or it is neither. Of 760 sightings
+# of deer one got past 0.03 and none past 0.05; of 274 of rabbits filed as deer
+# 96% and 91% did (2026-12-23, against pictures from the other half of the
+# archive). Two sightings this much more like the deer are a deer on the same
+# track, which keeps its name.
+RABBIT_MARGIN = 0.03
+RABBIT_MARGIN_ALONE = 0.05
+RABBIT_LIKENESS = 0.55
+RABBIT_DEER_MARGIN = -0.10
+RABBIT_DEER_SIGHTINGS = 2
 
 # What it takes to be wildlife for certain in a clip the pet is in as well, and
 # so to name it (_find_wildlife): this many sightings of one family, this share
@@ -1366,13 +1381,26 @@ class ClipPostProcessor:
                 yield frame_idx, frame, answer
             del chunk   # or these frames stay in memory while the next are read
 
+    def _camera_of(self, clip_path: Path) -> Optional[str]:
+        """The camera ``clip_path`` was recorded on."""
+        try:
+            return Path(clip_path).relative_to(Path(self.storage_root) / "clips").parts[0]
+        except (ValueError, IndexError):
+            return None
+
     def _pets_of(self, clip_path: Path) -> list:
         """The pets known to the camera ``clip_path`` was recorded on."""
-        try:
-            camera_id = Path(clip_path).relative_to(Path(self.storage_root) / "clips").parts[0]
-        except (ValueError, IndexError):
-            return []
-        return pets_for(self.storage_root, camera_id, getattr(self.detector, "look_model", None))
+        return pets_for(self.storage_root, self._camera_of(clip_path), getattr(self.detector, "look_model", None))
+
+    def _like_rabbits(
+        self, clip_path: Path, looks: Dict[Tuple, np.ndarray], species: Iterable[str],
+    ) -> Dict[Tuple, Likeness]:
+        """How each sighting compares with the rabbits and the deer its camera
+        knows; nothing in a clip without a deer, which has none to question."""
+        if not looks or not any(family_label(s) == DEER for s in species):
+            return {}
+        known = known_to(self.storage_root, self._camera_of(clip_path), getattr(self.detector, "look_model", None))
+        return {key: known.compare(look) for key, look in looks.items()} if known else {}
 
     def _analyze_video(
         self, 
@@ -1571,10 +1599,12 @@ class ClipPostProcessor:
         shadow_track_boxes: set = set()   # (frame_idx, bbox) of every detection in a dropped track
         cap = reader.cap
 
+        rabbits = self._like_rabbits(reader.path, looks, species_results) if tracker else {}
+
         def conclude(tracker, species_results, log, cap) -> _Conclusion:
             return self._conclude(
                 tracker, species_results, log, non_animal_boxes, shadow_track_boxes, shadow_tracks,
-                resembles, cap, fps, actual_sample_rate, frames_inferred, raw_detection_count)
+                resembles, cap, fps, actual_sample_rate, frames_inferred, raw_detection_count, rabbits)
 
         before = None
         alike: List[ProcessingLogEntry] = []
@@ -1624,6 +1654,7 @@ class ClipPostProcessor:
         sample_stride: int,
         frames_inferred: int,
         raw_detection_count: int,
+        rabbits: Dict[Tuple, Likeness],
     ) -> _Conclusion:
         """From tracks and per-frame votes to the animals in the clip.
 
@@ -1643,6 +1674,11 @@ class ClipPostProcessor:
         Before either, wildlife gets the name where the pet is in the clip too
         (``_find_wildlife``), on the same condition: where that would lose the
         clip it is added up without it.
+
+        And before all of those, the same with a rabbit taken for a deer called
+        a rabbit (``_name_rabbits``). It is asked with each of the cautious
+        ones and not instead: a clip those keep and the last would not must
+        still get to them.
         """
         if self.settings.person_shadow_enabled and non_animal_boxes:
             dropped_species = self._drop_person_shadow_species(
@@ -1661,17 +1697,19 @@ class ClipPostProcessor:
             processing_log.extend(self._link_tracks(tracker, fps, sample_stride))
 
         so_far = len(processing_log)
-        rules = [(True, False), (False, False)]
+        rules = [(True, False, False), (False, False, False)]
         if tracker and resembles:
-            rules.insert(0, (True, True))
-        for cautious, wildlife in rules:
+            rules.insert(0, (True, True, False))
+        if tracker and rabbits:
+            rules = [(True, wildlife, True) for cautious, wildlife, _ in rules if cautious] + rules
+        for cautious, wildlife, by_looks in rules:
             del processing_log[so_far:]
             last = not cautious
             end = self._add_up(
                 tracker.snapshot() if tracker and not last else tracker,
                 species_results if last else self._copies(species_results),
                 processing_log, non_animal_boxes, shadow_track_boxes, shadow_tracks, resembles, cap,
-                frames_inferred, raw_detection_count, cautious, wildlife)
+                frames_inferred, raw_detection_count, rabbits if by_looks else {}, cautious, wildlife)
             if not any(self._goes(end, frames_inferred)):
                 break
         return end
@@ -1694,6 +1732,7 @@ class ClipPostProcessor:
         cap: Optional[cv2.VideoCapture],
         frames_inferred: int,
         raw_detection_count: int,
+        rabbits: Dict[Tuple, Likeness],
         cautious: bool,
         wildlife: bool,
     ) -> _Conclusion:
@@ -1701,7 +1740,8 @@ class ClipPostProcessor:
 
         ``cautious`` asks more of a likeness to a pet (``_hard_to_tell``) and
         of every final name (``pick_species_by_lineage``), ``wildlife`` has
-        the pet stand back for a wild animal (``_find_wildlife``); see
+        the pet stand back for a wild animal (``_find_wildlife``), and with
+        ``rabbits`` a deer that looks like one is one (``_name_rabbits``); see
         ``_conclude``.
         """
         wild: set = set()       # sightings, as (frame, box)
@@ -1713,6 +1753,8 @@ class ClipPostProcessor:
                 processing_log.extend(self._name_pets(tracker, resembles, species_results, cautious))
                 pets = {self._sighting(c) for info in tracker.tracks.values() if info.is_pet
                         for c in info.classifications}
+            if rabbits:
+                processing_log.extend(self._name_rabbits(tracker, rabbits, resembles, species_results))
             processing_log.extend(self._merge_tracks(tracker))
             # From here on: what joins two tracks goes by any hint of a name.
             for info in tracker.tracks.values():
@@ -1867,6 +1909,80 @@ class ClipPostProcessor:
                    else f"With {other} on the same track, though it looks like" if other
                    else "Looks like")
         return verdict, name, likeness, len(found), needed
+
+    def _name_rabbits(
+        self,
+        tracker: ObjectTracker,
+        rabbits: Dict[Tuple, Likeness],
+        resembles: Dict[Tuple, Tuple[str, float]],
+        per_frame: Dict[str, SpeciesResult],
+    ) -> List[ProcessingLogEntry]:
+        """Call the rabbits the species model took for deer rabbits (``rabbits.py``).
+
+        Only what it calls a deer is asked about, and only whether it is a
+        rabbit. A track is judged on the middle one of its sightings, unless
+        some are plainly a deer's: then a deer came along the same path, and
+        the name stays. A sighting outside every track is judged alone, since
+        two of them can name a clip.
+
+        The dog has been read as a deer too, and lies between the two: one in
+        six of its pictures passes for a rabbit there. So this runs after the
+        pets are named, and what resembles a pet more than the rabbits, if not
+        enough to be named for it, is left alone: that leaves one in two
+        hundred, and of the rabbits none was nearer the dog. It runs before the
+        merges, so that the rabbit's stretch as a "deer" joins its stretch as a
+        rabbit. As with a pet only the name changes, and the log's "accepted"
+        entries still say what the species model said.
+        """
+        log: List[ProcessingLogEntry] = []
+
+        def judge(sightings: List[TrackClassification], label: str, track_id: Optional[int]) -> Optional[str]:
+            """The rabbit's name, if that is what these are, and why in the log."""
+            found = [rabbits[key] for key in map(self._sighting, sightings) if key in rabbits]
+            if not found:
+                return None
+            margin = float(np.median([f.margin for f in found]))
+            likeness = float(np.median([f.rabbit for f in found]))
+            needed = RABBIT_MARGIN if len(found) > 1 else RABBIT_MARGIN_ALONE
+            deer = sum(f.margin <= RABBIT_DEER_MARGIN for f in found)
+            pet = [resembles[key] for key in map(self._sighting, sightings) if key in resembles]
+            verdict = ("Not closer to" if margin < needed
+                       else "Too little like" if likeness < RABBIT_LIKENESS
+                       else "Too few pictures to compare with" if 2 * len(found) < len(sightings)
+                       else "With a deer on the same track, though closer to" if deer >= RABBIT_DEER_SIGHTINGS
+                       else f"More like {pet[0][0]} than" if pet and np.median([p[1] for p in pet]) > likeness
+                       else "Looks like")
+            is_rabbit = verdict == "Looks like"
+            read_as = collections.Counter(c.species for c in sightings)
+            name = RABBIT
+            if is_rabbit:
+                own = {s: (n, 0.0) for s, n in read_as.items() if family_label(s) == RABBIT}
+                name = pick_species_by_lineage(own) if own else RABBIT
+            log.append(ProcessingLogEntry(
+                frame_idx=sightings[0].frame_idx if track_id is None else -1,
+                event="rabbit_recognized" if is_rabbit else "rabbit_compared",
+                species=name if is_rabbit else label, confidence=round(likeness, 3), track_id=track_id,
+                reason=f"{verdict} this camera's rabbits: {margin:+.2f} against its deer in the middle of "
+                       f"{len(found)} sightings, {needed:+.2f} needed. Read as "
+                       + ", ".join(f"{species} x{count}" for species, count in read_as.most_common()),
+            ))
+            return name if is_rabbit else None
+
+        for track_id, info in tracker.tracks.items():
+            label = info.get_best_species()[0]
+            if info.is_pet or family_label(label) != DEER:
+                continue
+            name = judge(info.classifications, label, track_id)
+            if name:
+                for c in info.classifications:
+                    self._move_vote(per_frame, c, name)
+                info.rename(name)
+                LOGGER.info("Track %d, read as a deer, looks like this camera's rabbits", track_id)
+        for lone in tracker.unlinked:
+            if family_label(lone.species) == DEER and judge([lone], lone.species, None):
+                self._move_vote(per_frame, lone, RABBIT)
+                lone.species, lone.taxonomy = RABBIT, None
+        return log
 
     def _find_wildlife(
         self, tracker: ObjectTracker, resembles: Dict[Tuple, Tuple[str, float]], cautious: bool,

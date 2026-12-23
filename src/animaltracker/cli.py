@@ -642,13 +642,15 @@ def _describe_pet(camera_id: str, pet) -> str:
 
 def cmd_pets(args: argparse.Namespace) -> int:
     """The dogs each camera knows by sight (see pets.py): list, learn, forget.
+    The same for its deer and rabbits (rabbits.py), under ``animals``.
 
     ``learn`` looks at clips somebody has checked, given by event epoch (the
     number their file names start with), and changes none of them. The
     running service uses the result from the next clip it analyses.
     """
-    from . import pets
+    from . import pets, rabbits
 
+    kept = args.command
     runtime = load_runtime_config(args.config)
     storage_root = Path(runtime.general.storage_root)
     cameras = [c.id for c in runtime.cameras]
@@ -658,15 +660,20 @@ def cmd_pets(args: argparse.Namespace) -> int:
 
     if args.action == "list":
         for camera_id in [args.camera] if args.camera else cameras:
-            for path in sorted(pets.pets_dir(storage_root, camera_id).glob("*.npz")):
+            for path in sorted(pets.pets_dir(storage_root, camera_id, kept).glob("*.npz")):
                 print(_describe_pet(camera_id, pets.load_pet(path)))
         return 0
 
     if not args.camera or not args.name:
-        LOGGER.error("--camera and --name say which dog")
+        LOGGER.error("--camera and --name say which %s", "dog" if kept == "pets" else "animal")
         return 1
+    if kept == rabbits.KEPT:
+        args.name = args.name.strip().capitalize()
+        if args.name not in rabbits.NAMES:
+            LOGGER.error("Only %s can be told apart this way", " and ".join(rabbits.NAMES).lower())
+            return 1
     try:
-        path = pets.pets_dir(storage_root, args.camera) / f"{pets.check_name(args.name)}.npz"
+        path = pets.pets_dir(storage_root, args.camera, kept) / f"{pets.check_name(args.name)}.npz"
         if args.action == "forget":
             if not path.exists():
                 raise ValueError(f"{args.camera} knows no {args.name}")
@@ -680,7 +687,7 @@ def cmd_pets(args: argparse.Namespace) -> int:
             _load_secrets(args.config)
             return create_postprocess_detector(runtime.general.detector)
 
-        pet, strays = pets.learn(storage_root, args.camera, args.name, args.clips, make_detector)
+        pet, strays = pets.learn(storage_root, args.camera, args.name, args.clips, make_detector, kept)
     except (ValueError, OSError) as e:
         LOGGER.error("%s", e)
         return 1
@@ -688,6 +695,14 @@ def cmd_pets(args: argparse.Namespace) -> int:
         print(f"Replaced {before}")
     print(_describe_pet(args.camera, pet)
           + (f"; {strays} more left out for looking like something else" if strays else ""))
+    if kept == rabbits.KEPT:
+        if len(set(pet.clips)) < rabbits.ENOUGH_CLIPS:
+            print(f"That is few clips: {rabbits.ENOUGH_CLIPS} of each, from different nights, tell them apart well")
+        both = rabbits.known_to(storage_root, args.camera, pet.model)
+        if both is None:
+            print("Nothing is compared until the camera knows both its deer and its rabbits")
+        for name, clip in both.doubtful_clips() if both else ():
+            print(f"Look at {clip} again: taught as a {name.lower()}, it looks more like the other animal")
     return 0
 
 
@@ -772,20 +787,25 @@ def build_parser() -> argparse.ArgumentParser:
     review_cmd.add_argument("--summary", action="store_true", help="Tally the stored verdicts instead of reviewing")
     review_cmd.set_defaults(func=cmd_review)
 
-    pets_cmd = sub.add_parser("pets", help="Teach a camera to tell your own dog from other animals")
-    pets_cmd.set_defaults(func=cmd_pets)
-    # A parser for each, and clips that cannot be none: the server's Python
+    # A parser for each action, and clips that cannot be none: the server's Python
     # (3.12.3) takes an optional list as empty when options come before it.
-    pets_actions = pets_cmd.add_subparsers(dest="action", required=True)
-    for action, what in (("list", "Show the dogs each camera knows"),
-                         ("learn", "Learn a dog from clips that show nothing else"),
-                         ("forget", "Forget a dog")):
-        action_cmd = pets_actions.add_parser(action, help=what)
-        action_cmd.add_argument("--camera", help="The camera that sees the dog")
-        if action != "list":
-            action_cmd.add_argument("--name", help="What to call it, e.g. 'Spotted dog'")
-        if action == "learn":
-            action_cmd.add_argument("clips", nargs="+", help="The number each clip's name starts with")
+    for command, what, one, name_help in (
+        ("pets", "Teach a camera to tell your own dog from other animals", "dog", "What to call it, e.g. 'Spotted dog'"),
+        ("animals", "Teach a camera its own deer and rabbits, which look alike to the species model at night",
+         "animal", "deer or rabbit"),
+    ):
+        pets_cmd = sub.add_parser(command, help=what)
+        pets_cmd.set_defaults(func=cmd_pets)
+        pets_actions = pets_cmd.add_subparsers(dest="action", required=True)
+        for action, action_help in (("list", f"Show the {one}s each camera knows"),
+                                    ("learn", f"Learn one {one} from clips that show nothing else"),
+                                    ("forget", f"Forget one {one}")):
+            action_cmd = pets_actions.add_parser(action, help=action_help)
+            action_cmd.add_argument("--camera", help=f"The camera that sees the {one}")
+            if action != "list":
+                action_cmd.add_argument("--name", help=name_help)
+            if action == "learn":
+                action_cmd.add_argument("clips", nargs="+", help="The number each clip's name starts with")
 
     zoom_cal_cmd = sub.add_parser(
         "zoom-calibrate",

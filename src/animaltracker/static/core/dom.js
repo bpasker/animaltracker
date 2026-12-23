@@ -22,6 +22,7 @@
      on(target, type, fn, opts?)  -> off()
      delegate(root, type, sel, fn, opts?) -> off()
      keyedList(container, items, spec) -> { nodes: Map, order: [] }
+     picture(url)                 -> Promise of an <img>, loaded and decoded
      copyText(text)               -> Promise   (the clipboard, plain http too)
    ========================================================================= */
 
@@ -279,6 +280,28 @@ export function keyedList(container, items, spec) {
   });
 
   return { nodes: nodes, order: order };
+}
+
+/**
+ * A picture, loaded and decoded before anybody sees it: resolves with the
+ * <img>, ready to be put on the page or drawn. Giving an <img> that is on the
+ * page another src instead leaves it empty until the new picture is decoded,
+ * and that is seen as a flicker.
+ */
+export function picture(url) {
+  return new Promise(function (ok, no) {
+    var img = new Image();
+    img.onload = function () {
+      /* In a hidden tab decode() never answers, so it is not waited for long. */
+      var ready = false;
+      var done = function () { if (!ready) { ready = true; ok(img); } };
+      if (!img.decode) { done(); return; }
+      window.setTimeout(done, 600);
+      img.decode().then(done, done);
+    };
+    img.onerror = function () { no(new Error('A picture did not load.')); };
+    img.src = url;
+  });
 }
 
 /**

@@ -12,7 +12,7 @@
    that is not live loses its colour and says since when.
    ========================================================================= */
 
-import { h, clear, on, keyedList } from '../core/dom.js';
+import { h, clear, on, keyedList, picture } from '../core/dom.js';
 import { router } from '../core/router.js';
 import { store } from '../core/store.js';
 import { api } from '../core/api.js';
@@ -72,7 +72,7 @@ function drawCams() {
     key: function (c) { return c.id; },
     create: function (c) {
       return h('a.now__cam', { href: router.href('/live', { camera: c.id }) },
-        h('img', { alt: '', decoding: 'async', hidden: true }), h('b'), h('span'));
+        h('img', { alt: '', hidden: true }), h('b'), h('span'));
     },
     update: function (el, c) {
       var live = c.state === 'live' && !S.failed[c.id] && store.get('connected');
@@ -134,7 +134,9 @@ function askMonitor() {
 
 /* One picture at a time, round and round: a slow line gets fewer of them, not
    a queue. The server says beside each whether it is of this moment; an old one
-   is not shown again as if it were. */
+   is not shown again as if it were. The next picture takes the place of the one
+   before only once it is decoded: a new src on the <img> that is on the page
+   blanked the camera for a moment at nearly every picture. */
 function askPictures(i) {
   var mine = S;
   var cams = store.get('cameras') || [];
@@ -147,21 +149,25 @@ function askPictures(i) {
   var abort = typeof AbortController === 'function' ? new AbortController() : null;
   var url = null;
   var over = false;
-  function done(ok) {
+  function done(img) {
     if (over) return;
+    var ok = !!img;
     over = true;
     window.clearTimeout(limit);
     if (abort && !ok) abort.abort();
-    if (S !== mine) { if (url) URL.revokeObjectURL(url); return; }
+    if (url && (!ok || S !== mine)) URL.revokeObjectURL(url);
+    if (S !== mine) return;
     if (ok) {
+      img.alt = '';
+      img.decoding = 'sync';
+      el.replaceChild(img, el.firstChild);
       if (S.urls[cam.id]) URL.revokeObjectURL(S.urls[cam.id]);
       S.urls[cam.id] = url;
-      el.firstChild.hidden = false;
     }
     if (!!S.failed[cam.id] === ok) { S.failed[cam.id] = !ok; drawCams(); }
     askPictures(i + 1);
   }
-  var limit = window.setTimeout(function () { done(false); }, GIVE_UP_MS);
+  var limit = window.setTimeout(function () { done(null); }, GIVE_UP_MS);
   S.timers.push(limit);
   window.fetch(cam.snapshot_url + '?w=' + S.wide, { cache: 'no-store', signal: abort ? abort.signal : undefined }).then(function (r) {
     if (!r.ok || r.headers.get('X-Stream-Status') === 'down') throw new Error('no picture');
@@ -169,11 +175,8 @@ function askPictures(i) {
   }).then(function (blob) {
     if (over || S !== mine) return;
     url = URL.createObjectURL(blob);
-    var img = el.firstChild;
-    img.onload = function () { done(true); };
-    img.onerror = function () { done(false); };
-    img.src = url;
-  }).catch(function () { done(false); });
+    return picture(url).then(done);
+  }).catch(function () { done(null); });
 }
 
 /* --------------------------------------------------------------------------

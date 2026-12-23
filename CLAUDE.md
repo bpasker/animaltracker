@@ -589,7 +589,10 @@ visit is `views/visit.js` at `/app/clips/<path>`. One camera (`views/live.js`,
   seconds of empty yard, so never start at zero.
 - Now shows snapshots fetched one after the other (`/snapshot/<id>?w=`), not
   streams: Safari allows few connections. A picture no longer coming must not
-  look like one that is.
+  look like one that is. Never give an `<img>` that is on the page another
+  `src`: it is empty until the new picture is decoded, a flicker at nearly
+  every refresh. `picture(url)` in `core/dom.js` decodes it first; then swap
+  the element.
 - Safari never stops loading an MJPEG stream by itself, whatever becomes of its
   `<img>`, and six of them stop the whole app. So whatever shows `/stream/<id>`
   gives it a `viewer` id and posts `/stream/close` when done (`letGo` in

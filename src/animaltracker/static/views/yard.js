@@ -34,7 +34,7 @@
    (`me === S`) before it touches a thing.
    ========================================================================= */
 
-import { h, clear, on } from '../core/dom.js';
+import { h, clear, on, picture } from '../core/dom.js';
 import { store, isClipDeleting } from '../core/store.js';
 import { router } from '../core/router.js';
 import { api } from '../core/api.js';
@@ -336,23 +336,6 @@ function putAway(e) {
   e.removeAttribute('src');
   e.load();
   e.remove();
-}
-
-function picture(url) {
-  return new Promise(function (ok, no) {
-    var img = new Image();
-    img.onload = function () {
-      /* Decoded ahead, so the first paint does not hang on it. In a hidden
-         tab decode() never answers, so it is not waited for long. */
-      var ready = false;
-      var done = function () { if (!ready) { ready = true; ok(img); } };
-      if (!img.decode) { done(); return; }
-      window.setTimeout(done, 600);
-      img.decode().then(done, done);
-    };
-    img.onerror = function () { no(new Error('A picture did not load.')); };
-    img.src = url;
-  });
 }
 
 /* ==========================================================================

@@ -87,16 +87,43 @@ def test_an_old_picture_is_not_shown_as_the_newest(now):
       let down = false;
       serve(req => (req.path === '/snapshot/back' ? snapshot(down) : answer_(req)));
       await start(); await tick(100);
-      const img = $$('.now__cam')[1].querySelector('img');
-      const before = img.src;
+      const shown = () => $$('.now__cam')[1].querySelector('img').src;
+      const before = shown();
       down = true; await tick(2000);
-      const marked = [says()[1], img.src === before];
+      const marked = [says()[1], shown() === before];
       down = false; await tick(2000);
-      report({ marked, again: [says()[1], img.src !== before], kept: kept() });
+      report({ marked, again: [says()[1], shown() !== before], kept: kept() });
     """)
     assert out["marked"] == ["Back yard: No picture", True]
     assert out["again"] == ["Back yard: Last: the golden dog, 9:00 AM", True]
     assert out["kept"] <= 3, "the pictures before are let go of"
+
+
+def test_the_next_picture_is_shown_only_once_it_is_decoded(now):
+    # An <img> on the page that gets another src is empty until the new
+    # picture is decoded: every camera went dark for a moment, all the time.
+    out = now(r"""
+      const make = document.createElement.bind(document);
+      document.createElement = tag => {
+        const el = make(tag);
+        if (tag === 'img') el.decode = () => new Promise(r => setTimeout(() => { el.ready = el.src; r(); }, 300));
+        return el;
+      };
+      await start();
+      let empty = 0; const seen = new Set();
+      for (let i = 0; i < 100; i += 1) {
+        await tick(50);
+        $$('.now__cam').forEach(c => {
+          const all = c.querySelectorAll('img');
+          if (all.length !== 1 || c.children[0] !== all[0]) empty += 1;
+          else if (all[0].src) { seen.add(all[0].src); if (all[0].ready !== all[0].src) empty += 1; }
+        });
+      }
+      report({ empty, seen: seen.size, says: says(), kept: kept() });
+    """)
+    assert out["empty"] == 0 and out["seen"] > 4
+    assert out["says"][0] == "Front door: Last: a squirrel, Tuesday 9:00 AM"
+    assert out["kept"] <= 3
 
 
 def test_the_pictures_come_one_at_a_time_and_stop_when_nobody_looks(now):

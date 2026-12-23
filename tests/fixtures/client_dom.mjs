@@ -264,6 +264,7 @@ define('history', {
   back() { this.go(-1); },
   forward() { this.go(1); }
 });
+define('Image', function () { return document.createElement('img'); });
 URL.createObjectURL = () => 'blob:' + (++urls);
 URL.revokeObjectURL = () => { urls_gone += 1; };
 let urls = 0, urls_gone = 0;

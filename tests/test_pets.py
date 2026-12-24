@@ -671,13 +671,29 @@ def test_a_box_the_classifier_could_not_read_has_no_class():
     assert det.looks_and_classes_of(np.zeros((1200, 1600, 3), np.uint8), [_pixels(DOG_BOX)]) == [(None, "")]
 
 
-def test_a_verdict_on_several_faint_boxes_is_nobody_s_look():
+def test_a_verdict_on_several_faint_boxes_is_the_first_one_s_look():
+    # It is all the classifier was shown. A night rabbit is often a faint box
+    # among others, and one seen ten times had only three looks to compare.
     frame = np.zeros((1200, 1600, 3), np.uint8)
-    other = {**FAINT_BOX, "bbox": [0.10, 0.10, 0.05, 0.05]}
+    other = {**FAINT_BOX, "conf": 0.05, "bbox": [0.10, 0.10, 0.05, 0.05]}
 
     (one,) = _seeing([FAINT_BOX]).infer(frame, conf_threshold=0.3)
     (several,) = _seeing([FAINT_BOX, other]).infer(frame, conf_threshold=0.3)
-    assert one.look is not None and several.look is None
+    assert several.bbox == one.bbox == pytest.approx(_pixels(FAINT_BOX))
+    for found in (one, several):
+        assert found.look == pytest.approx(_key(FAINT_BOX["bbox"]))
+
+
+def test_an_animal_placed_in_another_box_than_the_one_looked_at_has_no_look():
+    # The crop was of what the detector took for a person; the animal's name
+    # goes with the animal's box, which nobody has looked at.
+    frame = np.zeros((1200, 1600, 3), np.uint8)
+    person = {**FAINT_BOX, "category": "2", "label": "human"}
+    animal = {**FAINT_BOX, "conf": 0.05, "bbox": [0.10, 0.10, 0.05, 0.05]}
+
+    (found,) = _seeing([person, animal]).infer(frame, conf_threshold=0.3)
+    assert "cervidae" in found.species and found.bbox == pytest.approx(_pixels(animal))
+    assert found.look is None
 
 
 def test_looks_are_taken_before_the_model_is_let_go(monkeypatch):

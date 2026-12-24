@@ -141,6 +141,11 @@ The system uses a two-stage detection approach:
   itself so a live check gets its turn. A frame with no MegaDetector box is
   blank without asking the classifier. Frames go to PIL through `_to_rgb`,
   never as a `[:, :, ::-1]` view, which holds the GIL for 25 ms.
+  A detection carries the look (`Detection.look`) of the box it is placed in.
+  Where every box of a frame is faint (under `PER_BOX_MIN_CONF`) the classifier
+  is shown the first one alone, so the look goes along unless the animal is
+  placed in another box. Until 2026-12-23 such a frame had none as soon as it
+  held two boxes, and a night rabbit seen ten times had three to compare.
 - `tracker.py` - ByteTrack object tracking with persistent IDs
   `TrackInfo.best_frame` and `species_best_frames` share one copy of the
   frame; copy it before drawing. Which frame a track keeps is its best

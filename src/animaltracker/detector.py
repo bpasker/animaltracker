@@ -1161,9 +1161,8 @@ class SpeciesNetDetector(BaseDetector):
                 partial_predictions={},
             )
             for crop, prediction, look in zip(batch, combined, looks):
-                # A frame's verdict on several faint boxes is nobody's look.
-                if look is not None and len(crop.detector_result["detections"]) == 1:
-                    prediction["look"] = look
+                if look is not None:
+                    prediction["look"] = look   # of its first box, see _read_predictions
                 crop.predictions[crop.slot] = prediction
 
         return [[pred for pred in predictions if pred is not None] for predictions in verdicts]
@@ -1248,12 +1247,18 @@ class SpeciesNetDetector(BaseDetector):
             
             # Extract bounding box from detections if available
             bbox = [0.0, 0.0, 1.0, 1.0]  # Default to full frame
+            look = None
             raw_detections = pred.get("detections", [])
             if raw_detections:
                 # Prefer the MegaDetector box whose class matches the frame's
                 # label, so a "canidae" frame carries the dog's box even when
                 # the person walking it scored higher.
                 top_det = self._pick_detection_box(raw_detections, display_species)
+                # The classifier was shown the first box alone, however many
+                # there are (see _plan_verdicts): a look is that box's, and an
+                # animal placed in another one has none.
+                if top_det is raw_detections[0]:
+                    look = pred.get("look")
                 # SpeciesNet bbox format: [xmin, ymin, width, height] normalized
                 if "bbox" in top_det:
                     bx, by, bw, bh = top_det["bbox"]
@@ -1324,7 +1329,7 @@ class SpeciesNetDetector(BaseDetector):
                 confidence=score,
                 bbox=bbox,
                 taxonomy=species,  # Keep full taxonomy
-                look=pred.get("look"),
+                look=look,
             ))
         
         if return_filtered:
